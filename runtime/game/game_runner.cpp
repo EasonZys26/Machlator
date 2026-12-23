@@ -83,6 +83,7 @@
 #include "../graphics/vulkan/vk_context.hpp"
 #include "../loader/dyld_compat.hpp"
 #include "../loader/macho_functions.hpp"
+#include "../loader/macho_unwind.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -257,7 +258,7 @@ int collect_host_module(dl_phdr_info* info, size_t, void* data) {
 void snapshot_host_modules() {
     g_host_module_count.store(0, std::memory_order_release);  // a crash meanwhile sees no host names, not torn ones
     int n = 0;
-    dl_iterate_phdr(&collect_host_module, &n);
+    loader::iterate_host_modules(&collect_host_module, &n);
     g_host_module_count.store(n, std::memory_order_release);
 }
 
