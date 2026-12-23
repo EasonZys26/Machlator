@@ -15,6 +15,10 @@
 // +84 %). Inside a branch its result was undefined: a neighbour that is not in the branch does not run the first swap, and
 // the second one fetches that swap's result from it. And it did nothing for a read whose red nobody uses.
 //
+// The price of one swap for all: a read the driver would have dropped, since its result reaches nothing in this pipeline (an
+// output without an attachment, a varying that is a constant), stays. 232 shaders of six games as Adreno 830: 44 such reads
+// beside 2036, and reads and swaps together 5884 before, 2426 now.
+//
 // Hence the zero: of n and n + 1 one is even, so (n & (n + 1)) & 1 is 0 for whatever n the swap gives, and no value
 // changes by it.
 #pragma once
