@@ -61,8 +61,9 @@ def main() -> int:
         srcs = " ".join(f"{root}/{s}" for s in sources)
         for kind, flags in (("O2", "-O2"), ("asan", "-O1 -fsanitize=address,undefined"), ("tsan", "-O1 -fsanitize=thread")):
             script.append(f"g++ -std=c++20 {flags} -Wall -Wextra -g -pthread -I{root}/runtime {srcs} -o {OUT}/{name}_{kind}")
-            script.append(f"echo '== {name} {kind}' && {OUT}/{name}_{kind}")
-    return subprocess.run(["wsl", "-e", "bash", "-c", "\n".join(script)]).returncode
+            script.append(f"echo '== {name} {kind}' && {OUT}/{name}_{kind} </dev/null")
+    # Through stdin: with all the tests the script is longer than a Windows command line may be.
+    return subprocess.run(["wsl", "-e", "bash", "-s"], input="\n".join(script).encode()).returncode
 
 
 if __name__ == "__main__":

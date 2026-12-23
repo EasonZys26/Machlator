@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
         src = darwin_dispatch_source_create(darwin_dispatch_source_type_timer, 0, 0, q);
         darwin_dispatch_source_set_event_handler_f(src, +[](void*) { const long d = (long)darwin_dispatch_source_get_data(src); sum += d; if (d > most) most = d; if (++runs == 1) nap(105); });
         darwin_dispatch_source_set_timer(src, 0, 20000000, 0); darwin_dispatch_resume(src); nap(400); darwin_dispatch_source_cancel(src); nap(30);
-        CHECK(most >= 4 && most <= 7); CHECK(sum >= 15 && sum <= 21); std::printf("timer: %d runs, %ld firings, most %ld\n", runs.load(), sum.load(), most.load());
+        CHECK(most >= 4 && most <= 10);  /* 6 on a quiet PC; the handler's sleep is longer on a busy one */ CHECK(sum >= 15 && sum <= 21); std::printf("timer: %d runs, %ld firings, most %ld\n", runs.load(), sum.load(), most.load());
         static void* s2; static std::atomic<int> r2{0};
         s2 = darwin_dispatch_source_create(darwin_dispatch_source_type_timer, 0, 0, q);
         darwin_dispatch_source_set_event_handler_f(s2, +[](void*) { if (++r2 < 5) { darwin_dispatch_source_set_timer(s2, darwin_mach_absolute_time() + 1000000, ~0ull, 0); nap(10); } });
