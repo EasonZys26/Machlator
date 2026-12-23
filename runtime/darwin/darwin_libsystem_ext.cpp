@@ -2274,6 +2274,9 @@ int accept_impl(int fd, void* addr, socklen_t* len) {
     const SocketWait wait(fd);
     const int c = ::accept(fd, reinterpret_cast<sockaddr*>(&h), &hl);
     if (c < 0) return fail_host();
+    // macOS hands the listening socket's O_NONBLOCK on to the new one, Linux does not: a program that counts on it would
+    // stand in its first recv.
+    if (const int fl = ::fcntl(fd, F_GETFL); fl >= 0 && (fl & O_NONBLOCK)) ::fcntl(c, F_SETFL, fl | O_NONBLOCK);
     if (addr && len) *len = sockaddr_to_darwin(h, hl, addr, *len);
     const int gc = guest_fd_adopt(c);
     if (sockjournal::take(gc, true)) {
