@@ -3576,9 +3576,6 @@ void AirLowering::declare_subgroup_and_demote() {
         }
         fs_helper_query = uses_helper && fn.stage == ShaderStage::Fragment;
     }
-    if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) {  // metal_shaders.hpp set_helper_texel_reads
-        spv.keep_helpers_through_texel_reads();
-    }
     if (fn.stage == ShaderStage::Fragment) {
         for (const auto& ins : mod.insts) {
             if (ins.rec_code == 34 /* CALL */ && ins.callee_val_idx < mod.values.size() &&

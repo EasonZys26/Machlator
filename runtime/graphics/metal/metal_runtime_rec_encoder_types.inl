@@ -112,6 +112,23 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     EncoderRasterState raster{};  // objects are calloc'ed: cb_render_encoder assigns the defaults explicitly
     uint64_t att_hash = 0;  // attachment views + extent of the pass (render pass statistics)
     bool in_render_pass = false;
+    // pass_overlap (metal_runtime_rec_pass_overlap.inl), all zero without it. overlapping: the pass began without its vertex
+    // work waiting for the fragment work before it; overlap_again: the pass to go on with should a draw need that wait.
+    // overlap_blind: what is drawn is not seen here (secondary command buffers). A sub-encoder that draws into the
+    // primary uses its root's, only overlap_pso (looked at last) is its own.
+    bool overlapping = false;
+    bool overlap_needed_wait = false;
+    bool overlap_fragments_wrote = false;
+    bool overlap_blind = false;
+    const MlrMTLRenderPipelineState* overlap_pso = nullptr;
+    VkRenderPass overlap_again = VK_NULL_HANDLE;
+    VkRect2D overlap_area{};  // the pass's render area
+    // pass_join: joined = this encoder draws in the pass the one before it left open; join_kept: all attachments are
+    // stored; join_wrote: a shader of the pass writes memory.
+    bool joined = false;
+    bool join_kept = false;
+    bool join_wrote = false;
+    uint32_t join_layers = 0;  // of the framebuffer
     bool parallel_child = false;
     uint32_t parallel_idx = 0;  // sub-encoder: 1-based place in its parallel encoder (frame probe lines)
     bool is_swapchain_pass = false;

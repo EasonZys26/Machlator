@@ -834,6 +834,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Toast.makeText(this, text, Toast.LENGTH_LONG).show()
     }
 
+    // The driver lacks something the games cannot do without: said once, and kept on the card, since the picture is then
+    // black or wrong and nothing else says why.
+    private var gpuProblemShown = false
+
+    private fun checkGpuProblem() {
+        if (gpuProblemShown) return
+        val text = GpuProblem.text(MachlatorJni.nativeGetGpuProblem()) ?: return
+        gpuProblemShown = true
+        hud.warn(text)
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+    }
+
     // The thermal guard halved the frame rate: said once each time it begins, or the player looks for the fault in the game.
     private var heldByHeat = false
 
@@ -896,6 +908,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             if (tick % 4 == 0) {
                 checkMetalFxRun()
                 checkFsrFgHint()
+                checkGpuProblem()
                 checkThermalGuard()
             }
             // LSFG stands in for FSR 3.1 while the game gives no motion vectors (fsrHint 1).
@@ -1896,6 +1909,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 exePath,
                 GameLibrary.current?.bundleId ?: "",
             )
+            // The one call that is allowed now: a stored number, the reason when Vulkan did not start.
+            val gpuProblem = if (code != 0) GpuProblem.text(MachlatorJni.nativeGetGpuProblem()) else null
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.
             gameReturned = true
@@ -1914,6 +1929,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     // The game's main() returned after it asked for another app: the launcher starts that one.
                     if (logPath.isNotEmpty()) Relaunch.handOver(this, java.io.File(java.io.File(logPath).parentFile, Relaunch.FILE_NAME))
                     GameKeepAliveService.stop(this)
+                    if (gpuProblem != null) {
+                        launched = false
+                        hud.say(gpuProblem)
+                        perfHandler.postDelayed({ finish(); Process.killProcess(Process.myPid()) }, 8000L)
+                        return@runOnUiThread
+                    }
                     finish()
                     Process.killProcess(Process.myPid())
                 }

@@ -17,6 +17,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "gpu_profile.hpp"
 #include "vk_dispatch.hpp"
 
 struct ANativeWindow;
@@ -36,6 +37,10 @@ struct VkDriverConfig {
 };
 
 class GpuAllocator;
+
+// What is wrong with the driver, for the launcher to tell the player (gpu_profile.hpp problem_code; 0 = nothing). Set by
+// VkContext::init, also when it fails; readable at any time.
+uint32_t gpu_problem();
 
 struct VkAllocatedBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -560,10 +565,12 @@ public:
                                          VkImageCreateFlags flags, VkMemoryRequirements& out);
     // VK_AMD_buffer_marker enabled: vkCmdWriteBufferMarkerAMD, allowed inside a render pass (null when not enabled).
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker() const { return write_buffer_marker_; }
+    // The GPU's generation, the driver and its version, and the choices that follow from them; known from init on.
+    const GpuProfile& gpu() const { return profile_; }
     // The driver the runtime was developed against (Mesa Turnip). Used only to leave its shaders exactly as they
     // are where another driver needs something requested explicitly.
-    bool is_mesa_turnip() const { return driver_is_turnip_; }
-    bool is_qualcomm_driver() const { return driver_is_qualcomm_; }
+    bool is_mesa_turnip() const { return profile_.turnip(); }
+    bool is_qualcomm_driver() const { return profile_.qualcomm_driver(); }
     // Constant buffers as UBOs is on (requested, Qualcomm's driver, every feature present); buffers with uniform usage
     // are then 256-byte aligned.
     bool ubo_cbuffers() const { return ubo_cbuffers_; }
@@ -636,6 +643,7 @@ private:
     void collect_display_timing_locked(int64_t now);
     // Loads the loader (custom first when configured), creates instance_. Logs every fallback.
     bool create_instance(const std::vector<const char*>& inst_exts, const VkDriverConfig* driver);
+    void log_gpu_summary(const VkPhysicalDeviceProperties& props, const std::string& missing) const;
     // Validation layer (MACHLATOR_VK_VALIDATION, diagnostic): its messages go to the log as MLR_VKVAL.
     void install_validation_messenger();
     bool validation_ = false;
@@ -763,7 +771,6 @@ private:
     GameVulkanInfo game_vulkan_info_;
     bool ubo_cbuffers_ = false;
     bool ubo_cbuffers_exact_ = false;
-    bool driver_is_qualcomm_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;
     PFN_vkGetShaderModuleIdentifierEXT get_module_identifier_ = nullptr;
     bool has_img_compression_query_ = false;
@@ -774,7 +781,7 @@ private:
     bool mali_ray_query_ = false;
     bool has_ray_query_ = false;
     uint32_t accel_scratch_align_ = 1;
-    bool driver_is_turnip_ = false;
+    GpuProfile profile_;
     VkShaderStageFlags wave64_pinned_stages_ = 0;
     uint32_t wave64_max_invocations_ = 0;
     uint32_t translated_subgroup_size_ = kTranslatorWave;

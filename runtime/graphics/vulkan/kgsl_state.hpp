@@ -259,4 +259,22 @@ bool survive_call(Kernel&& kernel, Survived& s, int64_t now_ns, int fd, unsigned
     return true;
 }
 
+// ---- A poll that waited for the GPU --------------------------------------------------------------------------------------
+// Turnip asks "is this timestamp done?" with a wait of 0 ms, and the kernel takes 0 for no limit at all
+// (adreno_drawctxt_wait: "if (timeout == 0) timeout = UINT_MAX"). So on every Turnip from before Mesa e984ef29 (MR 44838,
+// 2026-10-08) vkGetFenceStatus and vkGetSemaphoreCounterValue return only when the GPU is done, and so does each
+// vkQueueSubmit that signals a timeline semaphore: Mesa emulates those on KGSL and polls the pending ones there
+// (vk_sync_timeline_gc_locked). Zink submits like that. The question is answered as the newer driver does it, from the
+// context's finished timestamp. Turnip's waits without a limit carry 0xFFFFFFFF, not 0.
+enum class Poll { kNotAPoll, kDone, kPending };  // kNotAPoll: also when the kernel does not say; the wait is made as it is
+template <class Kernel>
+Poll poll_of(Kernel&& kernel, int fd, unsigned long request, const void* arg) {
+    if (static_cast<uint32_t>(request) != static_cast<uint32_t>(kWaitTimestamp) || !arg) return Poll::kNotAPoll;
+    const auto* w = static_cast<const WaitTimestamp*>(arg);
+    if (w->timeout != 0) return Poll::kNotAPoll;
+    ReadTimestamp done{w->context_id, kFinished, 0};
+    if (ask(kernel, fd, kReadTimestamp, &done) != 0) return Poll::kNotAPoll;
+    return behind(done.timestamp, w->timestamp) >= 0 ? Poll::kDone : Poll::kPending;
+}
+
 }  // namespace machlator::gfx::vk::kgsl

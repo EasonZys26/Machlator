@@ -4,6 +4,9 @@ With names: only those tests."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
@@ -35,6 +38,7 @@ TESTS = {
     "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
+    "pass_overlap": ["tests/test_metal_logic/pass_overlap_test.cpp"],
     "present_fit": ["tests/test_metal_logic/present_fit_test.cpp"],
     "present_pacing": ["tests/test_metal_logic/present_pacing_test.cpp"],
     "pso_wait": ["tests/test_metal_logic/pso_wait_test.cpp"],
@@ -49,8 +53,13 @@ TESTS = {
     "vis_slots": ["tests/test_metal_logic/vis_slots_test.cpp"],
     "varying_link": ["tests/test_metal_logic/varying_link_test.cpp"],
     "turnip_patch": ["tests/test_metal_logic/turnip_patch_test.cpp"],
+    "gpu_profile": ["tests/test_metal_logic/gpu_profile_test.cpp"],
 }
-OUT = "/tmp/mlr_metal_logic_test"
+# A folder for each checkout: tests of several worktrees may run at the same time.
+OUT = "/tmp/mlr_metal_logic_test_" + hashlib.sha1(str(ROOT).lower().encode()).hexdigest()[:8]
+KINDS = {"O2": "-O2", "asan": "-O1 -fsanitize=address,undefined", "tsan": "-O1 -fsanitize=thread"}
+# WSL has little memory here, and a compiler of each takes some 300 MB; more when nothing else runs in it.
+JOBS = int(os.environ.get("MLR_TEST_JOBS", "4"))
 
 
 def wsl_path(p: Path) -> str:
@@ -58,19 +67,33 @@ def wsl_path(p: Path) -> str:
     return "/mnt/" + w.drive[0].lower() + "/" + "/".join(w.parts[1:])
 
 
-def main() -> int:
+def run_one(name: str, kind: str) -> tuple[int, bytes]:
     root = wsl_path(ROOT)
-    script = ["set -e", f"mkdir -p {OUT}"]
+    srcs = " ".join(f"{root}/{s}" for s in TESTS[name])
+    script = (f"set -e\nmkdir -p {OUT}\n"
+              f"g++ -std=c++20 {KINDS[kind]} -Wall -Wextra -g -pthread -I{root}/runtime {srcs} -o {OUT}/{name}_{kind}\n"
+              f"{OUT}/{name}_{kind} </dev/null\n")
+    r = subprocess.run(["wsl", "-e", "bash", "-s"], input=script.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return r.returncode, r.stdout
+
+
+def main() -> int:
     only = sys.argv[1:]
-    for name, sources in TESTS.items():
-        if only and name not in only:
-            continue
-        srcs = " ".join(f"{root}/{s}" for s in sources)
-        for kind, flags in (("O2", "-O2"), ("asan", "-O1 -fsanitize=address,undefined"), ("tsan", "-O1 -fsanitize=thread")):
-            script.append(f"g++ -std=c++20 {flags} -Wall -Wextra -g -pthread -I{root}/runtime {srcs} -o {OUT}/{name}_{kind}")
-            script.append(f"echo '== {name} {kind}' && {OUT}/{name}_{kind} </dev/null")
-    # Through stdin: with all the tests the script is longer than a Windows command line may be.
-    return subprocess.run(["wsl", "-e", "bash", "-s"], input="\n".join(script).encode()).returncode
+    unknown = [n for n in only if n not in TESTS]
+    if unknown:
+        print("no such test:", " ".join(unknown))
+        return 2
+    runs = [(name, kind) for name in TESTS if not only or name in only for kind in KINDS]
+    failed = []
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        for (name, kind), (code, out) in zip(runs, pool.map(lambda r: run_one(*r), runs)):
+            print(f"== {name} {kind}", flush=True)
+            sys.stdout.buffer.write(out)
+            sys.stdout.buffer.flush()
+            if code:
+                failed.append(f"{name} {kind} (exit code {code})")
+    print(f"{len(runs) - len(failed)} of {len(runs)} runs passed" + (f"; FAILED: {', '.join(failed)}" if failed else ""))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

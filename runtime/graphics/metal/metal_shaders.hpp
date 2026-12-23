@@ -197,6 +197,15 @@ bool clip_distance_emulated();
 // other drivers keep the old SPIR-V. A cache variant of its own (_q256). Set before the first shader is translated.
 void set_aligned_word_loads(bool on);
 bool aligned_word_loads();
+// Uniform constant loads gathered at the top of the entry block (air_const_hoist.cpp hoist_uniform_constant_loads). On by
+// default: Turnip's preamble takes them only from there. Off for PanVK, which has no preamble: its compiler sinks UBO, SSBO
+// and input loads to their uses but no load by address (Mesa 26.2.4 bifrost_nir.c, nir_opt_sink without
+// nir_move_load_global), so everything gathered stayed in registers from the top of the shader and was spilled. 456
+// shaders of six games, off against on, load/store cycles / spills: Mali-G720 vertex -19 % / -67 %, pixel -19 % / -43 %,
+// compute -9 % / -19 %; Mali-G610 -20 % / -69 %, -17 % / -42 %, -10 % / -19 %. A cache variant of its own (_q262144). Set
+// before the first shader is translated.
+void set_const_hoist(bool on);
+bool const_hoist();
 // Diagnostics only (no effect on the SPIR-V or the cache): the subgroup size translated fragment / compute shaders run
 // at (VkContext::translated_subgroup_size; 64 on every Adreno). Below 64 (ARM Mali: 16) every translated shader
 // with subgroup operations is checked against the translator's 64-lane wave / 32-lane SIMD-group model and logged
@@ -279,10 +288,10 @@ bool texel_read_check();
 // fetch does not: stock Turnip then runs the last bindless (s2en) reads of Resident Evil Village's PS_Forward with the
 // helpers gone, and the GPU faults on addresses that are pixel data. BioSensor MK-V's tex_s2en_helpers_quirk keeps them
 // until after the last s2en read (its dump: (eq) right after it; with the quirk off the game crashes there too).
-// SpirvBuilder::keep_helpers_through_texel_reads does the same from the shader: every read passes one component through
-// two horizontal quad swaps, an identity that ir3 counts as a use of helpers. (0.5.43 used OpGroupNonUniformQuadBroadcast
-// from SubgroupLocalInvocationId & 3: no crash, but pixels took their quad neighbours' texels, so that index is not the
-// hardware quad position on Adreno 8xx; a swap done twice returns the own value whatever the lane layout.)
+// spirv_helpers.hpp does the same from the shader: every read feeds one quad swap in the last block, an identity that ir3
+// counts as a use of helpers. (0.5.43 used OpGroupNonUniformQuadBroadcast from SubgroupLocalInvocationId & 3: no crash, but
+// pixels took their quad neighbours' texels, so that index is not the hardware quad position on Adreno 8xx; a swap needs no
+// index. Up to 0.5.93 two swaps behind every read: dearer, and undefined where the neighbour is not in the same branch.)
 // MACHLATOR_TURNIP_HELPER_TEX=0 (launcher Debug, Runtime switches, on by default) leaves it out. Cache variant _q65536.
 void set_helper_texel_reads(bool on);
 bool helper_texel_reads();
@@ -778,10 +787,6 @@ public:
     void add_decorate(uint32_t target, uint32_t decoration, std::initializer_list<uint32_t> params = {});
     void add_name(uint32_t target, const char* name);  // OpName
     void add_member_decorate(uint32_t struct_type, uint32_t member, uint32_t decoration, std::initializer_list<uint32_t> params = {});
-    // From here on every OpImageSample* / OpImageFetch / OpImageGather / OpImageDrefGather / OpImageRead with a 32-bit
-    // result passes one component through two horizontal OpGroupNonUniformQuadSwap (an identity), so the driver keeps
-    // helper invocations until after the read (set_helper_texel_reads). Fragment shaders only.
-    void keep_helpers_through_texel_reads();
 
     uint32_t type_void();
     uint32_t type_bool();
@@ -852,8 +857,6 @@ private:
     static void push_joined(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> head, std::span<const uint32_t> tail);
     static void push_str(std::vector<uint32_t>& out, const char* s);
     void note_result_type(uint16_t opcode, const uint32_t* operands, size_t count);
-    bool emit_texel_read_kept(uint16_t opcode, const uint32_t* operands, size_t count);
-    bool keep_helpers_ = false;  // keep_helpers_through_texel_reads
 
     uint32_t next_id_ = 1;
     uint32_t blocks_begun_ = 0;

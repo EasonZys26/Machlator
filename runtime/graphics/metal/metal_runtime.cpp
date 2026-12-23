@@ -19,6 +19,7 @@
 #include "metal_runtime_heap_rules.hpp"
 #include "metal_runtime_icb_batches.hpp"
 #include "metal_runtime_particles.hpp"
+#include "metal_runtime_pass_overlap.hpp"
 #include "metal_runtime_program.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_driver_crowd.hpp"
@@ -227,6 +228,12 @@ vk::VkContext* g_vk = nullptr;
 
 // Interface audit (UIAUDIT lines; on by itself on Adreno 840, marker machlator_ui_audit): metal_runtime_diag_ui_audit.inl
 #include "metal_runtime_diag_ui_audit.inl"
+
+// Vertex work of a pass beside the fragment work of the one before (Mali): metal_runtime_rec_pass_overlap.inl
+#include "metal_runtime_rec_pass_overlap.inl"
+
+// An encoder that goes on with the render pass of the one before it (a test switch): metal_runtime_rec_pass_join.inl
+#include "metal_runtime_rec_pass_join.inl"
 
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"

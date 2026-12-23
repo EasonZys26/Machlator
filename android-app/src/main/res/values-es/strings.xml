@@ -156,7 +156,10 @@
     <string name="switch_factory_objects">Juegos empaquetados por nxnative: los archivos, textos y descripciones de sombreadores leídos para el juego se liberan tras usarlos. \"0\" = quedan en memoria hasta que termina el juego.</string>
     <string name="switch_metal4_scaler">Juegos empaquetados por nxnative con MetalFX elegido en sus ajustes: MetalFX amplía la imagen. \"0\" = el juego no lo encuentra y amplía la imagen a su manera.</string>
     <string name="switch_icb_unpack">Para comparar. Los lotes de dibujos que prepara el propio chip gráfico (Assassin\'s Creed Shadows) pasan por una copia del búfer de comandos del juego, como hasta la 0.5.88, y no directamente desde las tablas del juego.</string>
+    <string name="switch_join_passes">Prueba de velocidad: cuando un juego sigue dibujando en la misma imagen en un paso nuevo, el chip gráfico continúa en la misma pasada en vez de escribir la imagen en la memoria y volver a leerla. Path of Exile 2 lo hace unas diez veces por fotograma. Compare los FPS en el mismo lugar con ella y sin ella, y fíjese en los bordes del humo, la niebla y el agua.</string>
+    <string name="switch_pass_overlap">Prueba de velocidad para Mali de Arm: el chip gráfico procesa las formas de una pasada mientras todavía rellena los píxeles de la anterior, allí donde nada de lo que necesitan puede venir de ella. Compare los FPS en el mismo lugar con ella y sin ella, y fíjese en si hay formas que parpadean o faltan. No tiene efecto en otros chips gráficos.</string>
     <string name="switch_row_loads">Prueba de velocidad. Los shaders leen las matrices de huesos y los datos de instancias por filas enteras, no número a número. Compare los FPS en el mismo lugar con ella y sin ella. El primer inicio con ella vuelve a crear los shaders.</string>
+    <string name="switch_mali_const_hoist">Prueba de velocidad para Mali con el controlador del propio teléfono. Los shaders leen sus constantes donde se usan, no todas al principio; con PanVK siempre es así. Compare los FPS en el mismo lugar con ella y sin ella. El primer inicio con ella vuelve a crear los shaders.</string>
     <string name="blue">Azul</string>
     <string name="bottom_menu">Menú inferior</string>
     <string name="bottom_menu_note">El fijo ocupa todo el borde de la pantalla. Con el teléfono en horizontal, el menú queda a la izquierda.</string>
@@ -645,6 +648,15 @@
     <string name="gog_did_not_renew_the_sign">"GOG no renovó el inicio de sesión: "</string>
     <string name="gog_has_no_mac_build_of">GOG no tiene una versión para Mac de este juego que pueda instalarse archivo por archivo (solo un paquete de instalación o ninguno).</string>
     <string name="good">Bueno</string>
+    <string name="gpu_advice_noconform">Activa la opción \"noconform\" de Turnip para el juego.</string>
+    <string name="gpu_advice_other_build">Prueba otra versión del controlador.</string>
+    <string name="gpu_advice_panvk">Un controlador PanVK puede ayudar: instálalo y elígelo para el juego.</string>
+    <string name="gpu_advice_too_old">Esta GPU es demasiado antigua para los juegos.</string>
+    <string name="gpu_advice_turnip">Instala un controlador Turnip y elígelo para el juego.</string>
+    <string name="gpu_problem_no_bindless">A este controlador gráfico le faltan funciones imprescindibles para los juegos: la imagen puede quedarse en negro.</string>
+    <string name="gpu_problem_no_device">El controlador gráfico no se inició.</string>
+    <string name="gpu_problem_no_int64">Este controlador gráfico no tiene enteros de 64 bits en los shaders: la imagen puede quedarse en negro.</string>
+    <string name="gpu_problem_old_vulkan">Este controlador gráfico es anterior a Vulkan 1.3: la imagen será incorrecta.</string>
     <string name="gpu_breadcrumbs">Marcas de GPU</string>
     <string name="gpu_diagnostics">Diagnóstico de GPU</string>
     <string name="gpu_fault_list_reset_all_shaders">Lista de fallos de la GPU restablecida: todos los sombreadores vuelven a ejecutarse de verdad desde el próximo inicio.</string>

@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -408,7 +409,48 @@ void widen_for_game_vulkan(const VkPhysicalDeviceFeatures& have, const VkPhysica
              "driver has (textureCompressionBC=%u)", exts.size() - before, core.textureCompressionBC);
 }
 
+std::atomic<uint32_t> g_gpu_problem{0};
+
+void set_gpu_problem(GpuProblem problem, GpuAdvice advice) {
+    g_gpu_problem.store(problem_code(problem, advice), std::memory_order_release);
+}
+
+bool offers_extension(VkPhysicalDevice gpu, const char* name) {
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(gpu, nullptr, &n, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkExtensionProperties> exts(n);
+    if (vkEnumerateDeviceExtensionProperties(gpu, nullptr, &n, exts.data()) != VK_SUCCESS) return false;
+    return std::any_of(exts.begin(), exts.begin() + n,
+                       [name](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+}
+
+// What the runtime cannot do without (gpu_profile.hpp check_offers), as this device reports it. A device below Vulkan 1.2
+// does not know the structures and leaves them zero: missing, as it is for the runtime, which asks for them this way.
+GpuOffers query_offers(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f.pNext = &f12;
+    if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(gpu, &f);
+    GpuOffers o;
+    o.api_major = VK_VERSION_MAJOR(props.apiVersion);
+    o.api_minor = VK_VERSION_MINOR(props.apiVersion);
+    o.int64 = f.features.shaderInt64 == VK_TRUE;
+    o.int16 = f.features.shaderInt16 == VK_TRUE;
+    o.int8 = f12.shaderInt8 == VK_TRUE;
+    o.buffer_address = f12.bufferDeviceAddress == VK_TRUE;
+    o.runtime_array = f12.runtimeDescriptorArray == VK_TRUE;
+    o.sampled_non_uniform = f12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE;
+    o.partially_bound = f12.descriptorBindingPartiallyBound == VK_TRUE;
+    o.sampled_after_bind = f12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
+    o.storage_after_bind = f12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE;
+    return o;
+}
+
 }  // namespace
+
+uint32_t gpu_problem() { return g_gpu_problem.load(std::memory_order_acquire); }
 
 bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, const VkDriverConfig* driver) {
     if (device_ != VK_NULL_HANDLE) return true;
@@ -428,7 +470,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         MLR_LOGW(kTag, "Vulkan starts without a window: the picture appears when the surface comes");
     }
 
-    if (!create_instance(inst_exts, driver)) return false;
+    if (!create_instance(inst_exts, driver)) {
+        set_gpu_problem(GpuProblem::kNoDevice, GpuAdvice::kNone);
+        return false;
+    }
 
     uint32_t gpu_count = 0;
     vkEnumeratePhysicalDevices(instance_, &gpu_count, nullptr);
@@ -442,11 +487,25 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 #endif
     if (gpu_count == 0) {
         MLR_LOGE(kTag, "No Vulkan physical devices");
+        set_gpu_problem(GpuProblem::kNoDevice, GpuAdvice::kNone);
         return false;
     }
     std::vector<VkPhysicalDevice> gpus(gpu_count);
     vkEnumeratePhysicalDevices(instance_, &gpu_count, gpus.data());
+    // The first one, in the loader's order. Only where it lacks what the runtime needs, another that has it (a PC with an
+    // old integrated GPU listed first; a phone has one).
     physical_device_ = gpus[0];
+    if (gpu_count > 1 && check_offers(query_offers(gpus[0])).problem != GpuProblem::kNone) {
+        for (uint32_t i = 1; i < gpu_count; ++i) {
+            VkPhysicalDeviceProperties other{};
+            vkGetPhysicalDeviceProperties(gpus[i], &other);
+            if (other.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;  // Linux lists its software renderer too
+            if (check_offers(query_offers(gpus[i])).problem != GpuProblem::kNone) continue;
+            MLR_LOGW(kTag, "Of %u Vulkan devices the first lacks what the runtime needs: number %u is taken", gpu_count, i + 1);
+            physical_device_ = gpus[i];
+            break;
+        }
+    }
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(physical_device_, &props);
@@ -477,19 +536,38 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                  types.c_str(), static_cast<int>(find_memory_type(~0u, coh)),
                  static_cast<int>(find_memory_type(~0u, coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)));
     }
-    if (props.apiVersion >= VK_API_VERSION_1_2 && vkGetPhysicalDeviceProperties2) {
+    GpuFacts facts;
+    facts.vendor_id = props.vendorID;
+    facts.device_id = props.deviceID;
+    facts.driver_version = props.driverVersion;
+    facts.device_name = props.deviceName;
+    // The extension: Turnip calls itself Vulkan 1.0 on the Adreno 610 and 702 (no hardware multiview) and still answers.
+    if (vkGetPhysicalDeviceProperties2 && (props.apiVersion >= VK_API_VERSION_1_2 ||
+                                           offers_extension(physical_device_, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME))) {
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &drv;
         vkGetPhysicalDeviceProperties2(physical_device_, &p2);
-        driver_is_turnip_ = drv.driverID == VK_DRIVER_ID_MESA_TURNIP;
-        driver_is_qualcomm_ = drv.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+        facts.driver_id = static_cast<uint32_t>(drv.driverID);
+        facts.driver_name = drv.driverName;
+        facts.driver_info = drv.driverInfo;
         MLR_LOGI(kTag, "Driver [%s]: id=%d name='%s' info='%s' driverVersion=0x%08x conformance=%u.%u.%u.%u",
                  driver_label_.c_str(), static_cast<int>(drv.driverID), drv.driverName, drv.driverInfo,
                  props.driverVersion, drv.conformanceVersion.major, drv.conformanceVersion.minor,
                  drv.conformanceVersion.subminor, drv.conformanceVersion.patch);
     } else {
         MLR_LOGI(kTag, "Driver [%s]: driverVersion=0x%08x", driver_label_.c_str(), props.driverVersion);
+    }
+    profile_ = make_gpu_profile(facts);
+    const GpuVerdict verdict = check_offers(query_offers(physical_device_));
+    const GpuAdvice advice = advice_for(profile_);
+    // A game that calls Vulkan itself brings shaders of its own: what the translator needs is no matter to it.
+    set_gpu_problem(game_vulkan_ ? GpuProblem::kNone : verdict.problem, advice);
+    if (verdict.problem != GpuProblem::kNone) {
+        MLR_LOGE(kTag, "This driver lacks what the runtime needs: %s. %s; %s", verdict.missing.c_str(),
+                 verdict.problem == GpuProblem::kOldVulkan ? "Depth, stencil and culling state will be wrong"
+                                                           : "It refuses the translated shaders, the picture stays black",
+                 advice_text(advice));
     }
 
 #ifdef __ANDROID__
@@ -526,6 +604,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     }
     if (graphics_qf_ == UINT32_MAX) {
         MLR_LOGE(kTag, "No suitable graphics queue family");
+        set_gpu_problem(GpuProblem::kNoDevice, advice);
         return false;
     }
 
@@ -859,10 +938,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              max_sampler_aniso_, vk12.samplerMirrorClampToEdge);
     // robustBufferAccess (launcher Debug switch, Adreno 830 DEVICE_LOST hunt, from CyPort 0.1.296): out-of-range vertex
     // attribute fetches and descriptor buffer accesses read zeros instead of faulting. Off by default (bounds checks).
-    // Always on for Arm's Mali: a bad read ends the whole queue there, and its buffer descriptors are checked by the
-    // hardware anyway.
-    const bool robust_mali = props.vendorID == 0x13B5;
-    const bool robust_wanted = robust_buffer_on_ || robust_mali;
+    // Always on for Arm's Mali (GpuPolicy::robust_buffers).
+    const bool robust_wanted = robust_buffer_on_ || profile_.policy.robust_buffers;
     enable_feat2.features.robustBufferAccess = robust_wanted ? feat2.features.robustBufferAccess : VK_FALSE;
     MLR_LOGI(kTag, "robustBufferAccess=%u -> %s", feat2.features.robustBufferAccess,
              !robust_wanted ? "off" : !feat2.features.robustBufferAccess ? "unsupported"
@@ -924,6 +1001,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                  "maxTessellationPatchSize=%u", feat2.features.tessellationShader,
                  tp.limits.maxTessellationGenerationLevel, tp.limits.maxTessellationPatchSize);
     }
+    // [[sample_id]], [[sample_position]] and per-sample interpolation: the shaders declare SampleRateShading, which needs
+    // the feature. Not enabled before 2026-12; the drivers took the shaders all the same.
+    enable_feat2.features.sampleRateShading = feat2.features.sampleRateShading;
     // [[clip_distance]] vertex outputs (12592 vertex shaders in the main cache) -> BuiltIn ClipDistance.
     enable_feat2.features.shaderClipDistance = feat2.features.shaderClipDistance;
     MLR_LOGI(kTag, "Clip: shaderClipDistance=%u maxClipDistances=%u; varyings: maxVertexOutputComponents=%u "
@@ -1198,10 +1278,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
         const bool range_ok = props.limits.maxUniformBufferRange >= 65536u &&
                               props.limits.minUniformBufferOffsetAlignment <= 256u;
-        const bool turnip_ok = driver_is_turnip_ && turnip_loop_ubo_requested_;
+        const bool qualcomm_ok = profile_.policy.ubo_cbuffers && !profile_.policy.ubo_cbuffers_exact;
+        const bool turnip_ok = profile_.turnip() && turnip_loop_ubo_requested_;
         // Mali, on every driver for it: blocks of whole vectors bound at the buffer's own address (set_ubo_cbuffers_exact).
-        const bool mali_ok = props.vendorID == 0x13B5 && props.limits.minUniformBufferOffsetAlignment <= 16u;
-        if ((driver_is_qualcomm_ || turnip_ok || mali_ok) && pd_ext && layout_ok && range_ok) {
+        const bool mali_ok = profile_.policy.ubo_cbuffers_exact && props.limits.minUniformBufferOffsetAlignment <= 16u;
+        if ((qualcomm_ok || turnip_ok || mali_ok) && pd_ext && layout_ok && range_ok) {
             dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             en12.uniformBufferStandardLayout = vk12.uniformBufferStandardLayout;
             ubo_cbuffers_ = true;
@@ -1210,7 +1291,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         MLR_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u Mali=%u Turnip=%u (loop-UBO switch=%u) push_descriptor=%u "
                  "uniformBufferStandardLayout=%u scalarBlockLayout=%u maxUniformBufferRange=%u "
                  "minUniformBufferOffsetAlignment=%llu -> %s",
-                 driver_is_qualcomm_ ? 1u : 0u, mali_ok ? 1u : 0u, driver_is_turnip_ ? 1u : 0u,
+                 qualcomm_ok ? 1u : 0u, mali_ok ? 1u : 0u, profile_.turnip() ? 1u : 0u,
                  turnip_loop_ubo_requested_ ? 1u : 0u, pd_ext ? 1u : 0u,
                  vk12.uniformBufferStandardLayout,
                  vk12.scalarBlockLayout, props.limits.maxUniformBufferRange,
@@ -1274,7 +1355,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // CyPort 0.1.283 on Mali-G720 / G615 created ~100 ray tracing pipelines whose functionHandleWithFunction handles
     // were id 0, and both Mali runs lost the device (translation faults) with ray query enabled. Without the
     // extensions the game sees no ray tracing support and keeps its rasterised paths. Other vendors: unchanged.
-    const bool mali_rt_blocked = props.vendorID == 0x13B5 && !mali_ray_query_;
+    const bool mali_rt_blocked = profile_.policy.ray_query_needs_marker && !mali_ray_query_;
     if (rt_usable && ray_query_requested_ && mali_rt_blocked) {
         MLR_LOGW(kTag, "Ray query: ARM Mali -> NOT enabled (ray tracing on Mali is unverified)");
     }
@@ -1410,8 +1491,38 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         vela::release_device();
     }
     if (!vela::device_prep().note.empty()) MLR_LOGI(kTag, "%s", vela::device_prep().note.c_str());
+    if (dev_rc == VK_ERROR_EXTENSION_NOT_PRESENT || dev_rc == VK_ERROR_FEATURE_NOT_PRESENT ||
+        dev_rc == VK_ERROR_INITIALIZATION_FAILED) {
+        // The driver refuses something it said it has. Everything asked for above is optional but the core features and
+        // the swapchain: without the rest a game is slower or misses an effect, and it runs.
+        MLR_LOGW(kTag, "vkCreateDevice refused %zu extensions and their features (%d): a second try with the core "
+                 "features and the swapchain alone", dev_exts.size(), dev_rc);
+        const bool swapchain = std::any_of(dev_exts.begin(), dev_exts.end(), [](const char* e) {
+            return std::strcmp(e, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
+        });
+        dev_exts.clear();
+        if (swapchain) dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        en13.pNext = nullptr;
+        enable_feat2.features.sparseBinding = VK_FALSE;
+        enable_feat2.features.sparseResidencyBuffer = VK_FALSE;
+        enable_feat2.features.sparseResidencyAliased = VK_FALSE;
+        has_display_timing_ = has_hdr_metadata_ = has_depth_clip_control_ = has_filter_cubic_ = false;
+        has_buffer_marker_ = has_device_fault_ = has_dyn_depth_clamp_ = has_exec_props_ = false;
+        has_raster_order_color_ = has_gpl_ = gpl_fast_linking_ = has_module_ids_ = false;
+        has_img_compression_query_ = has_image_atomic64_ = has_ray_query_ = false;
+        has_dmabuf_export_ = has_memory_fd_ = has_cs_derivatives_ = has_android_buffers_ = false;
+        sparse_heaps_ = placed_maps_ = unmap_reserve_ = ubo_cbuffers_ = ubo_cbuffers_exact_ = false;
+        vrs_size_ = 0;
+        texel_buffer_align_single_ = false;
+        min_texel_buffer_align_ = props.limits.minTexelBufferOffsetAlignment;
+        dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
+        dev_rc = vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+    }
     if (dev_rc != VK_SUCCESS) {
-        MLR_LOGE(kTag, "vkCreateDevice failed");
+        MLR_LOGE(kTag, "vkCreateDevice failed: %d (%s)", dev_rc, profile_text(profile_).c_str());
+        device_ = VK_NULL_HANDLE;
+        set_gpu_problem(GpuProblem::kNoDevice, advice);
         return false;
     }
     // First thing after the device exists, before vkGetDeviceQueue and before any other thread can record: the
@@ -1448,7 +1559,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         game_vulkan_info_.extensions.assign(dev_exts.begin(), dev_exts.end());
     }
     // ARM Mali: GPU load and clock from the GPU's hardware counters into the log (sysfs is closed on MediaTek phones).
-    if (props.vendorID == 0x13B5) mali::start();
+    if (profile_.mali()) mali::start();
     if (has_display_timing_) {
         get_refresh_cycle_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
             vkGetDeviceProcAddr(device_, "vkGetRefreshCycleDurationGOOGLE"));
@@ -1519,10 +1630,18 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.queueFamilyIndex = graphics_qf_;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    vkCreateCommandPool(device_, &cpci, nullptr, &command_pool_);
+    if (const VkResult rc = vkCreateCommandPool(device_, &cpci, nullptr, &command_pool_); rc != VK_SUCCESS) {
+        MLR_LOGE(kTag, "vkCreateCommandPool failed: %d", rc);
+        return false;
+    }
 
     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_);
+    if (const VkResult rc = vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_); rc != VK_SUCCESS) {
+        MLR_LOGW(kTag, "vkCreatePipelineCache failed: %d; pipelines are made without a cache", rc);
+        pipeline_cache_ = VK_NULL_HANDLE;
+    }
+
+    log_gpu_summary(props, verdict.missing);
 
     if (suballoc_requested_) {
         allocator_ = std::make_unique<GpuAllocator>(*this);
@@ -1538,6 +1657,42 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         }
     }
     return true;
+}
+
+// One line for a player's log: which GPU and driver, and which of the runtime's ways were taken on it.
+void VkContext::log_gpu_summary(const VkPhysicalDeviceProperties& props, const std::string& missing) const {
+    std::string ways, without;
+    const auto way = [](std::string& list, const char* what) {
+        list += list.empty() ? "" : ", ";
+        list += what;
+    };
+    const auto have = [&](bool on, const char* what) { way(on ? ways : without, what); };
+    way(ways, ubo_cbuffers_exact_ ? "constant buffers as UBOs at their own address"
+              : ubo_cbuffers_     ? "constant buffers as UBOs"
+                                  : "constant buffers by address");
+    way(ways, translated_subgroup_size_ != kTranslatorWave ? "waves NOT of 64 lanes"
+              : wave64_pinned_stages_                      ? "waves pinned to 64 lanes"
+                                                           : "64-lane waves");
+    if (robust_buffer_on_ || profile_.policy.robust_buffers) way(ways, "robust buffers");
+    have(texel_buffer_views_, "texel buffer views");
+    have(storage_texel_buffers_, "texel buffer writes");
+    have(has_gpl_, "pipeline libraries");
+    have(has_module_ids_, "module identifiers");
+    have(has_raster_order_color_, "ordered framebuffer fetch");
+    have(has_float16_, "16-bit floats");
+    have(has_buffer_atomic64_, "64-bit buffer atomics");
+    have(has_image_atomic64_, "64-bit image atomics");
+    have(has_draw_indirect_count_, "draw counts from the GPU");
+    have(has_tessellation_, "tessellation");
+    if (clip_distance_emulated_) way(without, "clip distances (emulated)");
+    have(has_ray_query_, "ray queries");
+    have(has_buffer_marker_, "buffer markers");
+    have(has_device_fault_, "fault reports");
+    MLR_LOGI(kTag, "GPU summary: %s, id 0x%08x, %s | Vulkan %u.%u.%u, driver [%s] | needed and missing: %s | in use: %s | "
+             "without: %s", props.deviceName, props.deviceID, profile_text(profile_).c_str(),
+             VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
+             driver_label_.c_str(), missing.empty() ? "nothing" : missing.c_str(), ways.c_str(),
+             without.empty() ? "-" : without.c_str());
 }
 
 bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint32_t height) {
@@ -2695,7 +2850,7 @@ bool VkContext::create_buffer(
         out_buf.memory = VK_NULL_HANDLE;
         return false;
     }
-    out_buf.zeroed = !reused && driver_is_turnip_;
+    out_buf.zeroed = !reused && profile_.turnip();
     out_buf.size = size;
     out_buf.alloc_bytes = req.size;
     out_buf.mapped = mapped;

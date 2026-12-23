@@ -255,6 +255,8 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     std::vector<uint64_t> linked_keys;
     // Arm's Mali: what was found out about the kernel's barriers (group_parts::Rule); 0 = not looked at.
     std::atomic<uint8_t> group_rule{0};
+    // Arm's Mali, MACHLATOR_PASS_OVERLAP: pass_overlap::Access bits; 0 = not looked at.
+    std::atomic<uint8_t> memory_access{0};
     // particles::recognise: one of the kernels built before the start, and its key in their file.
     KernelKind kind = KernelKind::None;
     uint64_t pack_key = 0;
@@ -576,10 +578,38 @@ struct MlrMTLCommandQueue : objc::ObjcObject {};
 
 struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
 
+// The VkCommandBuffer a Metal command buffer records into. With MACHLATOR_JOIN_PASSES (pass_join, metal_runtime_rec_pass_join.inl)
+// the render pass of an ended encoder may still be open in it, for the next encoder to go on with. Whoever takes the handle
+// to record anything ends that pass first, so nobody else has to know; comparing and assigning touch nothing.
+struct CmdHandle {
+    VkCommandBuffer raw = VK_NULL_HANDLE;
+    bool left_open = false;
+    operator VkCommandBuffer() {
+        if (__builtin_expect(left_open, 0)) {
+            left_open = false;
+            vkCmdEndRenderPass(raw);
+        }
+        return raw;
+    }
+    CmdHandle& operator=(VkCommandBuffer c) {
+        raw = c;
+        left_open = false;
+        return *this;
+    }
+    bool operator==(VkCommandBuffer c) const { return raw == c; }
+    bool operator!=(VkCommandBuffer c) const { return raw != c; }
+};
+
 struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
     Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    CmdHandle cmd;
+    // The pass left open in cmd (CmdHandle::left_open): its render area, layers, attachment slots, and with pass_overlap the
+    // pass that waits for the fragment work before it, if this one did not.
+    VkRect2D open_area{};
+    uint32_t open_layers = 0;
+    RtSignature open_sig{};
+    VkRenderPass open_overlap_again = VK_NULL_HANDLE;
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
     VkSemaphore render_done_sem = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -660,6 +690,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // next pass directly follows it) and that pass's attachment hash.
     uint32_t enc_since_rp = 1;
     uint64_t last_rp_att_hash = 0;
+    pass_overlap::Chain overlap_chain{};  // Mali: may the next pass's vertex work go beside this one's fragments
     // Pipeline state last added to this command buffer's fault trace (trace_cb collapses repeats anyway): repeated
     // binds of one PSO skip the trace's string building and lock. Atomic: parallel sub-encoders share the buffer.
     std::atomic<const void*> last_traced_pso{nullptr};

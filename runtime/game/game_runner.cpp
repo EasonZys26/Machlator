@@ -2448,6 +2448,10 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
         MLR_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;
     }
+    if (vk_ctx.gpu().turnip() && !cfg.vk_driver_lib.empty() && !is_turnip_driver(cfg)) {
+        MLR_LOGW(kTag, "The driver %s is a Turnip whose name does not say so: the Turnip settings of the launcher and the "
+                 "runtime's own TU_DEBUG choices were not applied to it", cfg.vk_driver_lib.c_str());
+    }
     configure_hdr_output(m, cfg.hdr_output, vk_ctx);
     if (vk_ctx.game_vulkan()) {
         const GameProfile* const profile = active_profile();

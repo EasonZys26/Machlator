@@ -156,7 +156,10 @@
     <string name="switch_factory_objects">Игры, упакованные nxnative: прочитанные для игры файлы, тексты и описания шейдеров освобождаются после использования. «0» = остаются в памяти до конца игры.</string>
     <string name="switch_metal4_scaler">Игры, упакованные nxnative, в настройках которых выбран MetalFX: картинку увеличивает MetalFX. «0» = игра его не находит и увеличивает картинку сама.</string>
     <string name="switch_icb_unpack">Для сравнения. Пакеты отрисовок, которые видеокарта готовит сама (Assassin\'s Creed Shadows), идут через копию буфера команд игры, как до 0.5.88, а не прямо из таблиц игры.</string>
+    <string name="switch_join_passes">Проверка скорости: если игра продолжает рисовать в ту же картинку новым шагом, видеокарта остаётся в том же проходе, а не записывает картинку в память и не читает её обратно. Path of Exile 2 делает так около десяти раз за кадр. Сравните FPS в одном и том же месте с ней и без неё и посмотрите на края дыма, тумана и воды.</string>
+    <string name="switch_pass_overlap">Проверка скорости для Mali от Arm: видеокарта обрабатывает фигуры прохода, пока ещё закрашивает пиксели предыдущего, если фигурам ничего оттуда не нужно. Сравните FPS в одном и том же месте с ней и без неё и посмотрите, не мерцают и не пропадают ли фигуры. На других видеокартах не действует.</string>
     <string name="switch_row_loads">Проверка скорости. Шейдеры читают матрицы костей и данные экземпляров целыми строками, а не по одному числу. Сравните FPS в одном и том же месте с ней и без неё. Первый запуск с ней собирает шейдеры заново.</string>
+    <string name="switch_mali_const_hoist">Проверка скорости для Mali с собственным драйвером телефона. Шейдеры читают константы там, где они нужны, а не все сразу в начале; с PanVK так всегда. Сравните FPS в одном и том же месте с ней и без неё. Первый запуск с ней собирает шейдеры заново.</string>
     <string name="blue">Голубой</string>
     <string name="bottom_menu">Нижнее меню</string>
     <string name="bottom_menu_note">Закреплённое занимает весь край экрана. В альбомном положении меню слева.</string>
@@ -675,6 +678,15 @@
     <string name="gog_did_not_renew_the_sign">"GOG не продлил вход: "</string>
     <string name="gog_has_no_mac_build_of">У GOG нет сборки этой игры под Mac, которую можно поставить по файлам (только пакет-установщик или ничего).</string>
     <string name="good">Хорошее</string>
+    <string name="gpu_advice_noconform">Включите для игры флаг Turnip «noconform».</string>
+    <string name="gpu_advice_other_build">Попробуйте другую сборку драйвера.</string>
+    <string name="gpu_advice_panvk">Может помочь драйвер PanVK: установите его и выберите для игры.</string>
+    <string name="gpu_advice_too_old">Этот GPU слишком старый для игр.</string>
+    <string name="gpu_advice_turnip">Установите драйвер Turnip и выберите его для игры.</string>
+    <string name="gpu_problem_no_bindless">В этом графическом драйвере нет функций, без которых игры не работают: картинка может остаться чёрной.</string>
+    <string name="gpu_problem_no_device">Графический драйвер не запустился.</string>
+    <string name="gpu_problem_no_int64">В этом графическом драйвере нет 64-битных целых чисел в шейдерах: картинка может остаться чёрной.</string>
+    <string name="gpu_problem_old_vulkan">Этот графический драйвер старше Vulkan 1.3: картинка будет неправильной.</string>
     <string name="gpu_breadcrumbs">GPU breadcrumbs</string>
     <string name="gpu_diagnostics">Диагностика GPU</string>
     <string name="gpu_fault_list_reset_all_shaders">Список сбоев GPU сброшен: все шейдеры работают по-настоящему со следующего запуска.</string>

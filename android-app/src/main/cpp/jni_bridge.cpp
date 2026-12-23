@@ -1467,6 +1467,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetFsrFgHint(JNIEnv* /*env*/, jclas
     return static_cast<jint>(machlator::gfx::metal::present_fg_fsr_hint());
 }
 
+// What the graphics driver lacks for the games (gpu_profile.hpp problem_code), 0 = nothing or not known yet.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetGpuProblem(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(machlator::gfx::vk::gpu_problem());
+}
+
 // CPU cores the game may run on: bit i = core i. Applied to every thread the process has now; threads created later
 // inherit the mask of the thread that creates them. Returns the number of threads the kernel refused (0 = all set),
 // -1 when the mask names no core.

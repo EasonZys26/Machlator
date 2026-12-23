@@ -15,6 +15,7 @@
 #include <mutex>
 #include "../../core/logger.hpp"
 #include "constexpr_sampler.hpp"
+#include "spirv_helpers.hpp"
 #include "spirv_relaxed.hpp"
 #include "spirv_undef.hpp"
 
@@ -1011,6 +1012,7 @@ bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t
                                 std::vector<uint32_t>* linked_uses) {
     if (!air::AirLowering(fn, out_spirv, out_error, linked, linked_uses).run()) return false;
     merge_image_fences_spirv(out_spirv);
+    if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) keep_helpers_through_reads(out_spirv);
     return true;
 }
 

@@ -2155,9 +2155,10 @@ fragment float4 f(depthcube<float> t [[texture(0)]], sampler s [[sampler(0)]], f
 }
 
 // Constant buffers read as uniform blocks (set_ubo_cbuffers): the same kernel by address, through blocks bound at an address
-// rounded down to 256 (Qualcomm) and through blocks bound at the address itself (Mali). tests/test_shaders/run_ubo_exec_test.py
-// runs the three modules on the PC's software Vulkan driver and compares what they write.
-TEST(UniformBlocks, ThreeWaysOfOneKernel) {
+// rounded down to 256 (Qualcomm) and through blocks bound at the address itself (Mali); the first and the last also with the
+// constant loads left where they are used (set_const_hoist, PanVK). tests/test_shaders/run_ubo_exec_test.py runs the modules on
+// the PC's software Vulkan driver and compares what they write.
+TEST(UniformBlocks, FiveWaysOfOneKernel) {
     const std::string src = std::string(kPrelude) + R"(
 struct U {
     float4 a;
@@ -2205,9 +2206,12 @@ kernel void ubo_three_ways(constant U& u [[buffer(0)]], constant Tight& t [[buff
         const char* name;
         bool blocks, exact;
         int variables;
+        bool hoist = true;
     };
+    std::map<std::string, std::vector<uint32_t>> modules;
     // By address: none. Rounded down: every constant buffer. At the address: not Small, which needs only 8 bytes.
-    for (const Way& w : {Way{"ubo_exec_base", false, false, 0}, Way{"ubo_exec_rounded", true, false, 4}, Way{"ubo_exec_exact", true, true, 3}}) {
+    for (const Way& w : {Way{"ubo_exec_base", false, false, 0}, Way{"ubo_exec_rounded", true, false, 4}, Way{"ubo_exec_exact", true, true, 3},
+                         Way{"ubo_exec_base_placed", false, false, 0, false}, Way{"ubo_exec_exact_placed", true, true, 3, false}}) {
         air::AirModule mod;
         MetallibFunction fn;
         std::string err;
@@ -2224,11 +2228,14 @@ kernel void ubo_three_ways(constant U& u [[buffer(0)]], constant Tight& t [[buff
         }
         set_ubo_cbuffers(w.blocks);
         set_ubo_cbuffers_exact(w.exact);
+        set_const_hoist(w.hoist);
         std::vector<uint32_t> spv;
         const std::string why = lower_and_write(w.name, fn, mod, spv);
         set_ubo_cbuffers(false);
         set_ubo_cbuffers_exact(false);
+        set_const_hoist(true);
         ASSERT_EQ(why, "") << w.name;
+        modules[w.name] = spv;
         int variables = 0, by_address = 0;
         std::map<uint32_t, uint32_t> pointer_class;
         for (size_t i = 5; i < spv.size(); i += std::max<uint32_t>(1, spv[i] >> 16)) {
@@ -2240,6 +2247,7 @@ kernel void ubo_three_ways(constant U& u [[buffer(0)]], constant Tight& t [[buff
         EXPECT_EQ(variables, w.variables) << w.name;
         std::printf("%s: %zu words, %d uniform blocks, %d reads by address\n", w.name, spv.size(), variables, by_address);
     }
+    EXPECT_NE(modules["ubo_exec_base"], modules["ubo_exec_base_placed"]);
 }
 
 // ---- the shape SPIRV-Cross gives its Metal source ----

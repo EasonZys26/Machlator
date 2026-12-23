@@ -668,6 +668,11 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeGetFsrFgHint(): Int
 
+    // What the graphics driver lacks for the games, known once Vulkan has started (GpuProblem.text; 0 = nothing). One
+    // stored number: also after nativeRunGame returned because Vulkan did not start.
+    @JvmStatic
+    external fun nativeGetGpuProblem(): Int
+
     // CPU cores the game may run on (bit i = core i), applied to every thread of the process; threads created later
     // inherit it. Returns how many threads the kernel refused (0 = applied to all), -1 for an empty mask.
     @JvmStatic

@@ -70,8 +70,8 @@ struct FakeKernel {
         }
         if (request == kgsl::kReadTimestamp) {
             auto* t = static_cast<kgsl::ReadTimestamp*>(arg);
-            if (!reads_queued || t->context_id != id || t->type != kgsl::kQueued) return fail(EINVAL);
-            t->timestamp = queued;
+            if (!reads_queued || t->context_id != id || (t->type != kgsl::kQueued && t->type != kgsl::kFinished)) return fail(EINVAL);
+            t->timestamp = t->type == kgsl::kQueued ? queued : retired;
             return 0;
         }
         if (request == kgsl::kWaitTimestamp) {
@@ -227,6 +227,31 @@ static void test_survived_calls() {
     }
 }
 
+// A wait of 0 ms is a question, and the kernel is not made to wait for the answer.
+static void test_polls() {
+    using kgsl::Poll;
+    FakeKernel k;
+    k.queued = 105;
+    const auto poll = [&k](uint32_t timestamp, uint32_t timeout, uint32_t id = 7) {
+        kgsl::WaitTimestamp w{id, timestamp, timeout};
+        return kgsl::poll_of(k, 3, kgsl::kWaitTimestamp, &w);
+    };
+    check(poll(99, 0) == Poll::kDone && poll(100, 0) == Poll::kDone, "what is finished is done");
+    check(poll(101, 0) == Poll::kPending && poll(105, 0) == Poll::kPending, "what is not is pending");
+    check(k.retired == 100, "and nobody waited for it");
+    k.interrupted = 2;
+    check(poll(101, 0) == Poll::kPending, "an interrupted question is asked again");
+    const int before = k.calls;
+    check(poll(101, 1) == Poll::kNotAPoll && poll(101, 0xFFFFFFFFu) == Poll::kNotAPoll, "real waits stay the kernel's");
+    kgsl::ReadTimestamp other{};
+    check(kgsl::poll_of(k, 3, kgsl::kReadTimestamp, &other) == Poll::kNotAPoll &&
+              kgsl::poll_of(k, 3, kgsl::kWaitTimestamp, nullptr) == Poll::kNotAPoll && k.calls == before,
+          "and so do other calls, without a question");
+    check(poll(101, 0, 8) == Poll::kNotAPoll, "a context the kernel does not know: the wait itself tells the error");
+    k.retired = 3;
+    check(poll(0xFFFFFFFEu, 0) == Poll::kDone && poll(4, 0) == Poll::kPending, "also over the wrap");
+}
+
 int main() {
     using kgsl::Call;
     // ---- which calls count
@@ -287,6 +312,7 @@ int main() {
         check(taken == kgsl::Survived::kBurst && many.count == kgsl::Survived::kBurst, "counted once from any thread");
     }
     test_survived_calls();
+    test_polls();
     check(kgsl::behind(1240, 1234) == 6 && kgsl::behind(3, 0xFFFFFFFEu) == 5, "distance of timestamps, also over the wrap");
 
     // ---- what a command buffer held
