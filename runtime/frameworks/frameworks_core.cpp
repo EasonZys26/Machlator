@@ -2846,6 +2846,11 @@ struct GCElementObj : objc::ObjcObject {
     GCElementObj* parts[6];  // pad only: up, down, left, right, xAxis, yAxis
     const char* name;
     void* gamepad;
+    // For the interface of macOS 14 (frameworks_gc_live_input.inl).
+    const char* input_name;  // its GCInput name; none for the parts of a pad
+    void* live_value;        // -valueDidChangeHandler, -pressedDidChangeHandler, -touchedDidChangeHandler
+    void* live_pressed;
+    void* live_touched;
 };
 struct GCGamepadObj : objc::ObjcObject {
     GCElementObj* buttons[kSlotPadBase];  // indexed by GcSlot (A..RT)
@@ -2855,6 +2860,8 @@ struct GCGamepadObj : objc::ObjcObject {
     void* controller;
     bool is_snap;              // a -capture snapshot: elements read `snap`, not the live values
     float snap[kSlotCount];
+    double when[kSlotCount];   // a state of -[GCController input]: when each value came, and the newest of them
+    double stamp;
 };
 struct GCControllerObj : objc::ObjcObject {
     GCGamepadObj* gamepad;
@@ -2868,11 +2875,22 @@ VirtualGamepadState g_gp_pending;
 std::atomic<uint32_t> g_gp_seq{0};
 uint32_t g_gp_seen_seq = 0;
 std::atomic<float> g_gp_values[kSlotCount];  // state last delivered to the game (what -value reports)
+// When each value was shown to the game, and the last time anything was: the times -[GCController input] and its states
+// give (seconds, event_timestamp). Not gc_last_event: that is the newest input, which the game may not have been shown yet.
+std::atomic<double> g_gp_when_s[kSlotCount];
+std::atomic<double> g_gp_shown_s{0.0};
 GCControllerObj* g_vctrl = nullptr;
+std::function<GCControllerObj*(bool snapshot)> g_gc_build_controller;  // register_virtual_game_controller
 std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler
 bool pad_has_handlers() { return g_gc_handlers_set.load(std::memory_order_acquire); }
 std::atomic<bool> g_gc_element_handlers_set{false};  // ... on single buttons / sticks, not on the whole pad only
 std::atomic<bool> g_gc_pad_read{false};       // the game asked the controller for its profile (gc_gamepad_read_by_game)
+// frameworks_gc_live_input.inl
+void register_gc_live_input(objc::ObjcClass* cls_ctrl, objc::ObjcClass* cls_elem, objc::ObjcClass* cls_btn,
+                            objc::ObjcClass* cls_axis, objc::ObjcClass* cls_pad);
+void register_gc_live_symbols(loader::SymbolResolver& resolver);
+void gc_live_input_changed(const float* ov, const float* nv);
+bool gc_live_input_used();
 
 constexpr float kAnalogPressedThreshold = 0.25f;
 
@@ -3127,7 +3145,9 @@ void pump_virtual_gamepad() {
     // Only value-changed handlers need the player index (Cyberpunk). A game that installs none and polls -value
     // (UE4 / Lies of P never sets -playerIndex) gets the state at once. So does one whose only handler is the whole
     // pad's (Baldur's Gate 3: valueChangedHandler on extendedGamepad, no player index ever; it got no input at all).
-    if ((player < 0 || player >= 4) && g_gc_element_handlers_set.load(std::memory_order_acquire)) {
+    // And one that reads -[GCController input]: Hades packed by NX2Apple names the player at the first press it is shown,
+    // so the press waited for the index and the index for the press.
+    if ((player < 0 || player >= 4) && g_gc_element_handlers_set.load(std::memory_order_acquire) && !gc_live_input_used()) {
         // A plugin that installs the handlers and never sets the index (an engine module names the player:
         // set_unassigned_pad_player; Unity's Rewired, engines/unity/rewired_pad.cpp): macOS delivers input without one.
         if (const int p = g_unassigned_pad_player.load(std::memory_order_acquire); p >= 0 && p < 4) {
@@ -3164,7 +3184,21 @@ void pump_virtual_gamepad() {
     float nv[kSlotCount], ov[kSlotCount];
     gp_compute(st, nv);
     // Publish the whole snapshot first: a handler may read -value of other elements.
-    for (int i = 0; i < kSlotCount; ++i) ov[i] = g_gp_values[i].exchange(nv[i], std::memory_order_relaxed);
+    // The time of the change is always later than the one before it, also for a release held back above: a program may take
+    // a state that is not newer than the last one for one it has seen (NX2Apple's front end does).
+    double at = g_gc_last_event_s[kGcDevPad].load(std::memory_order_relaxed);
+    if (const double last = g_gp_shown_s.load(std::memory_order_relaxed); !(at > last)) {
+        at = event_timestamp();
+        if (!(at > last)) at = std::nextafter(last, last + 1.0);
+    }
+    bool any_changed = false;
+    for (int i = 0; i < kSlotCount; ++i) {
+        ov[i] = g_gp_values[i].exchange(nv[i], std::memory_order_relaxed);
+        if (ov[i] == nv[i]) continue;
+        g_gp_when_s[i].store(at, std::memory_order_relaxed);
+        any_changed = true;
+    }
+    if (any_changed) g_gp_shown_s.store(at, std::memory_order_release);
     GCGamepadObj* gp = g_vctrl->gamepad;
     for (int s = 0; s < kSlotPadBase; ++s) {
         if (nv[s] != ov[s]) gc_fire_button(gp->buttons[s], ov[s], nv[s]);
@@ -3193,6 +3227,7 @@ void pump_virtual_gamepad() {
             gc_fire_gamepad(pad);
         }
     }
+    gc_live_input_changed(ov, nv);
     static uint32_t s_shown_buttons = 0;
     log_pad_to_game(st, s_shown_buttons, now_ns);
     s_shown_buttons = st.buttons;
@@ -3440,14 +3475,22 @@ void register_virtual_game_controller() {
         return e;
     };
     // One object graph per controller: the live one (g_vctrl) and kGcSnapshots frozen copies for -capture.
-    auto build_controller = [&](bool snapshot) -> GCControllerObj* {
+    auto build_controller = [=](bool snapshot) -> GCControllerObj* {
     auto* gp = static_cast<GCGamepadObj*>(objc::alloc_object(cls_xbox, sizeof(GCGamepadObj)));
     gp->is_snap = snapshot;
     static const char* kButtonNames[kSlotPadBase] = {
         "buttonA", "buttonB", "buttonX", "buttonY", "leftShoulder", "rightShoulder",
         "leftThumbstickButton", "rightThumbstickButton", "buttonMenu", "buttonOptions", "buttonHome",
         "leftTrigger", "rightTrigger"};
-    for (int s = 0; s < kSlotPadBase; ++s) gp->buttons[s] = new_elem(cls_btn, kGcButton, s, kButtonNames[s], gp);
+    // The names GameController gives them (its GCInput constants).
+    static const char* kInputNames[kSlotPadBase] = {
+        "Button A", "Button B", "Button X", "Button Y", "Left Shoulder", "Right Shoulder", "Left Thumbstick Button",
+        "Right Thumbstick Button", "Button Menu", "Button Options", "Button Home", "Left Trigger", "Right Trigger"};
+    static const char* kPadInputNames[3] = {"Direction Pad", "Left Thumbstick", "Right Thumbstick"};
+    for (int s = 0; s < kSlotPadBase; ++s) {
+        gp->buttons[s] = new_elem(cls_btn, kGcButton, s, kButtonNames[s], gp);
+        gp->buttons[s]->input_name = kInputNames[s];
+    }
     static const char* kPadNames[3] = {"dpad", "leftThumbstick", "rightThumbstick"};
     static const char* kPartNames[3][6] = {
         {"dpad.up", "dpad.down", "dpad.left", "dpad.right", "dpad.xAxis", "dpad.yAxis"},
@@ -3457,18 +3500,15 @@ void register_virtual_game_controller() {
          "rightThumbstick.xAxis", "rightThumbstick.yAxis"}};
     for (int p = 0; p < 3; ++p) {
         GCElementObj* pad = new_elem(cls_pad, kGcPad, p, kPadNames[p], gp);
+        pad->input_name = kPadInputNames[p];
         const int base = kSlotPadBase + p * 6;
         for (int k = 0; k < 4; ++k) pad->parts[k] = new_elem(cls_btn, kGcButton, base + k, kPartNames[p][k], gp);
         for (int k = 4; k < 6; ++k) pad->parts[k] = new_elem(cls_axis, kGcAxis, base + k, kPartNames[p][k], gp);
         gp->pads[p] = pad;
     }
-    // -physicalInputProfile's dictionaries, by the names GameController gives (its GCInput constants and, for the
-    // parts of a direction pad, "<pad> Up" ... "<pad> Y Axis"). SDL has looked up the DualShock touchpad in them since
-    // 2.0.14, and 2.30 and later list a pad's axes and d-pads from them (Hades II's SDL 2.32).
-    static const char* kInputNames[kSlotPadBase] = {
-        "Button A", "Button B", "Button X", "Button Y", "Left Shoulder", "Right Shoulder", "Left Thumbstick Button",
-        "Right Thumbstick Button", "Button Menu", "Button Options", "Button Home", "Left Trigger", "Right Trigger"};
-    static const char* kPadInputNames[3] = {"Direction Pad", "Left Thumbstick", "Right Thumbstick"};
+    // -physicalInputProfile's dictionaries, by those names and, for the parts of a direction pad, "<pad> Up" ...
+    // "<pad> Y Axis". SDL has looked up the DualShock touchpad in them since 2.0.14, and 2.30 and later list a pad's axes
+    // and d-pads from them (Hades II's SDL 2.32).
     static const char* kPartInputNames[6] = {" Up", " Down", " Left", " Right", " X Axis", " Y Axis"};
     enum { kElements, kButtons, kAxes, kDpads };
     std::vector<const void*> keys[4], vals[4];
@@ -3500,6 +3540,7 @@ void register_virtual_game_controller() {
     GCGamepadObj* gp = ctrl->gamepad;
     g_vctrl = ctrl;
     for (auto& s : g_gc_snapshots) s = build_controller(true);
+    g_gc_build_controller = build_controller;
 
     using objc::IMP;
     // GCControllerElement / ButtonInput / AxisInput
@@ -3540,8 +3581,10 @@ void register_virtual_game_controller() {
     objc::register_method(cls_btn, "valueChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->value_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
+    // A handler on the home button says nothing about players: a program may watch it for a menu of its own and read the
+    // rest of the pad in another way, naming a player at the first press (nxnative's front ends).
     objc::register_method(cls_btn, "setPressedChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
-        if (e) gc_set_handler(&e->pressed_handler, blk, "pressedChangedHandler", e->name);
+        if (e) gc_set_handler(&e->pressed_handler, blk, "pressedChangedHandler", e->name, e->slot == kSlotHome);
     }));
     objc::register_method(cls_btn, "pressedChangedHandler", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> void* {
         return e ? __atomic_load_n(&e->pressed_handler, __ATOMIC_ACQUIRE) : nullptr;
@@ -3884,6 +3927,7 @@ void register_virtual_game_controller() {
     for (const char* nil_sel : {"haptics", "light", "motion", "battery"}) {
         objc::register_method(cls_ctrl, nil_sel, reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* { return nullptr; }));
     }
+    register_gc_live_input(cls_ctrl, cls_elem, cls_btn, cls_axis, cls_pad);
     MLR_LOGI(kTag, "GameController: virtual controller %p (extendedGamepad %p) registered", ctrl, gp);
 }
 
@@ -4585,6 +4629,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_app_extra.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
+#include "frameworks_gc_live_input.inl"
 #include "frameworks_controls.inl"
 
 void note_shown_resize() {
@@ -7531,7 +7576,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
              // register_virtual_game_controller's classes (Control imports GCXboxGamepad and GCMouse)
              "GCControllerElement", "GCControllerButtonInput", "GCControllerAxisInput", "GCControllerDirectionPad",
              "GCPhysicalInputProfile", "GCExtendedGamepad", "GCXboxGamepad", "GCMouse", "GCMouseInput",
-             "GCDeviceCursor", "GCKeyboard", "GCKeyboardInput", "GCColor"}) {
+             "GCDeviceCursor", "GCKeyboard", "GCKeyboardInput", "GCColor",
+             "GCControllerLiveInput", "GCControllerInputState", "GCPhysicalInputElementCollection"}) {
         reg_cls(cname);
     }
     for (const char* cname : extra_classes) {
@@ -7725,6 +7771,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     for (const auto& n : kGcInputNames) {
         resolver.register_host_library_symbol("GameController", n.sym, new void*(framework_string_constant(n.name)));
     }
+    register_gc_live_symbols(resolver);
     {
         static float s_gc_haptic_duration_infinite = __FLT_MAX__;
         resolver.register_host_library_symbol("GameController", "_GCHapticDurationInfinite", &s_gc_haptic_duration_infinite);

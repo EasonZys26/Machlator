@@ -91,6 +91,9 @@ const char* system_version_plist() {
 namespace audio {
 ChannelLayoutDesc default_channel_layout(uint32_t) { return {}; }
 }  // namespace audio
+namespace frameworks {
+void hid_gamepad_feed(const VirtualGamepadState&) {}
+}  // namespace frameworks
 namespace frameworks::av {
 void register_pixel_buffer_class(void*) {}
 void register_av_object_classes(objc::ObjcClass*) {}
@@ -1262,6 +1265,118 @@ static void test_protocols() {
     CHECK(adopts(&texture, &resource) && !adopts(&resource, &texture));
 }
 
+// The pad through -[GCController input] (macOS 14), as NX2Apple's front end takes it: no player index until a press has come,
+// a handler of the older interface on the home button only, and in the live handler a -capture whose time must be later
+// than the one taken when the pad was found.
+static std::string g_live;
+static void* g_live_input = nullptr;
+static double g_not_before = 0.0;
+static void test_live_pad_input() {
+    static const Proto linear{0, "GCLinearInput", nullptr, {}}, live{0, "GCDevicePhysicalInput", nullptr, {}},
+        state_proto{0, "GCDevicePhysicalInputState", nullptr, {}}, axis2d{0, "GCDirectionPadElement", nullptr, {}};
+    const auto conforms = [](const void* o, const Proto& p) { return msg<bool>(o, "conformsToProtocol:", static_cast<const void*>(&p)); };
+    const auto name = [](const char* sym) { return constant("GameController", sym); };
+    void* pad = msg(msg(cls("GCController"), "controllers"), "firstObject");
+    CHECK(msg<int64_t>(pad, "playerIndex") == -1);
+    static Block home{.invoke = reinterpret_cast<void*>(+[](void*, void*, float, bool down) { g_live += down ? "H+ " : "H- "; })};
+    msg<void>(msg(msg(pad, "extendedGamepad"), "buttonHome"), "setPressedChangedHandler:", &home);
+    void* in = g_live_input = msg(pad, "input");
+    CHECK(in != nullptr && in == msg(pad, "input") && in == msg(in, "unmappedInput"));
+    CHECK(conforms(in, live) && conforms(in, state_proto));
+    msg<void>(in, "setQueue:", static_cast<void*>(darwin_dispatch_main_q));
+    CHECK(msg(in, "elementValueDidChangeHandler") == nullptr);
+    void* first = msg(in, "capture");
+    CHECK(first != nullptr && first != in && conforms(first, state_proto) && !conforms(first, live));
+    g_not_before = msg<double>(first, "lastEventTimestamp") + msg<double>(first, "lastEventLatency");
+    static Block changed{.invoke = reinterpret_cast<void*>(+[](void*, void* input, void* element) {
+        CHECK(input == g_live_input);
+        void* s = msg(input, "capture");
+        const double at = msg<double>(s, "lastEventTimestamp");
+        if (!(at > g_not_before)) g_live += "old ";
+        const auto down = [&](const char* sym) {
+            return msg<bool>(msg(msg(msg(s, "buttons"), "objectForKeyedSubscript:", constant("GameController", sym)), "pressedInput"), "isPressed");
+        };
+        if (down("_GCInputButtonA")) g_live += "A";
+        if (down("_GCInputLeftTrigger")) g_live += "LT";
+        if (down("_GCInputLeftPaddle") || down("_GCInputXboxPaddleOne") || down("_GCInputButtonShare")) g_live += "?";
+        void* cross = msg(msg(s, "dpads"), "objectForKeyedSubscript:", constant("GameController", "_GCInputDirectionPad"));
+        if (msg<bool>(msg(cross, "left"), "isPressed")) g_live += "<";
+        void* stick = msg(msg(s, "dpads"), "objectForKeyedSubscript:", constant("GameController", "_GCInputLeftThumbstick"));
+        const float x = msg<float>(msg(stick, "xAxis"), "value");
+        if (x != 0.0f) g_live += "x" + std::to_string(static_cast<int>(x * 100.0f + 0.5f));
+        g_live += ":" + text(msg(msg(element, "aliases"), "anyObject")) + " ";
+    })};
+    msg<void>(in, "setElementValueDidChangeHandler:", &changed);
+    CHECK(msg(in, "elementValueDidChangeHandler") == static_cast<void*>(&changed));
+
+    fw::VirtualGamepadState st{};
+    const auto turns = [&](int ms) {
+        fw::set_virtual_gamepad_state(st);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < end) {
+            objc::AutoreleasePoolScope pool;
+            fw::main_run_loop_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return std::exchange(g_live, std::string());
+    };
+    st.buttons = 1u << fw::kVgpA;
+    CHECK_TEXT(turns(120), "A:Button A ");  // shown though the program has named no player
+    st.lx = 0.5f;
+    CHECK_TEXT(turns(120), "Ax50:Left Thumbstick ");
+    void* held = msg(msg(in, "capture"), "retain");
+    void* held_a = msg(msg(held, "buttons"), "objectForKeyedSubscript:", name("_GCInputButtonA"));
+    CHECK(msg<float>(held_a, "value") == 1.0f && conforms(held_a, linear));
+    const double when = msg<double>(held_a, "lastPressedStateTimestamp"), newest = msg<double>(held, "lastEventTimestamp");
+    CHECK(when > 0.0 && newest > when);
+    st.buttons = 1u << fw::kVgpDpadLeft;
+    st.lx = 0.0f;
+    st.lt = 0.75f;
+    CHECK_TEXT(turns(120), "LT<:Button A LT<:Left Trigger LT<:Direction Pad LT<:Left Thumbstick ");
+    st = {};
+    CHECK_TEXT(turns(120), ":Left Trigger :Direction Pad ");
+    // A state that is held keeps its values, whatever came since and however many others were taken.
+    for (int i = 0; i < 200; ++i) {
+        objc::AutoreleasePoolScope pool;
+        CHECK(msg(in, "capture") != held);
+    }
+    CHECK(msg<bool>(held_a, "isPressed") && msg<double>(held, "lastEventTimestamp") == newest);
+    CHECK(msg<uint64_t>(msg(held, "elements"), "count") == 16 && msg<uint64_t>(msg(held, "axes"), "count") == 0);
+    CHECK(conforms(msg(held, "objectForKeyedSubscript:", name("_GCInputRightThumbstick")), axis2d));
+    CHECK(msg(held, "device") == pad && msg(msg(held, "buttons"), "objectForKeyedSubscript:", static_cast<void*>(nullptr)) == nullptr);
+    msg<void>(held, "release");
+    CHECK(sym<void* (*)(int64_t)>("GameController", "_GCInputBackLeftButton")(1) != nullptr);
+    st.buttons = 1u << fw::kVgpHome;
+    CHECK_TEXT(turns(120), "H+ :Button Home ");
+    st = {};
+    turns(120);
+
+    // The states as a queue: a short press is two of them, in order; without room only the newest is left.
+    msg<void>(in, "setElementValueDidChangeHandler:", static_cast<void*>(nullptr));
+    while (msg(in, "nextInputState")) {}
+    msg<void>(in, "setInputStateQueueDepth:", int64_t{8});
+    st.buttons = 1u << fw::kVgpB;
+    fw::set_virtual_gamepad_state(st);
+    st = {};
+    turns(150);
+    void* one = msg(in, "nextInputState");
+    void* two = msg(in, "nextInputState");
+    CHECK(one && two && msg(in, "nextInputState") == nullptr);
+    void* b = msg(one, "objectForKeyedSubscript:", name("_GCInputButtonB"));
+    CHECK(msg<bool>(b, "isPressed") && !msg<bool>(msg(two, "objectForKeyedSubscript:", name("_GCInputButtonB")), "isPressed"));
+    CHECK(msg<double>(two, "lastEventTimestamp") > msg<double>(one, "lastEventTimestamp"));
+    CHECK(msg<int64_t>(two, "changeForElement:", b) == 1);
+    CHECK(msg<int64_t>(two, "changeForElement:", msg(one, "objectForKeyedSubscript:", name("_GCInputButtonA"))) == 0);
+    void* changes = msg(one, "changedElements");
+    CHECK(msg(changes, "nextObject") == b && msg(changes, "nextObject") == nullptr);
+    msg<void>(in, "setInputStateQueueDepth:", int64_t{1});
+    fw::set_virtual_gamepad_state({.buttons = 1u << fw::kVgpB});
+    turns(150);
+    one = msg(in, "nextInputState");
+    CHECK(one && msg(in, "nextInputState") == nullptr);
+    CHECK(!msg<bool>(msg(one, "objectForKeyedSubscript:", name("_GCInputButtonB")), "isPressed"));
+    msg<void>(msg(msg(pad, "extendedGamepad"), "buttonHome"), "setPressedChangedHandler:", static_cast<void*>(nullptr));
+}
 // Keys that are objects: held while they are in, found by their contents when they compare so.
 static int g_keys_gone = 0;
 struct ContentsObj : ObjcObject {
@@ -1649,6 +1764,7 @@ int main(int argc, char** argv) {
     test_storyboard();
     test_code_storyboard();
     test_quick_clicks();
+    test_live_pad_input();
     test_view_frames();
     test_window_queries();
     test_wait_for_events();

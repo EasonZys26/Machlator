@@ -10,6 +10,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -133,12 +134,21 @@ def main() -> int:
         (lists / name).unlink(missing_ok=True)
     exe = WORK / "app_extras_test"
     rt = ROOT / "runtime"
-    subprocess.run([str(c) for c in (
-        tc.ndk_tool("clang++"), "--target=x86_64-linux-android34", "-std=c++20", "-O1", "-g", "-w", "-static",
-        "-Wl,--unresolved-symbols=ignore-all", "-I", rt, TEST_DIR / "app_extras_test.cpp",
-        rt / "objc" / "objc_runtime.cpp", TEST_DIR / "frameworks_core_pc.cpp", rt / "frameworks" / "frameworks_ext.cpp",
-        rt / "frameworks" / "host_net_util.cpp", rt / "frameworks" / "secure_transport.cpp", rt / "loader" / "symbol_resolver.cpp", rt / "loader" / "macho_parser.cpp",
-        rt / "loader" / "macho_mapper.cpp", "-o", exe)], check=True)
+    sources = (TEST_DIR / "app_extras_test.cpp", rt / "objc" / "objc_runtime.cpp", TEST_DIR / "frameworks_core_pc.cpp",
+               rt / "frameworks" / "frameworks_ext.cpp", rt / "frameworks" / "host_net_util.cpp",
+               rt / "frameworks" / "secure_transport.cpp", rt / "loader" / "symbol_resolver.cpp",
+               rt / "loader" / "macho_parser.cpp", rt / "loader" / "macho_mapper.cpp")
+    clang = [str(tc.ndk_tool("clang++")), "--target=x86_64-linux-android34"]
+
+    def compile_one(src: Path) -> str:
+        obj = WORK / (src.stem + ".o")
+        obj.unlink(missing_ok=True)
+        subprocess.run([*clang, "-std=c++20", "-O1", "-g", "-w", "-I", str(rt), "-c", str(src), "-o", str(obj)], check=True)
+        return str(obj)
+
+    with ThreadPoolExecutor(4) as pool:
+        objects = list(pool.map(compile_one, sources))
+    subprocess.run([*clang, "-static", "-Wl,--unresolved-symbols=ignore-all", *objects, "-o", str(exe)], check=True)
     script = (f"d=$(mktemp -d) && cp '{wsl_path(exe)}' $d/ && cp -r '{wsl_path(app)}' $d/Game.app && cp -r '{wsl_path(lists)}'/* $d/ && "
               f"chmod +x $d/app_extras_test && {'APP_EXTRAS_LOG=1 ' if '--log' in sys.argv else ''}"
               f"$d/app_extras_test $d/Game.app; r=$?; "

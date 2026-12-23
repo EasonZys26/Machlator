@@ -2965,12 +2965,29 @@ void* io_entry_properties(uint32_t entry) {
     if (entry == kHidPadService) return hid_service_properties();  // the virtual pad's IOHIDDevice (iokit_hid.cpp)
     return nullptr;
 }
-void* compat_io_service_matching(const char* name) {
-    return io_make_dict({{"IOProviderClass", cf_make_string(name ? name : "")}});
+// A mutable dictionary, as IOKit's: the caller adds what it looks for (a device's vendor) before it searches. Up to 0.5.90
+// it was not, and such an addition was dropped (NX2Apple's front end, log of 2026-12-23).
+void* io_matching_dict(const char* key, const char* value) {
+    using CreateFn = void* (*)(void*, long, const void*, const void*);
+    using SetFn = void (*)(void*, const void*, const void*);
+    static const auto create = reinterpret_cast<CreateFn>(
+        g_resolver ? g_resolver->resolve("CoreFoundation", "_CFDictionaryCreateMutable", true) : nullptr);
+    static const auto set = reinterpret_cast<SetFn>(
+        g_resolver ? g_resolver->resolve("CoreFoundation", "_CFDictionarySetValue", true) : nullptr);
+    static const int kHolds = 0;  // any callbacks: the dictionary holds what is put into it
+    if (!create || !set) return io_make_dict({{key, cf_make_string(value)}});
+    void* const d = create(nullptr, 0, &kHolds, &kHolds);
+    void* const k = cf_make_string(key);
+    void* const v = cf_make_string(value);
+    set(d, k, v);
+    objc::release_object(static_cast<objc::ObjcObject*>(k));
+    objc::release_object(static_cast<objc::ObjcObject*>(v));
+    return d;
 }
+void* compat_io_service_matching(const char* name) { return io_matching_dict("IOProviderClass", name ? name : ""); }
 // IOBSDNameMatching(mainPort, options, bsdName): the matching dictionary { IOBSDName = name }, as IOKit's.
 void* compat_io_bsd_name_matching(uint32_t, uint32_t, const char* name) {
-    return io_make_dict({{"IOBSDName", cf_make_string(name ? name : "")}});
+    return io_matching_dict("IOBSDName", name ? name : "");
 }
 int32_t compat_io_service_get_matching_services(uint32_t, void* matching, uint32_t* it) {
     auto value_of = [&](const char* key) -> std::string {
