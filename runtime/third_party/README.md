@@ -98,6 +98,13 @@ player downloads them on the launcher's Components page (`NpuFiles.kt`) or insta
   - (2026-12-23) `prepare_reactivity` reads the game's motion vectors as well (binding 15): where a pixel's own vector and
     the dilated one lie half an input pixel or more apart (the outline of an object that moves on its own) the pixel
     counts as disoccluded.
+  - (2026-12-24) the same pictures to the last bit with fewer reads: `prepare_inputs` (`ffx_fsr3upscaler_prepare_inputs.h`)
+    and `prepare_reactivity` take the 3x3 of depth and luma and the four previous depths by gathers through AMD's
+    `s_PointClamp`; `rcas` (`ffx_fsr3upscaler_rcas.h`) sharpens four neighbouring pixels in a thread, which share their
+    reads, instead of four that lie eight apart;
+  - `fsr3/gpu/fsr3upscaler/mlr_fsr3upscaler_small_pyramid.h` and `fsr3/passes/mlr_fsr3upscaler_small_pyramid_pass.glsl` are
+    not AMD's but ours (MIT; 2026-12-24): one pass that makes the four images a frame reads of `luma_pyramid` and
+    `shading_change_pyramid`, in place of both (AMD's `luma_pyramid` still runs for automatic exposure).
 
 ## What this means for the licence
 
