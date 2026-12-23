@@ -472,7 +472,7 @@ std::shared_ptr<VideoFrame> picture_from_bytes(const uint8_t* src, size_t size, 
 void make_bgra(VideoFrame& f) {
     if (!f.bgra.empty() || f.width <= 0 || f.height <= 0) return;
     const int w = f.width, h = f.height;
-    std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4);
+    PictureBytes out(static_cast<size_t>(w) * h * 4);
     struct K { float ky, rv, gu, gv, bu; };
     K k = f.matrix == 601    ? K{1.16438f, 1.59603f, 0.39176f, 0.81297f, 2.01723f}
           : f.matrix == 2020 ? K{1.16438f, 1.67867f, 0.18733f, 0.65042f, 2.14177f}
@@ -1291,7 +1291,7 @@ void Playback::audio_thread() {
 void make_i420(VideoFrame& f) {
     if (!f.i420.empty() || f.width <= 0 || f.height <= 0 || f.data.empty()) return;
     const int w = f.width, h = f.height, cw = w / 2, ch = h / 2;
-    std::vector<uint8_t> out(static_cast<size_t>(w) * h + 2 * static_cast<size_t>(cw) * ch);
+    PictureBytes out(static_cast<size_t>(w) * h + 2 * static_cast<size_t>(cw) * ch);
     for (int y = 0; y < h; ++y) std::memcpy(out.data() + static_cast<size_t>(w) * y, f.plane(0) + f.y_stride * y, w);
     uint8_t* cb = out.data() + static_cast<size_t>(w) * h;
     uint8_t* cr = cb + static_cast<size_t>(cw) * ch;
