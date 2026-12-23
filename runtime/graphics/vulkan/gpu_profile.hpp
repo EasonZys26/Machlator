@@ -447,7 +447,14 @@ enum class GpuProblem : uint32_t {
 };
 
 // What the player can do about it, in the launcher's numbers.
-enum class GpuAdvice : uint32_t { kNone = 0, kTurnip = 1, kPanVK = 2, kOtherBuild = 3 };
+enum class GpuAdvice : uint32_t {
+    kNone = 0,
+    kTurnip = 1,
+    kPanVK = 2,
+    kOtherBuild = 3,
+    kGpuTooOld = 4,
+    kNoconform = 5,  // the launcher's Turnip flag of that name
+};
 
 struct GpuVerdict {
     GpuProblem problem = GpuProblem::kNone;
@@ -476,6 +483,13 @@ inline GpuVerdict check_offers(const GpuOffers& o) {
 }
 
 inline GpuAdvice advice_for(const GpuProfile& p) {
+    // PanVK before v9 says Vulkan 1.0 and cannot update descriptors after binding; the 702 runs waves of 32 at most.
+    if (p.arch == GpuArch::kA702 || (p.arch >= GpuArch::kMidgard && p.arch <= GpuArch::kBifrostV7)) {
+        return GpuAdvice::kGpuTooOld;
+    }
+    // Turnip says Vulkan 1.0 on the 605 - 613, which have no hardware multiview, and 1.3 with TU_DEBUG=noconform
+    // (tu_has_multiview in tu_device.cc; asked of Mesa 26.2.4 for a 610). The runtime uses no multiview.
+    if (p.turnip() && p.arch == GpuArch::kA6xxGen1 && p.model != 0 && p.model < 615) return GpuAdvice::kNoconform;
     if (p.mesa()) return GpuAdvice::kOtherBuild;
     if (p.adreno()) return GpuAdvice::kTurnip;
     if (p.mali()) return GpuAdvice::kPanVK;
@@ -487,6 +501,8 @@ inline const char* advice_text(GpuAdvice a) {
         case GpuAdvice::kTurnip: return "a Turnip driver has what is missing";
         case GpuAdvice::kPanVK: return "a PanVK driver may have what is missing";
         case GpuAdvice::kOtherBuild: return "try another build of this driver";
+        case GpuAdvice::kGpuTooOld: return "no driver known gives it to this GPU";
+        case GpuAdvice::kNoconform: return "Turnip gives it with its flag noconform (TU_DEBUG)";
         case GpuAdvice::kNone: break;
     }
     return "a newer driver is needed";

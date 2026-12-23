@@ -207,6 +207,11 @@ void requirements() {
     check(advice_for(of(kQcom, 0x43050a01, 8, "")) == GpuAdvice::kTurnip, "Qualcomm's driver: Turnip");
     check(advice_for(of(kQcom, 0x43050a01, 18, "")) == GpuAdvice::kOtherBuild, "Turnip: another build");
     check(advice_for(of(kArm, 0x92041010, 9, "")) == GpuAdvice::kPanVK, "Arm's driver: PanVK");
+    check(advice_for(of(kQcom, 0x06010000, 8, "")) == GpuAdvice::kTurnip, "610, Qualcomm's driver");
+    check(advice_for(of(kQcom, 0x06010000, 18, "")) == GpuAdvice::kNoconform, "610, Turnip: its flag");
+    check(advice_for(of(kQcom, 0x060108ff, 18, "")) == GpuAdvice::kOtherBuild, "618, Turnip");
+    check(advice_for(of(kQcom, 0x07002000, 18, "")) == GpuAdvice::kGpuTooOld, "702: no driver helps");
+    check(advice_for(of(kArm, 0x74021000, 20, "")) == GpuAdvice::kGpuTooOld, "Bifrost: no driver helps");
     check(advice_for(of(0x10005, 0, 13, "")) == GpuAdvice::kNone, "others: none");
     check(problem_code(GpuProblem::kNoInt64, GpuAdvice::kTurnip) == 0x102, "the launcher's number");
     check(problem_code(GpuProblem::kNone, GpuAdvice::kTurnip) == 0, "no problem, no advice");
