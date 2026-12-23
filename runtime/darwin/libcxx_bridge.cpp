@@ -32,6 +32,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
 #include <vector>
@@ -2060,10 +2061,19 @@ std::atomic<ThrowObserver> g_throw_observer{nullptr};
 
 void set_throw_observer(ThrowObserver fn) { g_throw_observer.store(fn, std::memory_order_release); }
 
+// A value aligned to 16 bytes goes in the next two registers by Apple's arm64 convention, and in a pair that starts at an
+// even one by the standard one: behind an odd number of arguments our function would look for it, and for all that follow,
+// in the wrong registers (d_fs_set_last_write_time).
+template <typename F>
+struct TakenAsApplePasses : std::true_type {};
+template <typename R, typename... A>
+struct TakenAsApplePasses<R(A...)> : std::bool_constant<((std::is_reference_v<A> || alignof(std::remove_reference_t<A>) <= 8) && ...)> {};
+
 void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     g_resolver = &resolver;
 
     auto reg = [&](const char* name, auto ptr) {
+        static_assert(TakenAsApplePasses<std::remove_pointer_t<decltype(ptr)>>::value, "a 16-byte argument: take its two halves");
         resolver.register_host_library_symbol("libc++.1.dylib", name, reinterpret_cast<void*>(ptr));
     };
 

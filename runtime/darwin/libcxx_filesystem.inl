@@ -83,7 +83,11 @@ void d_fs_permissions(const DarwinPath* p, unsigned perms, unsigned char opts, D
     fs_write_ec(ec, lec, "permissions", p);
 }
 
-void d_fs_set_last_write_time(const DarwinPath* p, std::filesystem::file_time_type t, DarwinErrorCode* ec) {
+// The time is an __int128, and it comes as its two halves: Apple's arm64 calling convention passes one in the next two
+// registers (x1, x2), the standard one starts at an even register (x2, x3) and would take the error_code for its upper half.
+void d_fs_set_last_write_time(const DarwinPath* p, uint64_t lo, int64_t hi, DarwinErrorCode* ec) {
+    using Time = std::filesystem::file_time_type;
+    const Time t{Time::duration{static_cast<__int128>(static_cast<unsigned __int128>(hi) << 64 | lo)}};
     std::error_code lec;
     const std::filesystem::path host = dpath_to_host(p);
     std::filesystem::last_write_time(host, t, lec);
