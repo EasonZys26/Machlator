@@ -896,6 +896,29 @@ void* psodesc_vertex_desc(MlrMTLRenderPipelineDescriptor* d, objc::SEL) {
     if (!d->vertex_desc) d->vertex_desc = vtxdesc_new();
     return d->vertex_desc;
 }
+// -reset: Metal's defaults again, for a game that fills one descriptor for all its pipelines (NBA 2K26 Arcade Edition).
+// Up to 0.5.85 the call was not there: what the pipeline before had set and the next one does not (colour formats and
+// blending of further slots, the depth format, sample count, vertex attributes) stayed. The objects the game may still
+// hold, -colorAttachments with its slots and -vertexDescriptor, stay the same ones.
+void psodesc_reset(MlrMTLRenderPipelineDescriptor* d, objc::SEL) {
+    if (!d) return;
+    hold_function(d->vertex_fn, nullptr);
+    hold_function(d->fragment_fn, nullptr);
+    for (objc::ObjcObject* linked : {d->vertex_linked, d->fragment_linked}) {
+        if (linked) objc::release_object(linked);
+    }
+    auto* atts = d->color_attachments;
+    auto* vertex_desc = d->vertex_desc;
+    if (atts) {
+        for (auto* a : atts->atts) {
+            if (a) construct_defaults(a)->pixel_format = 0;  // as in psodesc_init
+        }
+    }
+    vtxdesc_reset(vertex_desc);
+    construct_defaults(d);
+    d->color_attachments = atts;
+    d->vertex_desc = vertex_desc;
+}
 void psodesc_set_vertex_desc(MlrMTLRenderPipelineDescriptor* d, objc::SEL, MlrMTLVertexDescriptor* v) {
     if (!d) return;
     if (v && v->isa != g_cls_vtx_desc) {

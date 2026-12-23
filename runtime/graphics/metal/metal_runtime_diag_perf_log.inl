@@ -1272,7 +1272,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         MLR_LOGI(kTag,
                  "Resources: MTLBuffers live=%llu (%.1f MiB; created %llu, freed %llu) | images live=%llu (freed %llu) | "
                  "texture ids next=0x%llx free=%zu recycled=%llu, texture buffers %zu of %u | releases pending=%zu | init batches=%llu (%llu ops) | "
-                 "staging new=%llu reused=%llu | render passes created=%llu, framebuffers created=%llu, cache hits=%llu | "
+                 "staging new=%llu reused=%llu freed=%llu | render passes created=%llu, framebuffers created=%llu, cache hits=%llu | "
                  "samplers unique=%llu reused=%llu",
                  static_cast<unsigned long long>(nb - fb), static_cast<double>(nbb - fbb) / (1024.0 * 1024.0),
                  static_cast<unsigned long long>(nb), static_cast<unsigned long long>(fb),
@@ -1285,6 +1285,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(g_stat_init_ops.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_staging_new.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_staging_reuse.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_staging_gone.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_rp_created.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_fb_created.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_rp_cache_hits.load(std::memory_order_relaxed)),

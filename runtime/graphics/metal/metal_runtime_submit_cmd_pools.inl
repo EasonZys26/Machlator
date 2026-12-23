@@ -236,24 +236,14 @@ constexpr VkDeviceSize kStagingMinBytes = 64ULL * 1024;
 constexpr VkDeviceSize kStagingMaxPooledBytes = 16ULL * 1024 * 1024;  // larger ones are freed after use
 constexpr VkDeviceSize kStagingPoolBytes = 64ULL * 1024 * 1024;
 std::mutex g_staging_mtx;
-std::vector<vk::VkAllocatedBuffer> g_staging_free;  // guarded by g_staging_mtx
-VkDeviceSize g_staging_free_bytes = 0;              // guarded by g_staging_mtx
-std::atomic<uint64_t> g_stat_staging_new{0}, g_stat_staging_reuse{0};
+// Guarded by g_staging_mtx (metal_runtime_staging_pool.hpp).
+StagingPool<vk::VkAllocatedBuffer> g_staging_free{kStagingMinBytes, kStagingMaxPooledBytes, kStagingPoolBytes};
+std::atomic<uint64_t> g_stat_staging_new{0}, g_stat_staging_reuse{0}, g_stat_staging_gone{0};
 
 bool staging_acquire(VkDeviceSize need, vk::VkAllocatedBuffer& out) {
     {
         std::lock_guard lock(g_staging_mtx);
-        size_t best = SIZE_MAX;
-        for (size_t i = 0; i < g_staging_free.size(); ++i) {
-            if (g_staging_free[i].size >= need && (best == SIZE_MAX || g_staging_free[i].size < g_staging_free[best].size)) {
-                best = i;
-            }
-        }
-        if (best != SIZE_MAX && g_staging_free[best].size <= std::max<VkDeviceSize>(need * 4, kStagingMinBytes)) {
-            out = g_staging_free[best];
-            g_staging_free_bytes -= out.size;
-            g_staging_free[best] = g_staging_free.back();
-            g_staging_free.pop_back();
+        if (g_staging_free.take(need, out)) {
             g_stat_staging_reuse.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -274,16 +264,14 @@ bool staging_acquire(VkDeviceSize need, vk::VkAllocatedBuffer& out) {
 
 void staging_recycle(vk::VkAllocatedBuffer& b) {
     if (b.buffer == VK_NULL_HANDLE) return;
+    std::vector<vk::VkAllocatedBuffer> gone;
     {
         std::lock_guard lock(g_staging_mtx);
-        if (b.size <= kStagingMaxPooledBytes && g_staging_free_bytes + b.size <= kStagingPoolBytes) {
-            g_staging_free.push_back(b);
-            g_staging_free_bytes += b.size;
-            b = {};
-            return;
-        }
+        g_staging_free.put(b, gone);
     }
-    g_vk->destroy_buffer(b);
+    b = {};
+    g_stat_staging_gone.fetch_add(gone.size(), std::memory_order_relaxed);
+    for (auto& g : gone) g_vk->destroy_buffer(g);
 }
 std::vector<InflightInitBatch> g_init_inflight MLR_GUARDED_BY(g_init_mtx);
 std::vector<VkFence> g_free_fences MLR_GUARDED_BY(g_cmd_book_mtx);  // init batches and command buffers

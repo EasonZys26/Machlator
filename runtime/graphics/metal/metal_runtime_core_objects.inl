@@ -440,6 +440,7 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
     uint64_t sample_count = 1;
     bool rasterization_enabled = true;
     bool alpha_to_coverage = false;  // alphaToCoverageEnabled (BlendStates::alpha_to_coverage)
+    bool alpha_to_one = false;       // alphaToOneEnabled: kept for the getter, not applied (logged when a game sets it)
     MlrMTLVertexDescriptor* vertex_desc = nullptr;  // owned copy (setVertexDescriptor: copies, like Metal)
     // Retained MTLLinkedFunctions of setVertexLinkedFunctions: / setFragmentLinkedFunctions: (nil = none). The vertex
     // ones hold the stage-in function of a Metal Shader Converter vertex function (links_stage_in); the fragment ones

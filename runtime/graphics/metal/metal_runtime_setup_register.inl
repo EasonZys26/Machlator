@@ -1907,6 +1907,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
 
     g_cls_pso_desc = objc::register_class("MTLRenderPipelineDescriptor", nsobj, sizeof(MlrMTLRenderPipelineDescriptor));
     objc::register_method(g_cls_pso_desc, "init", reinterpret_cast<objc::IMP>(&psodesc_init));
+    objc::register_method(g_cls_pso_desc, "reset", reinterpret_cast<objc::IMP>(&psodesc_reset));
     objc::register_method(g_cls_pso_desc, "setVertexFunction:", reinterpret_cast<objc::IMP>(&psodesc_set_vs));
     objc::register_method(g_cls_pso_desc, "setFragmentFunction:", reinterpret_cast<objc::IMP>(&psodesc_set_fs));
     objc::register_method(g_cls_pso_desc, "colorAttachments", reinterpret_cast<objc::IMP>(&psodesc_color_atts));
@@ -2031,6 +2032,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         return c;
     }));
     objc::register_method(g_cls_pso_desc, "setAlphaToCoverageEnabled:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL, bool v) { if (d) d->alpha_to_coverage = v; }));
+    objc::register_method(g_cls_pso_desc, "setAlphaToOneEnabled:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL, bool v) {
+        if (d) d->alpha_to_one = v;
+        if (v && log_first_time("MTLRenderPipelineDescriptor.alphaToOneEnabled")) {
+            MLR_LOGW(kTag, "setAlphaToOneEnabled:YES is kept, not applied");
+        }
+    }));
+    objc::register_method(g_cls_pso_desc, "isAlphaToOneEnabled", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> bool { return d && d->alpha_to_one; }));
     objc::register_method(g_cls_pso_desc, "isAlphaToCoverageEnabled", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> bool { return d ? d->alpha_to_coverage : false; }));
     objc::register_method(g_cls_pso_desc, "setInputPrimitiveTopology:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor*, objc::SEL, uint64_t) {}));
     objc::register_method(g_cls_pso_desc, "setSupportIndirectCommandBuffers:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPipelineDescriptor*, objc::SEL, bool) {}));
