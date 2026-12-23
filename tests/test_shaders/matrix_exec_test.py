@@ -33,10 +33,15 @@ declare <64 x T> @air.simdgroup_matrix_8x8_init_filled.v64S.S(T)
 declare <64 x T> @air.simdgroup_matrix_8x8_multiply.v64S.v64S.v64S(<64 x T>, <64 x T>)
 declare <64 x T> @air.simdgroup_matrix_8x8_multiply_accumulate.v64S.v64S.v64S.v64S(<64 x T>, <64 x T>, <64 x T>)
 declare void @air.simdgroup.barrier(i32, i32)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
 define void @k(ptr addrspace(1) %in0, ptr addrspace(1) %out0, i32 %group, i32 %sg, i32 %nsg, i32 %lane) {
 entry:
   %arr = alloca [2 x %M], align 128
+  %orig = alloca %M, align 128
+  %copy = alloca %M, align 128
+  %orig2 = alloca %M, align 128
+  %copy2 = alloca %M, align 128
   %g = mul i32 %group, %nsg
   %n = add i32 %g, %sg
   %ni = mul i32 %n, 512
@@ -74,11 +79,13 @@ entry:
   %tb = call <64 x T> @air.simdgroup_matrix_8x8_multiply.v64S.v64S.v64S(<64 x T> %t, <64 x T> %bt)
   %tc = call <64 x T> @air.simdgroup_matrix_8x8_multiply_accumulate.v64S.v64S.v64S.v64S(<64 x T> %c, <64 x T> %t, <64 x T> %tb)
   STORE(tc, 448)
+  HOP
+pre:
   br label %fill
   ; 8, 9: an array of two matrices, filled and used in loops of two rounds (the compiler's flag and counter)
 fill:
-  %f1 = phi i1 [ true, %entry ], [ false, %fill ]
-  %i1 = phi i32 [ 0, %entry ], [ 1, %fill ]
+  %f1 = phi i1 [ true, %pre ], [ false, %fill ]
+  %i1 = phi i32 [ 0, %pre ], [ 1, %fill ]
   %i1w = zext i32 %i1 to i64
   %at = shl i64 %i1w, 6
   %at2 = add i64 %at, 128
@@ -111,6 +118,45 @@ own:
   %p1 = getelementptr inbounds T, ptr addrspace(1) %out, i64 %o1
   store T %e0, ptr addrspace(1) %p0, align 2
   store T %e1, ptr addrspace(1) %p1, align 2
+  ; 11, 12: a matrix behind a copy of the variable that holds it, by memcpy and as a struct
+  %in.orig = getelementptr inbounds %M, ptr %orig, i64 0, i32 0
+  %in.copy = getelementptr inbounds %M, ptr %copy, i64 0, i32 0
+  %bu = call <64 x T> @air.simdgroup_matrix_8x8_load.v64S.p1S(ptr addrspace(1) %in1, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 8, i64 1>, <2 x i64> zeroinitializer)
+  store <64 x T> %bu, ptr %in.orig, align 128
+  call void @llvm.memcpy.p0.p0.i64(ptr align 128 %copy, ptr align 128 %orig, i64 MSIZE, i1 false)
+  %y = load <64 x T>, ptr %in.copy, align 128
+  %x = call <64 x T> @air.simdgroup_matrix_8x8_multiply.v64S.v64S.v64S(<64 x T> %a, <64 x T> %y)
+  STORE(x, 704)
+  %in.orig2 = getelementptr inbounds %M, ptr %orig2, i64 0, i32 0
+  %in.copy2 = getelementptr inbounds %M, ptr %copy2, i64 0, i32 0
+  %bv = call <64 x T> @air.simdgroup_matrix_8x8_load.v64S.p1S(ptr addrspace(1) %in1, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 8, i64 1>, <2 x i64> zeroinitializer)
+  store <64 x T> %bv, ptr %in.orig2, align 128
+  %whole = load %M, ptr %orig2, align 128
+  store %M %whole, ptr %copy2, align 128
+  %w = load <64 x T>, ptr %in.copy2, align 128
+  %v = call <64 x T> @air.simdgroup_matrix_8x8_multiply.v64S.v64S.v64S(<64 x T> %w, <64 x T> %a)
+  STORE(v, 768)
+  br label %three
+  ; 13, 14, 15: the flag and the counter in a loop of three rounds, where they say "the first one" and nothing more
+three:
+  %f3 = phi i1 [ true, %own ], [ false, %three ]
+  %i3 = phi i32 [ 0, %own ], [ 1, %three ]
+  %k3 = phi i64 [ 0, %own ], [ %k4, %three ]
+  %i3w = zext i32 %i3 to i64
+  %slot3 = getelementptr inbounds [2 x %M], ptr %arr, i64 0, i64 %i3w, i32 0
+  %m3 = load <64 x T>, ptr %slot3, align 128
+  %d3 = uitofp i32 %i3 to T
+  %n3 = call <64 x T> @air.simdgroup_matrix_8x8_init_filled.v64S.S(T %d3)
+  %z = call <64 x T> @air.simdgroup_matrix_8x8_multiply_accumulate.v64S.v64S.v64S.v64S(<64 x T> %a, <64 x T> %m3, <64 x T> %n3)
+  %ot3 = shl i64 %k3, 6
+  %ot4 = add i64 %ot3, 832
+  %ot5 = select i1 %f3, i64 832, i64 %ot4
+  %oup3 = getelementptr inbounds T, ptr addrspace(1) %out, i64 %ot5
+  call void @air.simdgroup_matrix_8x8_store.v64S.p1S(<64 x T> %z, ptr addrspace(1) %oup3, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer)
+  %k4 = add i64 %k3, 1
+  %more = icmp ult i64 %k4, 3
+  br i1 %more, label %three, label %end
+end:
   ret void
 }
 !air.kernel = !{!0}
@@ -126,7 +172,7 @@ own:
 '''
 
 
-def module(half: bool) -> str:
+def module(half: bool, switch: bool) -> str:
     out = []
     for line in IR.splitlines():
         if line.startswith("  STORE("):
@@ -135,13 +181,14 @@ def module(half: bool) -> str:
             line = (f"  call void @air.simdgroup_matrix_8x8_store.v64S.p1S(<64 x T> %{name}, ptr addrspace(1) %{name}.o, "
                     "<2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer)")
         out.append(line)
-    text = "\n".join(out)
+    text = "\n".join(out).replace("MSIZE", "128" if half else "256")
+    text = text.replace("HOP", "switch i32 %lane, label %pre [ i32 77, label %odd ]\nodd:\n  br label %pre" if switch else "br label %pre")
     if half:
         text = text.replace("T 3.000000e+00", "T 0xH4200")
     for old, new in ((".v64S", ".v64f16" if half else ".v64f32"), (".p1S", ".p1f16" if half else ".p1f32"),
                      (".p3S", ".p3f16" if half else ".p3f32"), (".S(", ".f16(" if half else ".f32("),
                      (" x T", " x half" if half else " x float"), ("(T", "(half" if half else "(float"),
-                     (" T ", " half " if half else " float "), (" T,", " half," if half else " float,")):
+                     (" T ", " half " if half else " float "), (" T,", " half," if half else " float,"), (" to T", " to half" if half else " to float")):
         text = text.replace(old, new)
     return text
 
@@ -161,7 +208,7 @@ def expected(x):
     for lane in range(32):  # the layout programs count on
         row, col = (lane >> 4 & 1) * 4 + (lane >> 1 & 3), (lane >> 3 & 1) * 4 + (lane & 1) * 2
         out += [a[row][col], a[row][col + 1]]
-    return out
+    return out + [v for m in (p, q, mul(a, m0), mul(a, m1, 1), mul(a, m1, 1)) for r in m for v in r]
 
 
 def main() -> int:
@@ -174,9 +221,9 @@ def main() -> int:
     in_dir, out_dir, inc = work / "in", work / "out", work / "include"
     for d in (in_dir, out_dir, inc):
         d.mkdir(parents=True, exist_ok=True)
-    for kind in ("half", "float"):
+    for kind in ("half", "float", "half_switch", "float_switch"):  # a switch: the control flow is written another way
         ll, bc = work / f"{kind}.ll", work / f"{kind}.bc"
-        ll.write_text(module(kind == "half"), encoding="utf-8")
+        ll.write_text(module(kind[0] == "h", "_" in kind), encoding="utf-8")
         subprocess.run([str(llvm_as), str(ll), "-o", str(bc)], check=True)
         (in_dir / f"0000_cs_{kind}_cs_abcdef0123456789.air.bc").write_bytes(wrap_bitcode(bc.read_bytes()))
     res = subprocess.run([str(corpus.build()), str(in_dir), str(out_dir)], capture_output=True, text=True)
@@ -192,7 +239,7 @@ def main() -> int:
     rnd, bad, ran = random.Random(3), 0, 0
     total = GROUPS * SIMD
     data = [[rnd.choice((-1, 0, 1, 1)) for _ in range(IN)] for _ in range(total)]
-    for kind, fmt, size in (("half", "e", 2), ("float", "f", 4)):
+    for kind, fmt, size in (("half", "e", 2), ("float", "f", 4), ("half_switch", "e", 2), ("float_switch", "f", 4)):
         spv = out_dir / f"0000_cs_{kind}_cs_abcdef0123456789.spv"
         if not spv.exists() or f"{spv.stem}.air.bc\tcs\tok" not in res.stdout:
             print(f"{kind}: not translated: {res.stdout.strip()[:300]}")
@@ -225,7 +272,7 @@ def main() -> int:
                 if wrong:
                     bad += 1
                     print(f"{kind}, waves of {wave}, SIMD-group {n}: results {wrong} are wrong")
-    print(f"SIMD-group matrices: {ran} runs of 11 results by {total} SIMD-groups: " + ("FAILED" if bad else "PASSED"))
+    print(f"SIMD-group matrices: {ran} runs of 16 results by {total} SIMD-groups: " + ("FAILED" if bad else "PASSED"))
     return 1 if bad else 0
 
 

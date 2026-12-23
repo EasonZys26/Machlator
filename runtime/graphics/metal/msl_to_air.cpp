@@ -1414,6 +1414,7 @@ private:
         }
         const uint32_t ta = air_t(to);
         if (b == SK::Bool) {
+            if (auto was = int_of_bool_.find(x.v); was != int_of_bool_.end()) return {was->second, to};
             const RVal zero = {make_vec_const(x.t, std::vector<uint32_t>(wf, make_scalar_const(a, CNum{}))), x.t};
             const uint32_t pred = is_float_sk(a) ? 14u /* UNE */ : 33u /* ICMP_NE */;
             return {i_cmp(pred, x.v, zero.v, air_t(x.t), ta), to};
@@ -1432,6 +1433,16 @@ private:
             op = is_signed_sk(a) ? 6u /* sitofp */ : 5u /* uitofp */;
         }
         return {i_cast(op, x.v, ta), to};
+    }
+
+    // `a & b`, `a | b`, `a ^ b` and `+a` of scalar bools are ints in C++ (what an overload, a template or `auto` sees);
+    // of bool vectors they are bool vectors. Used as a bool again it is the bool it was.
+    std::map<uint32_t, uint32_t> int_of_bool_;
+    RVal scalar_int(RVal x, SrcLoc l) {
+        if (sk(x.t) != SK::Bool || width(x.t) != 1) return x;
+        const RVal i = convert(x, t_scalar(SK::Int), l);
+        if (!is_const(x.v)) int_of_bool_[i.v] = x.v;
+        return i;
     }
 
     // Usual arithmetic conversions of two numeric operands: the common scalar kind and width.
@@ -1861,6 +1872,11 @@ private:
         r.as = mt.k == MType::BufPtr ? mt.as : 0;
         return r;
     }
+
+    bool must_be_guarded(const Expr& e, const std::set<std::string>* names = nullptr);
+    bool helper_must_be_guarded(const FunctionDecl& f);
+    bool pointer_member(const Expr& e) const;
+    std::map<const FunctionDecl*, bool> guarded_helpers_;
 
     RVal rv(const Expr& e) { return read(eval(e), e.loc); }
 
@@ -2864,12 +2880,12 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
             }
             out.push_back(make_scalar_const(s, r));
         }
-        if (folded) return {make_vec_const(t, out), t};
+        if (folded) return scalar_int({make_vec_const(t, out), t}, l);
     }
     // A signed int product may not overflow in MSL (C++), so it carries nsw as Apple's compiler writes it: lower_binop
     // folds (x * C) / C only for such a product (Unity's HLSLcc instancing index, u_xlati0 * 6 ... / 6).
     const uint8_t flags = opk == 2 && s == SK::Int ? 2 : 0;
-    return {i_binop(opk, a.v, b.v, air_t(t), flags), t};
+    return scalar_int({i_binop(opk, a.v, b.v, air_t(t), flags), t}, l);
 }
 
 RVal Compiler::compare(const std::string& op, RVal a, RVal b, SrcLoc l) {
@@ -4469,27 +4485,63 @@ static bool changed_in_branch(const Stmt& s, const std::string& name, bool insid
     return std::any_of(s.body.begin(), s.body.end(), [&](const StmtP& b) { return changed_in_branch(*b, name, nested, steps); });
 }
 
-// The expression writes something, or reads through a pointer, which may be null or no address at all when the
-// condition it stands behind is false: && || ?: evaluate it only when C++ does.
-// A helper that is given something it may write through a reference or a pointer counts as writing it.
-static bool must_be_guarded(const Expr& e, const Program& prog) {
-    if (e.kind == Expr::Assign || e.kind == Expr::Postfix) return true;
-    if (e.kind == Expr::Unary && (e.name == "*" || e.name == "++" || e.name == "--")) return true;
-    if (e.kind == Expr::Index && e.kids[0]->kind == Expr::Cast && e.kids[0]->cast_type.is_ptr) return true;
-    if (e.kind == Expr::Call && (e.kids[0]->kind == Expr::Ident || e.kids[0]->kind == Expr::Member) && e.kids[0]->name.rfind("atomic_", 0) == 0) return true;
-    if (e.kind == Expr::Call && e.kids[0]->kind == Expr::Member && e.kids[0]->name == "write") return true;
-    if (e.kind == Expr::Call && e.kids[0]->kind == Expr::Ident) {
-        const std::string& n = e.kids[0]->name;
-        if (n == "modf" || n == "frexp" || n == "sincos") return true;
-        for (const FunctionDecl& f : prog.functions) {
-            if (f.name != n || !f.qualifier.empty()) continue;
-            for (const Param& p : f.params) {
-                const bool resource = p.type.name == "sampler" || p.type.name.rfind("texture", 0) == 0 || p.type.name.rfind("depth", 0) == 0;
-                if ((p.type.is_ref || p.type.is_ptr) && !p.type.is_const && p.type.addrspace != "constant" && !resource) return true;
-            }
+// The expression writes something, asks what the other lanes of the SIMD-group do, or reads through a pointer, which may be
+// null or no address at all when the condition it stands behind is false: && || ?: evaluate it only when C++ does.
+// names: null for the expression itself; in the body of a helper it calls, the helper's references and pointers. There
+// only what reaches outside counts: not a helper's own variables, nor what it reads (a null address reads as nothing).
+bool Compiler::must_be_guarded(const Expr& e, const std::set<std::string>* names) {
+    const Expr* const first = e.kids.empty() ? nullptr : e.kids[0].get();
+    if (e.kind == Expr::Assign || e.kind == Expr::Postfix || (e.kind == Expr::Unary && (e.name == "++" || e.name == "--"))) {
+        const Expr* place = first;
+        while (place->kind == Expr::Member || (place->kind == Expr::Index && !pointer_member(*place->kids[0]))) place = place->kids[0].get();
+        if (!names || place->kind != Expr::Ident || names->count(place->name)) return true;
+    }
+    if (!names && e.kind == Expr::Unary && e.name == "*") return true;
+    if (!names && e.kind == Expr::Index && first->kind == Expr::Cast && first->cast_type.is_ptr) return true;
+    if (e.kind == Expr::Call && first->kind == Expr::Member && first->name == "write") return true;
+    if (e.kind == Expr::Call && (first->kind == Expr::Ident || first->kind == Expr::Member) && first->name.rfind("atomic_", 0) == 0) return true;
+    if (e.kind == Expr::Call && first->kind == Expr::Ident) {
+        const std::string& n = first->name;
+        if (n == "discard_fragment" || n.rfind("simd_", 0) == 0 || n.rfind("quad_", 0) == 0) return true;
+        if (!names && (n == "modf" || n == "frexp" || n == "sincos")) return true;
+        for (const FunctionDecl& f : prog_.functions) {
+            if (f.name == n && f.qualifier.empty() && helper_must_be_guarded(f)) return true;
         }
     }
-    return std::any_of(e.kids.begin(), e.kids.end(), [&](const ExprP& k) { return must_be_guarded(*k, prog); });
+    return std::any_of(e.kids.begin(), e.kids.end(), [&](const ExprP& k) { return must_be_guarded(*k, names); });
+}
+
+// A helper that is given something it may write through a reference or a pointer, or whose body writes: through a struct
+// of pointers, whatever address space that lies in, or into a texture.
+bool Compiler::helper_must_be_guarded(const FunctionDecl& f) {
+    const auto [it, fresh] = guarded_helpers_.emplace(&f, true);  // true: a recursion, refused where it is called
+    if (!fresh) return it->second;
+    std::set<std::string> names;
+    for (const Param& p : f.params) {
+        const bool resource = p.type.name == "sampler" || p.type.name.rfind("texture", 0) == 0 || p.type.name.rfind("depth", 0) == 0;
+        if ((p.type.is_ref || p.type.is_ptr) && !p.type.is_const && p.type.addrspace != "constant" && !resource) return true;
+        if (p.type.is_ref || p.type.is_ptr) names.insert(p.name);
+    }
+    const std::function<bool(const Stmt&)> guarded = [&](const Stmt& s) {
+        auto of = [&](const ExprP& e) { return e && must_be_guarded(*e, &names); };
+        if (s.init && guarded(*s.init)) return true;
+        for (const Declarator& d : s.decls) {
+            if (s.type.is_ref || s.type.is_ptr) names.insert(d.name);
+            if (of(d.init) || std::any_of(d.ctor_args.begin(), d.ctor_args.end(), of)) return true;
+        }
+        return of(s.cond) || of(s.expr) || std::any_of(s.body.begin(), s.body.end(), [&](const StmtP& b) { return guarded(*b); });
+    };
+    return guarded_helpers_[&f] = f.body && guarded(*f.body);
+}
+
+// `s.p` or `s.p[i]` where the struct declares a pointer, an array of pointers: indexing it leaves the struct.
+bool Compiler::pointer_member(const Expr& e) const {
+    const Expr& m = e.kind == Expr::Index ? *e.kids[0] : e;
+    return m.kind == Expr::Member && std::any_of(prog_.structs.begin(), prog_.structs.end(), [&](const StructDecl& d) {
+        return std::any_of(d.members.begin(), d.members.end(), [&](const StructMember& mb) {
+            return mb.name == m.name && mb.type.is_ptr && mb.is_array == (e.kind == Expr::Index);
+        });
+    });
 }
 
 LV Compiler::eval_place(const Expr& e) {
@@ -4749,6 +4801,7 @@ LV Compiler::eval_place(const Expr& e) {
             if (is_small_sk(sk(a.t)) && width(a.t) == 1 && (op == "-" || op == "~" || op == "+")) {
                 a = convert(a, t_vec(SK::Int, width(a.t)), e.loc);  // integer promotion
             }
+            if (op == "+") a = scalar_int(a, e.loc);
             if (op == "+") return lv_of(a);
             if (op == "-") {
                 const SK s = sk(a.t);
@@ -4835,7 +4888,7 @@ LV Compiler::eval_place(const Expr& e) {
                     if (is_ptr_t(y.t) || (is_num(y.t) && width(y.t) == 1)) return lv_of(to_scalar_bool(y, e.loc));
                     return lv_of(to_bool(y, e.loc));
                 }
-                if (!const_only_ && must_be_guarded(*e.kids[1], prog_)) {
+                if (!const_only_ && must_be_guarded(*e.kids[1])) {
                     const uint32_t slot = alloca_of(x.t);
                     i_store(slot, x.v);
                     const uint32_t rhs = new_block(), merge = new_block();
@@ -4937,38 +4990,38 @@ LV Compiler::eval_place(const Expr& e) {
             (void)eval(*e.kids[0]);
             return eval(*e.kids[1]);
         case Expr::Ternary: {
-            const RVal c0 = rv(*e.kids[0]);
+            RVal c0 = rv(*e.kids[0]);
+            RVal a, b;
             if (!const_only_ && (is_ptr_t(c0.t) || (is_num(c0.t) && width(c0.t) == 1)) &&
-                (must_be_guarded(*e.kids[1], prog_) || must_be_guarded(*e.kids[2], prog_))) {
+                (must_be_guarded(*e.kids[1]) || must_be_guarded(*e.kids[2]))) {
                 // Each side in a block of its own, its value kept in memory; the one that did not run is not chosen.
-                const RVal c = to_scalar_bool(c0, e.loc);
+                c0 = to_scalar_bool(c0, e.loc);
                 const uint32_t blocks[2] = {new_block(), new_block()};
                 const uint32_t merge = new_block();
-                RVal side[2];
                 uint32_t slot[2];
-                cond_br(c.v, blocks[0], blocks[1]);
+                cond_br(c0.v, blocks[0], blocks[1]);
                 for (int k = 0; k < 2; ++k) {
                     cur_ = blocks[k];
                     place(cur_);
-                    side[k] = rv(*e.kids[static_cast<size_t>(k) + 1]);
-                    if (!is_num(side[k].t) && ty(side[k].t).k != MType::Struct) fail(e.loc, "?: on " + type_str(side[k].t) + " is not supported");
-                    slot[k] = alloca_of(side[k].t);
-                    i_store(slot[k], side[k].v);
+                    RVal& side = k == 0 ? a : b;
+                    side = rv(*e.kids[static_cast<size_t>(k) + 1]);
+                    const MType& st = ty(side.t);
+                    if (!is_num(side.t) && !is_mat(side.t) && st.k != MType::Struct && !(is_ptr_t(side.t) && st.as != 3)) {
+                        fail(e.loc, "?: on " + type_str(side.t) + " is not supported");
+                    }
+                    slot[k] = alloca_of(side.t);
+                    i_store(slot[k], side.v);
                     br(merge);
                 }
                 cur_ = merge;
                 place(merge);
-                const int t = side[0].t == side[1].t ? side[0].t : common_type(side[0].t, side[1].t, e.loc, true);
-                for (int k = 0; k < 2; ++k) {
-                    side[k].v = i_load(slot[k], side[k].t);
-                    if (is_num(t)) side[k] = convert(side[k], t, e.loc);
-                }
-                if (is_const(c.v)) return lv_of(cnum(c.v, SK::Bool).i ? side[0] : side[1]);
-                const RVal cv = is_num(t) && width(t) > 1 ? splat(c, width(t)) : c;
-                return lv_of({i_select(cv.v, side[0].v, side[1].v, air_t(t)), t});
+                const bool ptr = is_ptr_t(a.t) || is_ptr_t(b.t);  // beside one, nullptr or 0 has to stay a constant
+                if (!ptr || !is_const(a.v)) a.v = i_load(slot[0], a.t);
+                if (!ptr || !is_const(b.v)) b.v = i_load(slot[1], b.t);
+            } else {
+                a = rv(*e.kids[1]);
+                b = rv(*e.kids[2]);
             }
-            RVal a = rv(*e.kids[1]);
-            RVal b = rv(*e.kids[2]);
             int t = a.t;
             if (is_ptr_t(a.t) || is_ptr_t(b.t)) {
                 t = is_ptr_t(a.t) ? a.t : b.t;

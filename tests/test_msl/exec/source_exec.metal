@@ -18,6 +18,7 @@ struct Set0 {
     device const uchar* bytes [[id(1)]];
     device Data* none [[id(2)]];
     constant Stream* streams [[id(3)]];
+    device uint* out [[id(4)]];
 };
 struct Pair { uint a; float b; int c; };
 
@@ -39,6 +40,16 @@ template<typename T, int N> T lane(const constant vec<T, N>& v, int i) { return 
 template<typename S, typename T> S wide_mul(T l, T r) { return S{ uint(l * r), mulhi(l, r) }; }
 struct Wide { uint lo; uint hi; };
 struct Quad { uint4 v; };
+
+// What stands behind a condition: a write and a read through the pointers of an argument buffer.
+static bool put(constant Set0& s, uint i) { s.out[i] = 7u; return true; }
+static bool ready(constant Set0& s) { uint n = 0u; n += s.none->w[0]; return n == 1u; }
+static uint pointee(device const uint* from) { return from[1]; }
+// The type a call sees.
+static uint what(bool v) { return 1u; }
+static uint what(int v) { return 2u; }
+static uint what(uint v) { return 3u; }
+struct Flags { bool p; bool q; ushort r; bool3 s; uchar t; };
 
 kernel void k(constant Set0& set0 [[buffer(0)]], constant uint& zero [[buffer(1)]], device uint* o [[buffer(3)]],
               uint id [[thread_position_in_grid]]) {
@@ -151,4 +162,51 @@ kernel void k(constant Set0& set0 [[buffer(0)]], constant uint& zero [[buffer(1)
     o[53] = seen * 1000u + other * 10u + (first ? 2u : 0u) + (second ? 1u : 0u);
     float nan = as_type<float>(0x7FC00000u + zero);
     o[54] = (isunordered(nan, 1.0f) ? 1u : 0u) + (isordered(1.0f, 2.0f) ? 2u : 0u) + (isordered(nan, nan) ? 4u : 0u);
+
+    // && || ?: evaluate what they must and nothing else, whatever hides the memory.
+    o[55] = 1u;
+    o[56] = 2u;
+    o[57] = (zero != 0u && put(set0, 55u) ? 10u : 20u) + (zero == 0u || put(set0, 56u) ? 1u : 2u);
+    o[58] = zero != 0u ? (put(set0, 55u) ? 1u : 2u) : (put(set0, 59u) ? 3u : 4u);
+    o[60] = (set0.none != nullptr && ready(set0) ? 1u : 0u) + (set0.none != nullptr && set0.none[two].w[0] == 1u ? 2u : 0u) + 4u;
+    o[61] = (set0.none == nullptr ? 5u : set0.none[1].w[0]) + (set0.none ? pointee((device const uint*)set0.none) : 6u);
+    device const uchar* chosen = set0.none != nullptr ? (device const uchar*)set0.none : set0.streams[1].base;
+    device const uchar* no_one = zero != 0u ? set0.streams[1].base : nullptr;
+    o[62] = uint(chosen[1]) + (no_one == nullptr ? 1000u : 0u);
+    bool3 bright = zero == 0u && uint3(p[0], p[1], p[2]) >= uint3(p[1]);
+    bool3 dark = zero != 0u && uint3(p[0], p[1], p[2]) >= uint3(p[1]);
+    bool3 either = zero == 0u || uint3(p[0], p[1], p[2]) >= uint3(p[1]);
+    o[63] = uint(bright.x) + uint(bright.y) * 2u + uint(bright.z) * 4u + (any(dark) ? 8u : 0u) + (all(either) ? 16u : 0u);
+    uint run = 0u;
+    while (run < 4u && w[run] != 0x81FE037Fu) ++run;
+    o[64] = run;
+
+    // Bit operations on two bools are ints, on two bool vectors a bool vector.
+    const bool yes = zero == 0u, no = zero != 0u;
+    int both = (yes | true) + 3;
+    bool kept = yes;
+    kept ^= no & yes;
+    o[65] = what(yes & no) * 1000u + what(yes | no) * 100u + what(+yes) * 10u + what(yes && no);
+    o[66] = uint(both) * 10u + uint(kept) + kind(bool2(yes) | bool2(no)) * 100u + kind(yes | no) * 10000u;
+    o[67] = 0xFFu ^ what(yes ^ yes);
+
+    // A bool vector in memory: a byte a lane, a bool3 takes four.
+    o[68] = 0u;
+    o[69] = 0u;
+    o[70] = 0u;
+    device Flags* flags = (device Flags*)&o[68];
+    flags[zero].s = bool3(yes, no, yes);
+    flags[zero].p = no;
+    flags[zero].q = yes;
+    flags[zero].r = ushort(0x1234u);
+    flags[zero].t = uchar(0x77u);
+    Flags copy = flags[zero];
+    o[71] = uint(copy.t) + (copy.s.x ? 256u : 0u) + (copy.s.y ? 512u : 0u) + (copy.s.z ? 1024u : 0u) + uint(copy.q) * 2048u;
+
+    // Sides of a ?: that ask the other lanes run on their own; a matrix and a pointer are kept in memory like a number.
+    const float2x2 rows = float2x2(float2(1.0f, 2.0f), float2(3.0f, float(two)));
+    const float2x2 turned = no ? float2x2(rows[1], float2(simd_sum(1.0f))) : rows;
+    o[72] = uint(turned[0].y) * 10u + uint(turned[1].x);
+    constant uint* later = yes ? w + simd_sum(1u) - simd_sum(1u) + 1 : nullptr;
+    o[73] = later[0];
 }

@@ -13,6 +13,7 @@ passes when there is no WSL.
 import shutil
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,7 +36,7 @@ def main() -> int:
         return 0
     if not all((SPV / f"{n}.spv").exists() for n in [f"ubo_exec_{w}" for w in WAYS] + list(ROWS)):
         subprocess.run([sys.executable, str(ROOT / "tests" / "test_msl" / "run_msl_test.py")], check=True)
-    exe = "/tmp/machlator_spv_exec"
+    exe = f"/tmp/machlator_spv_exec_{zlib.crc32(str(ROOT).encode()):08x}"  # one per tree
     r = wsl(f"cc -O1 -o {exe} '{posix(ROOT)}/tests/test_shaders/spv_exec.c' -lvulkan")
     if r.returncode:
         print(r.stderr)

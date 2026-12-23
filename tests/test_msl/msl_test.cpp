@@ -538,6 +538,22 @@ fragment O f(V v [[stage_in]]) { O o; o.c = a4(a4(v.c)); return o; }
     for (int k = 0; k < 20; ++k) EXPECT_EQ(spirv("helper_chain", src), "");
 }
 
+// A side of ?: that asks the other lanes (simd_sum) is run only where it is chosen: also for a matrix, a pointer, nullptr.
+TEST(MslCompile, GuardedChoiceOfMatricesAndPointers) {
+    const std::string src = std::string(kPrelude) + R"(
+constant uint* moved(constant uint* p) { return p + simd_sum(1u); }
+kernel void cs_main_choice(constant uint* in [[ buffer(0) ]], device float* o [[ buffer(1) ]], uint z [[ thread_position_in_grid ]]) {
+    float3x3 m = float3x3(float3(1.0), float3(2.0), float3(float(z)));
+    m = z == 1u ? float3x3(simd_sum(m[0]), m[1], m[2]) : m;
+    half2x2 h = z == 2u ? half2x2(half2(1.0h), half2(half(simd_sum(1.0f)))) : half2x2(1.0h);
+    constant uint* a = z == 3u ? moved(in) : in + 2;
+    constant uint* b = z == 4u ? nullptr : moved(in);
+    o[z] = m[0].x + float(h[1].y) + float(a[0]) + (b ? float(b[0]) : 0.0);
+}
+)";
+    EXPECT_EQ(spirv("cs_choice", src), "");
+}
+
 TEST(MslCompile, RemapDefineFromOptions) {
     air::AirModule m;
     MetallibFunction fn;

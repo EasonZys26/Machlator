@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import zlib
 from functools import reduce
 from pathlib import Path
 
@@ -24,6 +25,7 @@ BASE = 0x1000000000
 M32 = 0xFFFFFFFF
 AT_SET, AT_ZERO = 0x1030, 0x5050  # spv_exec.c: where buffers 0 and 1 are
 AT_WORDS, AT_BYTES, AT_STREAMS = 0x30010, 0x40000, 0x50020
+AT_OUT = 0x20000  # ... and buffer 3, the results
 
 
 def wsl(command: str) -> subprocess.CompletedProcess:
@@ -52,7 +54,7 @@ def main() -> int:
     rnd = random.Random(7)
     b = bytes(rnd.randrange(256) for _ in range(5)) + b"\xF0" + bytes(rnd.randrange(256) for _ in range(250))
     memory = bytearray(0x80000)
-    struct.pack_into("<4Q", memory, AT_SET, BASE + AT_WORDS, BASE + AT_BYTES, 0, BASE + AT_STREAMS)
+    struct.pack_into("<5Q", memory, AT_SET, BASE + AT_WORDS, BASE + AT_BYTES, 0, BASE + AT_STREAMS, BASE + AT_OUT)
     struct.pack_into("<4I", memory, AT_WORDS, *w)
     memory[AT_BYTES:AT_BYTES + len(b)] = b
     struct.pack_into("<QIIQII", memory, AT_STREAMS, 0, 0, 0, BASE + AT_BYTES + 100, 7, 1)
@@ -71,9 +73,11 @@ def main() -> int:
             reduce(lambda h, x: h * 31 + x, b[:5], 0), u32(20), u32(24), b[108],
             1 * 1000000 + 13 * 10000 + 22 * 100 + 30, 4001, w[3],
             w[0], w[1] & 0xFFFF | 0xBCDE << 16, w[2] & 0xFFFF00FF | 0x5A << 8, w[3] & 0xFFFFFF00 | 0xFF, 0x5A * 65536 + 0xBCDE,
-            w[0] * w[1], w[0] * w[1] >> 32, (w[2] - (1 << 32)) * w[0] >> 32, 8, 5082, 3]
-    exe = "/tmp/machlator_spv_exec_source"
-    r = wsl(f"cc -O1 -o {exe} '{posix(ROOT)}/tests/test_shaders/spv_exec.c' -lvulkan")
+            w[0] * w[1], w[0] * w[1] >> 32, (w[2] - (1 << 32)) * w[0] >> 32, 8, 5082, 3,
+            1, 2, 21, 3, 7, 4, 11, b[101] + 1000, sum(1 << k for k in range(3) if b[k] >= b[1]) + 16, 2,
+            2221, 12241, 0xFD, 0x12340100, 0x00010001, 0x77, 0x77 + 256 + 1024 + 2048, 23, w[1]]
+    exe = f"/tmp/machlator_spv_exec_source_{zlib.crc32(str(ROOT).encode()):08x}"  # one per tree: they run side by side
+    r = wsl(f"cc -O1 -DRESULT_WORDS=96 -o {exe} '{posix(ROOT)}/tests/test_shaders/spv_exec.c' -lvulkan")
     if r.returncode:
         print(r.stderr)
         return 1

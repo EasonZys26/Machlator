@@ -18,6 +18,7 @@
 #include "air_lower.hpp"
 
 #include <algorithm>
+#include <functional>
 
 #include "../../core/logger.hpp"
 
@@ -86,6 +87,19 @@ void AirLowering::plan_matrices() {
         return v.kind == AirValue::Const && (v.is_null || v.is_undef);
     };
 
+    // A struct or an array with a matrix in it.
+    const std::function<bool(uint32_t, int)> holds_matrix = [&](uint32_t t, int depth) {
+        if (depth > 8 || t >= mod.types.size()) return false;
+        const AirType& at = mod.types[t];
+        if (at.kind != AirType::Struct && at.kind != AirType::Array) return false;
+        return std::any_of(at.elems.begin(), at.elems.end(), [&](uint32_t e) { return is_matrix_type(e) || holds_matrix(e, depth + 1); });
+    };
+
+    // The forms a local variable has to hold. What reads it whole (memcpy, a load of the struct around the matrix), or
+    // through a pointer that cannot be followed (any_need), takes the matrix's own two elements from it.
+    std::vector<uint8_t> root_need(nv, 0);
+    uint8_t any_need = 0;
+
     // Ready: assumed for whatever only passes a value on, then taken back until nothing changes.
     mat_ready.assign(nv, 0);
     std::vector<uint8_t> root_ready(nv, 1);
@@ -102,10 +116,24 @@ void AirLowering::plan_matrices() {
             mat_ready[in.val_idx] = starts(c, "load.") || starts(c, "init_filled.") || rc == 20 /* LOAD */ ||
                                     rc == 16 /* PHI */ || rc == 58 /* FREEZE */ || rc == 5 || rc == 29 /* SELECT */;
         }
+        if (in.rec_code == 20 && !in.args.empty() && holds_matrix(in.explicit_type, 0)) {
+            const uint32_t r = root_of(in.args[0]);
+            (r == ~0u ? any_need : root_need[r]) |= kMatOwn;
+        } else if ((in.rec_code == 24 || in.rec_code == 44) && in.args.size() >= 2 && !st) {  // a whole struct stored
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t v2 = in.args[k];
+                if (v2 >= nv || !holds_matrix(mod.values[v2].type_id, 0) || is_const(v2)) continue;
+                if (const uint32_t r = root_of(in.args[1 - k]); r != ~0u) root_ready[r] = 0;
+                else any_root_ready = false;
+            }
+        }
         // A local handed to a function (memcpy, memset): its contents are not followed.
         if (in.rec_code == 34 && in.callee_val_idx < nv && !starts(mod.values[in.callee_val_idx].name, "llvm.lifetime.")) {
             for (uint32_t a : in.args) {
-                if (const uint32_t r = root_of(a); r != ~0u) root_ready[r] = 0;
+                if (const uint32_t r = root_of(a); r != ~0u) {
+                    root_ready[r] = 0;
+                    root_need[r] = kMatOwn;
+                }
             }
         }
     }
@@ -143,7 +171,6 @@ void AirLowering::plan_matrices() {
 
     // Need: what the uses ask for, handed back to where the value comes from.
     mat_need.assign(nv, 0);
-    std::vector<uint8_t> root_need(nv, 0);
     auto want = [&](uint32_t vid, uint8_t bits) {
         if (vid >= nv || !is_mat(vid) || (mat_need[vid] & bits) == bits) return false;
         mat_need[vid] |= bits;
@@ -174,7 +201,7 @@ void AirLowering::plan_matrices() {
             uint32_t p = 0, v = 0;
             if (store_args(*in, p, v)) {
                 const uint32_t r = root_of(p);
-                const uint8_t bits = r == ~0u ? kMatOwn : root_need[r];
+                const uint8_t bits = r == ~0u ? kMatOwn : root_need[r] | any_need;
                 changed = want(v, bits) || changed;
                 continue;
             }
@@ -182,8 +209,9 @@ void AirLowering::plan_matrices() {
             if (bits == 0) continue;
             if (in->rec_code == 20 && !in->args.empty()) {
                 const uint32_t r = root_of(in->args[0]);
-                if (r != ~0u && (root_need[r] & bits) != bits) {
-                    root_need[r] |= bits;
+                uint8_t& need = r == ~0u ? any_need : root_need[r];
+                if ((need & bits) != bits) {
+                    need |= bits;
                     changed = true;
                 }
             } else if (in->rec_code == 16) {
@@ -202,7 +230,8 @@ void AirLowering::plan_matrices() {
 // so they are marked for unrolling; Metal's own compiler unrolls them too.
 // A loop of two rounds is written by the compiler as a flag, phi [true, entry], [false, latch], beside a counter,
 // phi [0, entry], [1, latch]. Drivers find the number of rounds only from a counter that grows by itself: the flag becomes counter + 1 < 2,
-// and the latch stores counter + 1.
+// and the latch stores counter + 1. Only where the flag ends the loop: in a longer one it says "the first round" and the
+// counter stays 1.
 void AirLowering::plan_matrix_loops() {
     if (!mat_used || !struct_cfg) return;
     mat_unroll_bb.assign(struct_phis_of_bb.size(), 0);
@@ -242,6 +271,28 @@ void AirLowering::plan_matrix_loops() {
         v = c.is_null ? 0 : c.u_val;
         return true;
     };
+    // Whether the loop at `head` can come round through `latch` in a round whose flag is false.
+    auto goes_on = [&](uint32_t head, uint32_t latch, uint32_t flag) {
+        std::vector<uint8_t> seen(struct_term_inst.size(), 0);
+        std::vector<uint32_t> todo{head};
+        while (!todo.empty()) {
+            const uint32_t b = todo.back();
+            todo.pop_back();
+            if (b >= seen.size() || seen[b] || struct_term_inst[b] < 0) continue;
+            seen[b] = 1;
+            const AirInst& t = mod.insts[static_cast<size_t>(struct_term_inst[b])];
+            const size_t from = todo.size();
+            if (t.rec_code == 12 /* SWITCH */) {
+                todo.push_back(static_cast<uint32_t>(t.args[1]));
+                for (const auto& c : t.switch_cases) todo.push_back(static_cast<uint32_t>(c.second));
+            } else {
+                if (t.args.size() < 3 || t.args[2] != flag) todo.push_back(static_cast<uint32_t>(t.args[0]));
+                if (t.args.size() >= 3) todo.push_back(static_cast<uint32_t>(t.args[1]));
+            }
+            if (b == latch && std::find(todo.begin() + static_cast<ptrdiff_t>(from), todo.end(), head) != todo.end()) return true;
+        }
+        return false;
+    };
     for (const auto& phis : struct_phis_of_bb) {
         for (uint32_t pi : phis) {
             const AirInst& flag = mod.insts[pi];
@@ -256,6 +307,7 @@ void AirLowering::plan_matrix_loops() {
                 const uint32_t e = count.phi_incoming[0].second == entry ? 0 : 1;
                 if (count.phi_incoming[e].second != entry || count.phi_incoming[1 - e].second != latch) continue;
                 if (!constant(count, e, a) || !constant(count, 1 - e, b) || a != 0 || b != 1) continue;
+                if (goes_on(flag.bb_idx, latch, flag.val_idx)) break;
                 two_step_first[flag.val_idx] = count.val_idx;
                 two_step_latch[count.val_idx] = latch;
                 break;

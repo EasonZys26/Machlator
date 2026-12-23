@@ -16,7 +16,10 @@
 #include <vulkan/vulkan.h>
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s = %d\n", #x, r_); return 1; } } while (0)
-enum { kBytes = 1 << 20, kOut = 3, kResult = 13 * 4, kTable = 0x80000, kNull = 0x90000, kGridAt = 576 };
+#ifndef RESULT_WORDS
+#define RESULT_WORDS (13 * 4)
+#endif
+enum { kBytes = 1 << 20, kOut = 3, kResult = RESULT_WORDS, kTable = 0x80000, kNull = 0x90000, kGridAt = 576 };
 static const uint32_t kAt[8] = {0x1030, 0x5050, 0x9010, 0x20000, 0xD0F0, 0, 0, 0};
 
 int main(int argc, char** argv) {
