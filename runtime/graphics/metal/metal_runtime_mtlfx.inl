@@ -2559,7 +2559,14 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     }
     vkUpdateDescriptorSets(g_vk->device(), 8, writes, 0, nullptr);
 
-    RecGuard rg(cb);
+    if (s->output->fg_drawable) fsr_note_drawable_write(s->output);
+    // The screen's own image may be the output (a drawable of the swapchain's size): under the lock its writers take.
+    RecOrExclusive rg(cb, s->output->is_swapchain_image, kExBlitTexCopy);
+    if (s->output->is_swapchain_image) {
+        if (!cb_uses_swapchain_locked(cb, s->output)) return;  // its swapchain is gone
+        cb_waits_for_drawable_locked(cb, s->output);  // a Metal 4 program presents it by itself, after the commit
+        cb->swapchain_transitioned = true;
+    }
     upload_run_close_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
     ScopedBarrierBatch bb(cmd);  // the transitions and the barrier before pass 1: one call

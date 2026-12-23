@@ -9,6 +9,8 @@
 // output). Stray's MetalFX4UE does not ask: its range is a fixed 50..100 % (see the "MTLFX resolutions" line).
 constexpr float kFxSupportedMinScale = 1.0f;
 constexpr float kFxSupportedMaxScale = 3.0f;
+// +supportsMetal4FX: of the spatial scaler (offer_metal4_scaler).
+std::atomic<bool> g_fx_metal4_spatial{false};
 
 void register_metalfx_classes(objc::ObjcClass* nsobj) {
     using D = MlrMTLFXScalerDescriptor;
@@ -58,6 +60,10 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         MLR_FX_F32(cls, D, "inputContentMaxScale", "setInputContentMaxScale:", max_scale);
         objc::register_class_method(cls, "supportsDevice:",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return true; }));
+        objc::register_class_method(cls, "supportsMetal4FX:",
+            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void*) -> bool {
+                return c == g_cls_fx_spatial_desc && g_fx_metal4_spatial.load(std::memory_order_relaxed);
+            }));
         objc::register_class_method(cls, "supportedInputContentMinScaleForDevice:",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMinScale; }));
         objc::register_class_method(cls, "supportedInputContentMaxScaleForDevice:",

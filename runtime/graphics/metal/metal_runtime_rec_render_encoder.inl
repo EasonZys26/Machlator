@@ -912,17 +912,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         // (surface_lost on the activity's thread). Then the pass is left out, like one without attachments.
         if (!cb_uses_swapchain_locked(cb, swap_tex)) return enc;
         ++cb->swap_passes;
-        // The first command buffer writing the drawable must wait for vkAcquireNextImageKHR,
-        // even when presentDrawable: is issued on a different command buffer.
-        if (swap_tex->pending_acquire_sem != VK_NULL_HANDLE) {
-            if (cb->acquire_sem == VK_NULL_HANDLE) {
-                cb->acquire_sem = swap_tex->pending_acquire_sem;
-                swap_tex->pending_acquire_sem = VK_NULL_HANDLE;
-            } else if (cb->acquire_sem != swap_tex->pending_acquire_sem) {
-                MLR_LOGW(kTag, "cmdbuf %p already waits on another acquire semaphore; drawable image %u "
-                         "acquire wait deferred", static_cast<void*>(cb), swap_tex->swapchain_index);
-            }
-        }
+        cb_waits_for_drawable_locked(cb, swap_tex);
     }
 
     // Level-0 colour targets in 3D textures: drawn into their 2D-array shadow image (shadow3d above).
