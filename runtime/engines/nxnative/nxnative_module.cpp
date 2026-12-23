@@ -2,7 +2,8 @@
 // (nxnative_launch.hpp says why), and gives that program what it takes for granted on a Mac:
 //
 //  - It maps the game's rewritten code itself, and that code reads the Mac's thread register (TPIDRRO_EL0): the reads
-//    are patched when the program makes the memory executable, as those of a mapped image are.
+//    are patched when the program makes the memory executable, as those of a mapped image are. So is pointer signing with
+//    the key IA, which a console and a Mac do not change from thread to thread (pac_a_key.hpp).
 //  - It finds out what the game wrote by making pages read-only and taking the fault, wherever the write came from (its
 //    own code, the game's, the C library's memcpy): faults go to its handler first.
 //  - The GPU works in the game's own memory (newBufferWithBytesNoCopy over the game's memory pools): such a pool moves
@@ -31,6 +32,7 @@
 #include "../../darwin/thread_placement.hpp"
 #include "../../game/cpu_compat.hpp"
 #include "../../game/engine_module.hpp"
+#include "../../game/stub_pool.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "nxnative_launch.hpp"
 
@@ -92,7 +94,7 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     // threads after the game's: "0x1001 main thread") and the one that turns its command lists into Metal.
     darwin::placement::add_frame_prefix("0x1001 main");
     darwin::placement::add_frame_prefix("NVN queue repl");
-    darwin::set_exec_memory_hook(&game::patch_memory_made_executable);
+    darwin::set_exec_memory_hook(&game::patch_memory_made_executable, &game::add_stub_room);
     darwin::set_guest_takes_page_faults(true);
     darwin::set_memory_pressure_events(true);  // it gives back idle textures and heaps then (DM_NVN_MEM_PRESSURE)
     const char* const objects = std::getenv("MACHLATOR_ENGINE_OBJECTS");

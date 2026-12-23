@@ -420,6 +420,31 @@ static void* mmap_apple_aligned(size_t len, int prot, int lflags) {
     return reinterpret_cast<void*>(start);
 }
 
+// A reservation (PROT_NONE) a program that maps code itself makes for that code (set_exec_memory_hook), with address
+// space beside it for what the runtime puts next to the code: a quarter of its size on each side, 16 to 64 MiB. Without
+// access and without memory behind it, it costs nothing. The kernel places mappings one below the other, so afterwards
+// there may be no free page within a branch of the code (The Legend of Zelda: Ocarina of Time, 2026-12-23).
+static void* mmap_with_code_room(size_t len, int lflags) {
+    constexpr size_t kMin = 16u << 20, kMax = 64u << 20, kLargest = 1u << 30;
+    constexpr uint32_t kMost = 16;  // reservations that get it: the first ones, a program's modules come before its game
+    static std::atomic<uint32_t> s_done{0};
+    void (*const room_hook)(void*, size_t, bool) = code_room_hook();
+    if (!room_hook || len < (1u << 20) || len > kLargest || s_done.load(std::memory_order_relaxed) >= kMost) return MAP_FAILED;
+    const size_t whole = (len + kApplePageSize - 1) & ~(kApplePageSize - 1);
+    const size_t room = std::clamp((whole / 4) & ~(kApplePageSize - 1), kMin, kMax);
+    void* raw = mmap_apple_aligned(room + whole + room, PROT_NONE, lflags);
+    if (raw == MAP_FAILED) return raw;
+    s_done.fetch_add(1, std::memory_order_relaxed);
+    auto* const code = static_cast<uint8_t*>(raw) + room;
+    ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, raw, room, "machlator stub room");
+    ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, code + whole, room, "machlator stub room");
+    room_hook(code + whole, room, true);
+    room_hook(raw, room, false);
+    MLR_LOGI(kTag, "%zu KiB reserved at %p for the program's code, with %zu MiB beside it on each side for the runtime's "
+             "stubs", len >> 10, static_cast<void*>(code), room >> 20);
+    return code;
+}
+
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
     if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
@@ -463,9 +488,13 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
         }
     }
     if (lflags & MAP_FIXED) core::before_unmap(addr, len);
-    void* p = (!addr && (lflags & MAP_ANONYMOUS) && !(lflags & MAP_FIXED))
-                  ? mmap_apple_aligned(len, effective_prot, lflags)
-                  : ::mmap(addr, len, effective_prot, lflags, fd, offset);
+    const bool anywhere = !addr && (lflags & MAP_ANONYMOUS) && !(lflags & MAP_FIXED);
+    void* p = anywhere && effective_prot == PROT_NONE && !(flags & kDarwinMapJit) ? mmap_with_code_room(len, lflags)
+                                                                                  : MAP_FAILED;
+    if (p == MAP_FAILED) {
+        p = anywhere ? mmap_apple_aligned(len, effective_prot, lflags)
+                     : ::mmap(addr, len, effective_prot, lflags, fd, offset);
+    }
     if (p == MAP_FAILED) {
         sync_darwin_errno_from_host();
         MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d) errno=%d",
