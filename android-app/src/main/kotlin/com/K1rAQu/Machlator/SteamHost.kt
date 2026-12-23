@@ -41,7 +41,10 @@ object SteamRuntime {
     @Volatile var lastError: String? = null; private set
     /** The newest package Valve's manifest named at the last look (null before one). */
     @Volatile var available: SteamRuntimePackage.Package? = null; private set
+    /** How much of the package is here, 0..1. */
     @Volatile var progress = 0f; private set
+    /** [busy] with a download, not only with a look at Valve's manifest. */
+    @Volatile var downloading = false; private set
     @Volatile var onChange: (() -> Unit)? = null
 
     private fun changed() { onChange?.invoke() }
@@ -116,7 +119,7 @@ object SteamRuntime {
     fun download(ctx: Context) {
         val app = ctx.applicationContext
         if (busy != null) return
-        busy = str(R.string.downloading_the_steam_client_from_valve); lastError = null; progress = 0f; changed()
+        busy = str(R.string.downloading_the_steam_client_from_valve); lastError = null; progress = 0f; downloading = true; changed()
         Thread({
             val zip = File(root(app), "download.zip")
             try {
@@ -144,7 +147,7 @@ object SteamRuntime {
                         }
                     }
                 } finally { c.disconnect() }
-                busy = str(R.string.checking_the_download); changed()
+                busy = str(R.string.checking_the_download); progress = 1f; changed()
                 if (!SteamRuntimePackage.verify(zip, p)) throw IllegalStateException("the download does not match Valve's checksum")
                 val dir = File(runtimeDir(app), p.version)
                 val names = SteamRuntimePackage.unpack(zip, dir)
@@ -157,7 +160,7 @@ object SteamRuntime {
             } finally {
                 zip.delete()
             }
-            busy = null; progress = 0f; changed()
+            busy = null; progress = 0f; downloading = false; changed()
             if (lastError == null) restartHost(app)
         }, "mlr-steam-runtime").start()
     }
