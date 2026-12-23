@@ -498,8 +498,10 @@ int sem_post_impl(void* s) {
         set_err(kDarwinEINVAL);
         return -1;
     }
-    n->value.fetch_add(1, std::memory_order_release);
-    if (n->waiters.load(std::memory_order_acquire)) futex_wake(&n->value, 1);
+    // Both seq_cst: with less the load may pass the count, a waiter that counted itself in between then finds 0 and sleeps,
+    // and nobody wakes it.
+    n->value.fetch_add(1, std::memory_order_seq_cst);
+    if (n->waiters.load(std::memory_order_seq_cst)) futex_wake(&n->value, 1);
     return 0;
 }
 bool sem_try_take(NamedSem* n) {
@@ -516,8 +518,8 @@ int sem_wait_impl(void* s) {
         return -1;
     }
     while (!sem_try_take(n)) {
-        n->waiters.fetch_add(1, std::memory_order_acq_rel);
-        if (n->value.load(std::memory_order_acquire) == 0) futex_wait(&n->value, 0);
+        n->waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (n->value.load(std::memory_order_seq_cst) == 0) futex_wait(&n->value, 0);
         n->waiters.fetch_sub(1, std::memory_order_acq_rel);
     }
     return 0;
