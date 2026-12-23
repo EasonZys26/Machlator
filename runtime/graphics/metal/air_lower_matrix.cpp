@@ -521,6 +521,10 @@ struct AirLowering::MatMemory {
     uint32_t pvi = 0;          // the pointer
     LocalPtrPath path;         // local: the last index is the matrix's first element, clamped for the whole matrix
     bool clamp_each = false;   // local: the array is smaller than the matrix
+    // Local: halves kept in an array of 32-bit words, two in each (`(threadgroup half*)words`). The path's last index and
+    // last_count then count halves; even: ids known to be even numbers.
+    bool words = false;
+    std::unordered_set<uint32_t> even;
     uint32_t base = 0;         // device: guarded address (u64) of the first element
     bool read_only = false;
     uint32_t sx = 0, sy = 0;   // strides (u32 ids), and their values when constant
@@ -572,9 +576,19 @@ bool AirLowering::matrix_memory(const AirInst& inst, uint32_t first_arg, uint32_
     if (c_origin != 0) origin = spv.const_u32(c_origin);
     if (local_ptrs.count(m.pvi)) {
         uint32_t scalar_air = 0;
-        if (!local_scalar_path(m.pvi, m.path, scalar_air) || map_type(scalar_air) != scalar) return false;
+        if (!local_scalar_path(m.pvi, m.path, scalar_air)) return false;
+        m.words = map_type(scalar_air) == t_u32 && scalar != t_f32 && m.path.last_count < 0x40000000u;
+        if (map_type(scalar_air) != scalar && !m.words) return false;
         m.local = true;
         uint32_t first = index_u32(m.path.idxs.back(), m.path.idx_types.back());
+        bool even = false;
+        if (m.words) {
+            const uint32_t w = first;
+            first = spv.alloc_id();
+            spv.emit_op(196 /* OpShiftLeftLogical */, {t_u32, first, w, spv.const_u32(1)});
+            m.path.last_count *= 2;
+            even = origin == 0 || (c_origin != 0 && c_origin % 2 == 0);
+        }
         if (origin != 0) {
             const uint32_t s = spv.alloc_id();
             spv.emit_op(128 /* OpIAdd */, {t_u32, s, first, origin});
@@ -589,7 +603,9 @@ bool AirLowering::matrix_memory(const AirInst& inst, uint32_t first_arg, uint32_
             spv.emit_op(12 /* OpExtInst */, {t_u32, c, glsl_ext, 38 /* UMin */, first,
                                              spv.const_u32(m.path.last_count - 1 - static_cast<uint32_t>(span))});
             first = c;
+            even = even && (m.path.last_count - 1 - span) % 2 == 0;
         }
+        if (even) m.even.insert(first);
         m.path.idxs.back() = first;
         m.path.idx_types.back() = t_u32;
         return true;
@@ -612,8 +628,9 @@ bool AirLowering::matrix_memory(const AirInst& inst, uint32_t first_arg, uint32_
 }
 
 // r * strides.y + c * strides.x: `lane_row` / `lane_col` add the lane's own row / column to the constant ones.
-uint32_t AirLowering::matrix_offset(const MatMemory& m, bool lane_row, bool lane_col) {
+uint32_t AirLowering::matrix_offset(MatMemory& m, bool lane_row, bool lane_col) {
     uint32_t sum = 0;
+    const bool even = m.words && (!lane_row || (m.cy && m.csy % 2 == 0));  // the lane's column is an even number
     auto add = [&](uint32_t what, uint32_t stride, bool is_c, uint32_t cv) {
         uint32_t t = what;
         if (!is_c || cv != 1) {
@@ -629,6 +646,7 @@ uint32_t AirLowering::matrix_offset(const MatMemory& m, bool lane_row, bool lane
     };
     if (lane_row) add(mat_lane_row, m.sy, m.cy, m.csy);
     if (lane_col) add(mat_lane_col, m.sx, m.cx, m.csx);
+    if (even) m.even.insert(sum);
     return sum;
 }
 
@@ -666,8 +684,31 @@ uint32_t AirLowering::matrix_fetch(const MatMemory& m, uint32_t off, uint32_t ro
         return emit_phys_load(vt, m.bytes, a, true, m.read_only);
     }
     std::vector<uint32_t> es;
+    if (m.words && !m.clamp_each && n % 2 == 0 && c % 2 == 0 && m.even.count(at) && m.even.count(m.path.idxs.back())) {
+        for (uint32_t k = 0; k < n; k += 2) {  // whole words
+            const uint32_t u = spv.alloc_id();
+            es.push_back(spv.alloc_id());
+            spv.emit_op(61 /* OpLoad */, {t_u32, u, matrix_local_ptr(m, at, c + k)});
+            spv.emit_op(124 /* OpBitcast */, {spv.type_vector(m.scalar, 2), es.back(), u});
+        }
+        if (n == 2) return es[0];
+        Words w{vt, spv.alloc_id()};
+        w.insert(w.end(), es.begin(), es.end());
+        spv.emit_op(80 /* OpCompositeConstruct */, w);
+        return w[1];
+    }
     for (uint32_t k = 0; k < n; ++k) {
         const uint32_t e = spv.alloc_id();
+        if (m.words) {
+            uint32_t bit = 0;
+            const uint32_t u = spv.alloc_id(), s = spv.alloc_id(), v = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, u, matrix_local_ptr(m, at, c + k, &bit)});
+            spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, s, u, bit});
+            spv.emit_op(124 /* OpBitcast */, {spv.type_vector(m.scalar, 2), v, s});
+            spv.emit_op(81 /* OpCompositeExtract */, {m.scalar, e, v, 0});
+            es.push_back(e);
+            continue;
+        }
         spv.emit_op(61 /* OpLoad */, {m.scalar, e, matrix_local_ptr(m, at, c + k)});
         es.push_back(e);
     }
@@ -695,10 +736,22 @@ uint32_t AirLowering::matrix_local_index(const MatMemory& m, uint32_t at, uint32
     return i;
 }
 
-uint32_t AirLowering::matrix_local_ptr(const MatMemory& m, uint32_t at, uint32_t c) {
-    const uint32_t i = matrix_local_index(m, at, c);
+// bit: m.words: where the half starts in its word.
+uint32_t AirLowering::matrix_local_ptr(const MatMemory& m, uint32_t at, uint32_t c, uint32_t* bit) {
+    uint32_t i = matrix_local_index(m, at, c);
+    if (m.words) {
+        const uint32_t w = spv.alloc_id();
+        spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, w, i, spv.const_u32(1)});
+        if (bit != nullptr) {
+            const uint32_t odd = spv.alloc_id();
+            *bit = spv.alloc_id();
+            spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, odd, i, spv.const_u32(1)});
+            spv.emit_op(196 /* OpShiftLeftLogical */, {t_u32, *bit, odd, spv.const_u32(4)});
+        }
+        i = w;
+    }
     const uint32_t p = spv.alloc_id();
-    Words w{spv.type_pointer(local_ptrs[m.pvi].storage, m.scalar), p, m.path.root};
+    Words w{spv.type_pointer(local_ptrs[m.pvi].storage, m.words ? t_u32 : m.scalar), p, m.path.root};
     w.insert(w.end(), m.path.idxs.begin(), m.path.idxs.end() - 1);
     w.push_back(i);
     spv.emit_op(65 /* OpAccessChain */, w);
@@ -765,6 +818,18 @@ void AirLowering::matrix_store(const AirInst& inst, uint32_t scalar) {
     }
     const uint32_t own = matrix_own(inst.args[0]);
     const uint32_t off = matrix_offset(m, true, true);
+    if (m.words && m.cx && m.csx == 1 && m.cy && !m.clamp_each && m.even.count(off) && m.even.count(m.path.idxs.back())) {
+        // The lane's two elements fill a word.
+        const uint32_t u = spv.alloc_id(), i = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, u, own});
+        spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, i, matrix_local_index(m, off, 0), spv.const_u32(1)});
+        std::vector<uint32_t> idxs = m.path.idxs;
+        idxs.back() = i;
+        if (!guarded_wg_store_path(m.pvi, m.path.root, idxs, m.path.idx_types, {}, t_u32, u)) {
+            spv.emit_op(62 /* OpStore */, {matrix_local_ptr(m, off, 0), u});
+        }
+        return;
+    }
     for (uint32_t k = 0; k < 2; ++k) {
         const uint32_t e = spv.alloc_id();
         spv.emit_op(81 /* OpCompositeExtract */, {scalar, e, own, k});
@@ -774,6 +839,25 @@ void AirLowering::matrix_store(const AirInst& inst, uint32_t scalar) {
             spv.emit_op(128 /* OpIAdd */, {t_u32, at, off, m.sx});
         }
         const uint32_t c = m.cx && m.cy ? k * m.csx : 0;
+        if (m.words) {
+            // Another lane may write the word's other half at the same time: clear this one, then set it.
+            uint32_t bit = 0;
+            const uint32_t p = matrix_local_ptr(m, at, c, &bit);
+            const auto op = [&](uint16_t code, std::initializer_list<uint32_t> as) {
+                Words w{t_u32, spv.alloc_id()};
+                w.insert(w.end(), as.begin(), as.end());
+                spv.emit_op(code, w);
+                return w[1];
+            };
+            const uint32_t v = spv.alloc_id();
+            spv.emit_op(80 /* OpCompositeConstruct */, {spv.type_vector(scalar, 2), v, e, spv.const_null(scalar)});
+            const uint32_t set = op(196 /* OpShiftLeftLogical */, {op(124 /* OpBitcast */, {v}), bit});
+            const uint32_t keep = op(200 /* OpNot */, {op(196 /* OpShiftLeftLogical */, {spv.const_u32(0xFFFFu), bit})});
+            const uint32_t scope = spv.const_u32(2 /* Workgroup */), relaxed = spv.const_u32(0);
+            op(240 /* OpAtomicAnd */, {p, scope, relaxed, wg_atomic_operand(240, t_u32, keep)});
+            op(241 /* OpAtomicOr */, {p, scope, relaxed, wg_atomic_operand(241, t_u32, set)});
+            continue;
+        }
         if (m.local) {
             std::vector<uint32_t> idxs = m.path.idxs;
             idxs.back() = matrix_local_index(m, at, c);

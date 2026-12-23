@@ -2,7 +2,8 @@
  * lanes, which the software driver behind spv_exec.c does not have.
  *   gpu_exec <module.spv> <threads of a group> <groups> <memory.bin> <out.bin> <offset of buffer 0> [... of buffer 7]
  * The memory image is one buffer, written back to out.bin after the run; the kernel's own tables lie behind it.
- * WAVE: the size of a wave (64 by itself). Exit code 3: no Vulkan device here. */
+ * WAVE: the size of a wave (64 by itself). GROUP_WORDS: the lengths of the kernel's threadgroup memory parameters in words,
+ * "n0,n1,..." (metal_shaders.hpp kThreadgroupSpecBase). Exit code 3: no Vulkan device here. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,9 @@ int main(int argc, char** argv) {
     VkInstance inst = NULL; F(vkCreateInstance);
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "gpu_exec", 1, NULL, 0, VK_API_VERSION_1_3};
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL};
-    CHECK(vkCreateInstance(&ici, NULL, &inst));
+    const VkResult made = vkCreateInstance(&ici, NULL, &inst);
+    if (made == VK_ERROR_INCOMPATIBLE_DRIVER) { fprintf(stderr, "no Vulkan driver\n"); return 3; }
+    CHECK(made);
     F(vkEnumeratePhysicalDevices); F(vkGetPhysicalDeviceFeatures2); F(vkCreateDevice); F(vkGetDeviceQueue); F(vkCreateBuffer); F(vkGetBufferMemoryRequirements);
     F(vkGetPhysicalDeviceMemoryProperties); F(vkAllocateMemory); F(vkBindBufferMemory); F(vkMapMemory); F(vkGetBufferDeviceAddress); F(vkCreateDescriptorSetLayout);
     F(vkCreatePipelineLayout); F(vkCreateShaderModule); F(vkCreateComputePipelines); F(vkCreateCommandPool); F(vkAllocateCommandBuffers); F(vkBeginCommandBuffer);
@@ -63,8 +66,12 @@ int main(int argc, char** argv) {
     VkPipelineLayout pl; CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &pl));
     VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, words * 4, code};
     VkShaderModule sm; CHECK(vkCreateShaderModule(dev, &smci, NULL, &sm));
-    const uint32_t size[3] = {(uint32_t)atoi(argv[2]), 1, 1};
-    VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}}; VkSpecializationInfo si = {3, me, 12, size};
+    uint32_t size[3 + 16] = {(uint32_t)atoi(argv[2]), 1, 1};
+    VkSpecializationMapEntry me[3 + 16] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}}; VkSpecializationInfo si = {3, me, 12, size};
+    for (const char* g = getenv("GROUP_WORDS"); g && *g && si.mapEntryCount < 19; g = strchr(g, ',') ? strchr(g, ',') + 1 : NULL) {
+        const uint32_t e = si.mapEntryCount++;
+        size[e] = (uint32_t)atoi(g); me[e].constantID = 40 + e - 3; me[e].offset = e * 4; me[e].size = 4; si.dataSize += 4;
+    }
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, NULL, getenv("WAVE") ? (uint32_t)atoi(getenv("WAVE")) : 64};
     VkComputePipelineCreateInfo cp = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &rs, size[0] % rs.requiredSubgroupSize ? 0 : VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", &si}, pl, 0, 0};

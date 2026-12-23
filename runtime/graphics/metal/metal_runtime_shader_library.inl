@@ -742,6 +742,12 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         ok = false;
         err = "1:1: the source has no vertex / fragment / kernel function";
     }
+    for (const msl::MslEntryPoint& e : entries) {
+        if (!ok || msl::kMeshModulesLowered || (e.stage != ShaderStage::Mesh && e.stage != ShaderStage::Object)) continue;
+        ok = false;
+        failed_entry = e.name;
+        err = "1:1: mesh and object functions made from source are not translated";
+    }
     std::vector<std::vector<StageInAttr>> stage_in_attrs(entries.size());
     std::vector<MetallibFunction> functions(entries.size());
     std::vector<bool> compile_now(entries.size(), true);

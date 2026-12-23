@@ -180,6 +180,9 @@ void AirLowering::emit_grid_clip() {
 }
 
 void AirLowering::lower_ret(const AirInst& inst) {
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return mesh_ret(inst);
+    // MLR_MESH_END
     auto coerce_to_v4f32 = [&](uint32_t val_id, uint32_t air_tid, uint32_t spv_ty = 0) -> uint32_t {
         if (spv_ty == t_v4f32) return val_id;
         uint32_t st = spv_ty ? spv_ty : map_type(air_tid);
@@ -839,6 +842,16 @@ void AirLowering::declare_stage_interface() {
                 spv.add_decorate(in_sg_lane, kSpvDecBuiltIn, {41 /* SubgroupLocalInvocationId */});
                 spv.add_decorate(in_sg_lane, 14 /* Flat */);
                 iface_vars.push_back(in_sg_lane);
+            } else if (pm.semantic == "air.barycentric_coord" && !pm.unused && fragment_barycentric()) {
+                // [[barycentric_coord]]: the weights of the triangle's three vertices, float3 or (the first two) float2.
+                uint32_t& var = in_barycentric[pm.interp_no_perspective ? 1 : 0];
+                if (var == 0) {
+                    spv.add_capability(5284 /* FragmentBarycentricKHR */);
+                    spv.add_extension("SPV_KHR_fragment_shader_barycentric");
+                    var = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_v3f32), kSpvStorageInput);
+                    spv.add_decorate(var, kSpvDecBuiltIn, {pm.interp_no_perspective ? 5287u /* BaryCoordNoPerspKHR */ : 5286u /* BaryCoordKHR */});
+                    iface_vars.push_back(var);
+                }
             } else if (pm.semantic == "air.primitive_id" && !pm.unused) {
                 // Fragment [[primitive_id]] -> BuiltIn PrimitiveId. A fragment input needs one of the capabilities Geometry,
                 // Tessellation, ...: Tessellation, which the device enables whenever the driver offers it (vk_context.cpp).
@@ -911,6 +924,9 @@ void AirLowering::declare_stage_interface() {
         uint32_t sz = spv.spec_const_u32(t_u32, 1, 2);
         wg_size_const = spv.spec_const_composite(t_v3u32, {sx, sy, sz});
         spv.add_decorate(wg_size_const, kSpvDecBuiltIn, {25 /* WorkgroupSize */});
+        // MLR_MESH_BEGIN
+        if (mesh_kind != MeshKind::None) mesh_declare();
+        // MLR_MESH_END
     }
 }
 
@@ -918,6 +934,9 @@ void AirLowering::declare_stage_interface() {
 // parameter, declared before the entry point so it is in its interface list. Not for ray tracing kernels (their
 // pipeline layout has another set 1) and not for stages other than vertex / fragment / compute.
 void AirLowering::declare_ubo_blocks() {
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return;  // not in a mesh pipeline's layout
+    // MLR_MESH_END
     if (!ubo_cbuffers() || linked != nullptr) return;
     if (fn.stage != ShaderStage::Vertex && fn.stage != ShaderStage::Fragment && fn.stage != ShaderStage::Compute) return;
     for (const auto& ins : mod.insts) {
@@ -1567,6 +1586,9 @@ void AirLowering::bind_parameters() {
         }
         uint32_t spv_t = map_type(v.type_id);
         v.spv_type = spv_t;
+        // MLR_MESH_BEGIN
+        if (mesh_kind != MeshKind::None && mesh_bind_parameter(v, pm)) continue;
+        // MLR_MESH_END
         // A uint built-in in a `ushort` parameter ([[vertex_id]], [[instance_id]], ... may be 16-bit in Metal).
         auto load_id = [&](uint32_t var) {
             uint32_t id = spv.alloc_id();
@@ -1720,6 +1742,23 @@ void AirLowering::bind_parameters() {
                     v.spv_id = spv.const_null(spv_t);
                 }
             }
+        } else if (pm.semantic == "air.barycentric_coord" && fn.stage == ShaderStage::Fragment && !pm.unused) {
+            const uint32_t var = in_barycentric[pm.interp_no_perspective ? 1 : 0];
+            uint32_t bc = spv.alloc_id();
+            if (var != 0) {
+                spv.emit_op(61 /* OpLoad */, {t_v3f32, bc, var});
+            } else {
+                const uint32_t third = spv.const_f32(1.0f / 3.0f);
+                spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, bc, third, third, third});
+            }
+            v.spv_id = bc;
+            if (spv_t == spv.type_vector(t_f32, 2)) {
+                v.spv_id = spv.alloc_id();
+                spv.emit_op(79 /* OpVectorShuffle */, {spv_t, v.spv_id, bc, bc, 0, 1});
+            } else if (spv_t != t_v3f32) {
+                MLR_LOGW("AIR2SPV", "%s: barycentric_coord of unexpected type: reads as 0", fn.name.c_str());
+                v.spv_id = spv.const_null(spv_t);
+            }
         } else if (pm.semantic == "air.sample_mask_in" && in_sample_mask != 0) {
             uint32_t p = spv.alloc_id();
             spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageInput, t_u32), p, in_sample_mask,
@@ -1839,6 +1878,9 @@ void AirLowering::setup_grid_clip() {
     // instructions). Those chain members only read constant memory at uniform addresses, so threads outside the
     // grid may run them.
     bb0_lbl = entry_lbl;
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return mesh_grid_clip();
+    // MLR_MESH_END
     if (fn.stage == ShaderStage::Compute) {
         uint32_t gaddr = spv.alloc_id();
         spv.emit_op(128 /* OpIAdd */, {t_u64, gaddr, stage_args_bda, spv.const_u64(kStageArgsGridOffset)});

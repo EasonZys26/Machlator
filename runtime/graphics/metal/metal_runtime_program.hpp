@@ -13,8 +13,12 @@ void set_pipelines_made_for_draws(bool on);
 void compile_shaders_ahead(bool on);
 // After offer_metal4: MetalFX's spatial scaler works with the program's Metal 4 command buffers, and the device makes the
 // MTL4Compiler such a scaler is asked for with. That compiler is good for nothing else, so the program must not build its
-// pipelines through one (metal_runtime_mtl4.inl). The temporal scaler and the frame interpolator go on saying no.
+// pipelines through one (metal_runtime_mtl4.inl). The frame interpolator goes on saying no.
 void offer_metal4_scaler();
+// The same for the temporal scaler, which then is the upscaler the player chose (FSR 3.1, SGSR 2 ...). The compiler is there
+// only from the program's first question about the scaler's range on, so a program that looks for one at its start for its
+// pipelines finds none.
+void offer_metal4_temporal_scaler();
 // FSR 3.1's upscaler reads the frame at nine places per output pixel, as AMD's does, instead of five (the default: about a fifth
 // less work in its heaviest pass; with nine still details flicker less). The player's setting beside set_fsr3_options, any time.
 void set_fsr3_nine_samples(bool on);

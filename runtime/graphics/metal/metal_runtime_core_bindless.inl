@@ -446,6 +446,7 @@ bool ensure_bindless_infra() {
     set_ubo_cbuffers_dyn_only(g_vk->ubo_cbuffers() && g_vk->is_mesa_turnip());
     set_ubo_cbuffers_exact(g_vk->ubo_cbuffers() && g_vk->ubo_cbuffers_exact());  // Mali: bound at the buffer's own address
     set_clip_distance_emulated(g_vk->clip_distance_emulated());  // Mali: no shaderClipDistance
+    set_fragment_barycentric(g_vk->fragment_barycentric());
     set_aligned_word_loads(g_vk->gpu().mali());  // Mali: vector loads need the alignment stated
     if (g_vk->gpu().mali()) {
         // PanVK spills what is loaded at the top of a shader (metal_shaders.hpp set_const_hoist). What Arm's own compiler

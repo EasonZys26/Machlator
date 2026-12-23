@@ -104,6 +104,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/metal/air_lower_ops.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_lower_textures.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_lower_matrix.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_mesh.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_lower_builtins.cpp"
     "${RUNTIME_DIR}/graphics/metal/spirv_relaxed.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_cfg_struct.cpp"
@@ -178,8 +179,10 @@ set_source_files_properties("${RUNTIME_DIR}/game/game_runner.cpp" PROPERTIES
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/translator_id.py"
     OUTPUT_VARIABLE MLR_TRANSLATOR_ID OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/translator_id.py" mesh
+    OUTPUT_VARIABLE MLR_MESH_TRANSLATOR_ID OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set_source_files_properties("${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp" PROPERTIES
-    COMPILE_DEFINITIONS "MLR_TRANSLATOR_ID=0x${MLR_TRANSLATOR_ID}ULL")
+    COMPILE_DEFINITIONS "MLR_TRANSLATOR_ID=0x${MLR_TRANSLATOR_ID}ULL;MLR_MESH_TRANSLATOR_ID=0x${MLR_MESH_TRANSLATOR_ID}ULL")
 file(GLOB MLR_TRANSLATOR_FILES CONFIGURE_DEPENDS "${RUNTIME_DIR}/graphics/metal/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MLR_TRANSLATOR_FILES})
 # No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).

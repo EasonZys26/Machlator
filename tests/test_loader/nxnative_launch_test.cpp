@@ -138,6 +138,14 @@ TEST(NxLaunch, MetalFxOnlyWhenChosen) {
     EXPECT_EQ(as_map(a, off)["DM_PSO_MTL4"], "1");  // as the player's file has it
 }
 
+TEST(NxLaunch, DlssThroughMetalFx) {
+    App a("dlss");
+    EXPECT_TRUE(a.plan().dlss);
+    EXPECT_EQ(as_map(a, a.plan()).count("DM_PSO_MTL4"), 0u);  // the program's way to its pipelines is left alone
+    a.env = {{"MACHLATOR_METAL4_DLSS", "0"}};
+    EXPECT_FALSE(a.plan().dlss);
+}
+
 TEST(NxLaunch, FoldersAndProgram) {
     App a("folders");
     put(a.contents + "/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/a.metallib");

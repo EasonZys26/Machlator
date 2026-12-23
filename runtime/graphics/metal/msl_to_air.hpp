@@ -64,6 +64,10 @@ bool compile_msl_to_air(const std::string& source, const std::string& entry, con
 // source cannot be read.
 bool msl_function_params(const MetallibFunction& fn, std::vector<air::AirParamMeta>& out, std::string& err);
 
+// Whether lower_air_module_to_spirv takes the modules compile_msl_to_air makes of mesh and object functions; without it a
+// library with such a function is refused (metal_runtime_shader_library.inl).
+constexpr bool kMeshModulesLowered = true;
+
 // The whole pipeline: compile_msl_to_air + lower_air_module_to_spirv.
 bool compile_msl_to_spirv(const std::string& source, const std::string& entry, const MslOptions& opts,
                           std::vector<uint32_t>& out_spirv, MetallibFunction& out_fn, std::string& err);

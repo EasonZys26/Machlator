@@ -126,6 +126,7 @@ struct PsoVariant {
     PsoVariant* next = nullptr;
 };
 
+namespace meshdesc { void pipeline_gone(MlrMTLRenderPipelineState* pso, std::vector<VkPipeline>& pipes); }  // metal_runtime_mesh_desc.inl
 // Render PSO released by the game: its functions and its variants go; its VkPipelines once command buffers in flight are
 // done with them. Nothing here waits for a build: what has begun ends by itself and is thrown away.
 void render_pso_dtor(objc::ObjcObject* o) {
@@ -140,6 +141,7 @@ void render_pso_dtor(objc::ObjcObject* o) {
         pipes.push_back(v->slot.value);
         delete std::exchange(v, v->next);
     }
+    if (pso->mesh) meshdesc::pipeline_gone(pso, pipes);
     retire_pipelines(std::move(pipes));
     hold_function(pso->vertex_fn, nullptr);
     hold_function(pso->fragment_fn, nullptr);
@@ -283,7 +285,7 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
 }
 
 VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
-    if (!pso) return VK_NULL_HANDLE;
+    if (!pso || pso->mesh) return VK_NULL_HANDLE;  // a mesh pipeline is bound by its own draws
     if (pso->fetch && (!enc->active_sig.fetch || enc->fetch_set == VK_NULL_HANDLE)) {
         // A framebuffer-fetch pipeline in a pass without input attachments (begun before the first such pipeline
         // existed, or a colour texture without input attachment usage) or without its input attachment set: no valid
@@ -345,7 +347,7 @@ VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderP
             return VK_NULL_HANDLE;
         }
     }
-    if (pso->fetch) return VK_NULL_HANDLE;
+    if (pso->fetch || pso->mesh) return VK_NULL_HANDLE;
     // Made for other attachment formats than this pass has: not valid in it.
     if (enc->active_render_pass != VK_NULL_HANDLE && !(enc->active_sig == pso->sig)) return VK_NULL_HANDLE;
     const VkPipeline p = render_pso_main_pipeline(enc, pso, DrawWait::kNoVariant);
@@ -365,6 +367,7 @@ VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderP
 bool class_pipeline(MlrMTLRenderCommandEncoder* enc, uint64_t prim, bool no_raster, VkPipeline& out) {
     out = VK_NULL_HANDLE;
     MlrMTLRenderPipelineState* pso = enc->active_pso;
+    if (pso && pso->mesh) return false;  // drawPrimitives with a mesh pipeline draws nothing
     if (no_raster || prim > 2 || !pso) return true;
     const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 &&
                        g_depth_clamp_allowed.load(std::memory_order_relaxed);

@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-from translator_id import translator_id  # noqa: E402
+from translator_id import mesh_translator_id, translator_id  # noqa: E402
 
 CMAKE_LISTS = ROOT / "android-app" / "CMakeLists.txt"
 HOST_DIR = ROOT / "linux" / "host"
@@ -121,7 +121,8 @@ def main() -> int:
     ]
     per_file = {
         "game_runner.cpp": [f"-DMLR_BUILD_VERSION_RAW={args.version}"],
-        "metal_shaders.cpp": [f"-DMLR_TRANSLATOR_ID=0x{translator_id()}ULL"],
+        "metal_shaders.cpp": [f"-DMLR_TRANSLATOR_ID=0x{translator_id()}ULL",
+                              f"-DMLR_MESH_TRANSLATOR_ID=0x{mesh_translator_id()}ULL"],
         "android_media.cpp": ["-isystem/opt/ffmpeg8/include"],  # FFmpeg 8 headers; the libraries are opened at run time
     }
     ldflags = [

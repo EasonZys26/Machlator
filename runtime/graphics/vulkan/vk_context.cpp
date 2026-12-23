@@ -779,6 +779,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &ia64_feat;
         query_tail = &ia64_feat.pNext;
     }
+    // Barycentric coordinates in fragment shaders: Metal's [[barycentric_coord]].
+    const bool bary_ext = avail_set.count(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    if (bary_ext) {
+        *query_tail = &bary_feat;
+        query_tail = &bary_feat.pNext;
+    }
     // Ray tracing (docs/raytracing.md): ray queries over acceleration structures. VK_KHR_deferred_host_operations
     // is a dependency of VK_KHR_acceleration_structure and has to be enabled with it.
     const bool rt_ext = avail_set.count(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) != 0 &&
@@ -791,6 +799,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         as_feat.pNext = &rq_feat;
         *query_tail = &as_feat;
         query_tail = &rq_feat.pNext;
+    }
+    // Mesh and object (task) shaders: metal_runtime_mesh_desc.inl. Launcher runtime switch MACHLATOR_MESH_SHADERS=0 = off.
+    const char* mesh_env = std::getenv("MACHLATOR_MESH_SHADERS");
+    const bool mesh_wanted = !(mesh_env && std::strcmp(mesh_env, "0") == 0);
+    const bool mesh_ext = avail_set.count(VK_EXT_MESH_SHADER_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (mesh_ext) {
+        *query_tail = &mesh_feat;
+        query_tail = &mesh_feat.pNext;
     }
     // Sparse placement heaps (launcher runtime switch MACHLATOR_SPARSE_HEAPS=1): placed memory maps give the heap's
     // host-visible memory one address range although it is many allocations.
@@ -846,6 +863,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         }
         placed_maps_ = sparse_heaps_ || (placed_maps_requested_ && placed_ok);
         unmap_reserve_ = placed_maps_;
+        const char* const twice_env = std::getenv("MACHLATOR_MEMORY_TWICE");
+        sparse_pieces_ = placed_maps_requested_ && placed_ok && !(twice_env && std::strcmp(twice_env, "0") == 0) &&
+                         feat2.features.sparseBinding && feat2.features.sparseResidencyBuffer &&
+                         feat2.features.sparseResidencyAliased && qf_sparse;
     }
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
@@ -1342,6 +1363,52 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                  feat2.features.shaderInt64, r64_ok ? 1u : 0u,
                  has_image_atomic64_ ? "on (ulong texture atomics, UE5 Nanite)" : "off (such shaders stay stubs)");
     }
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR en_bary{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    if (bary_ext && bary_feat.fragmentShaderBarycentric) {
+        en_bary.fragmentShaderBarycentric = VK_TRUE;
+        *enable_tail = &en_bary;
+        enable_tail = &en_bary.pNext;
+        dev_exts.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+        has_barycentric_ = true;
+    }
+    MLR_LOGI(kTag, "Barycentric fragment inputs: %s", has_barycentric_ ? "on" : "off ([[barycentric_coord]] reads as the triangle's middle)");
+    VkPhysicalDeviceMeshShaderFeaturesEXT en_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (mesh_ext && mesh_feat.meshShader && mesh_feat.taskShader && mesh_wanted) {
+        en_mesh.meshShader = VK_TRUE;
+        en_mesh.taskShader = VK_TRUE;
+        *enable_tail = &en_mesh;
+        enable_tail = &en_mesh.pNext;
+        dev_exts.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        has_mesh_shaders_ = true;
+        VkPhysicalDeviceProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        VkPhysicalDeviceVulkan13Properties m13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+        mp2.pNext = &mesh_props_;
+        if (props.apiVersion >= VK_API_VERSION_1_3) mesh_props_.pNext = &m13;
+        vkGetPhysicalDeviceProperties2(physical_device_, &mp2);
+        mesh_props_.pNext = nullptr;
+        // SIMD-group functions in these stages work with waves of 32 lanes and more; 64 where the driver lets us ask.
+        if (vk13.subgroupSizeControl && m13.minSubgroupSize <= kTranslatorWave && kTranslatorWave <= m13.maxSubgroupSize) {
+            wave64_pinned_stages_ |= m13.requiredSubgroupSizeStages &
+                                     (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT);
+        }
+    }
+    mesh_off_reason_ = has_mesh_shaders_ ? nullptr
+                       : !mesh_ext       ? "the graphics driver does not offer VK_EXT_mesh_shader"
+                       : !mesh_wanted    ? "switched off (MACHLATOR_MESH_SHADERS=0)"
+                                         : "the graphics driver offers VK_EXT_mesh_shader without its features";
+    if (has_mesh_shaders_) {
+        const auto& mp = mesh_props_;
+        MLR_LOGI(kTag, "Mesh shaders (VK_EXT_mesh_shader): on; mesh %u vertices / %u primitives / %u threads / %u bytes of "
+                 "memory, object %u threads / payload %u / memory %u / both %u, groups %u (object) %u (mesh), wave 64 for "
+                 "stages 0x%x", mp.maxMeshOutputVertices, mp.maxMeshOutputPrimitives, mp.maxMeshWorkGroupInvocations,
+                 mp.maxMeshSharedMemorySize, mp.maxTaskWorkGroupInvocations, mp.maxTaskPayloadSize,
+                 mp.maxTaskSharedMemorySize, mp.maxTaskPayloadAndSharedMemorySize, mp.maxTaskWorkGroupTotalCount,
+                 mp.maxMeshWorkGroupTotalCount,
+                 wave64_pinned_stages_ & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT));
+    } else {
+        MLR_LOGI(kTag, "Mesh shaders: off, %s", mesh_off_reason_);
+    }
     VkPhysicalDeviceAccelerationStructureFeaturesKHR en_as{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR en_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -1439,7 +1506,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 #endif
     // Sparse placement heaps: sparse buffers that alias each other's memory, and placed memory maps.
     MlrMapPlacedFeatures en_mp{kStypeMapPlacedFeatures, nullptr, VK_FALSE, VK_FALSE, VK_FALSE};
-    if (sparse_heaps_) {
+    if (sparse_heaps_ || sparse_pieces_) {
         enable_feat2.features.sparseBinding = VK_TRUE;
         enable_feat2.features.sparseResidencyBuffer = VK_TRUE;
         enable_feat2.features.sparseResidencyAliased = VK_TRUE;
@@ -1530,6 +1597,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
+    if (has_mesh_shaders_) {
+        draw_mesh_tasks_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+            vkGetDeviceProcAddr(device_, "vkCmdDrawMeshTasksEXT"));
+        draw_mesh_tasks_indirect_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectEXT>(
+            vkGetDeviceProcAddr(device_, "vkCmdDrawMeshTasksIndirectEXT"));
+        has_mesh_shaders_ = draw_mesh_tasks_ && draw_mesh_tasks_indirect_;
+        if (!has_mesh_shaders_) mesh_off_reason_ = "the graphics driver offers VK_EXT_mesh_shader without its draw calls";
+    }
     if (placed_maps_) {
         map_memory2_ = vkGetDeviceProcAddr(device_, "vkMapMemory2KHR");
         unmap_memory2_ = vkGetDeviceProcAddr(device_, "vkUnmapMemory2KHR");
@@ -1545,9 +1620,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                      sparse_heaps_ ? "on" : "off (vkMapMemory2KHR / vkUnmapMemory2KHR / vkQueueBindSparse missing)",
                      static_cast<unsigned long long>(placed_map_align_));
         }
+        sparse_pieces_ = sparse_pieces_ && placed_maps_ && vkQueueBindSparse;
         if (placed_maps_requested_) {
-            MLR_LOGI(kTag, "GPU memory at the program's own addresses: %s, on pages of %llu bytes", placed_maps_ ? "yes" : "no",
-                     static_cast<unsigned long long>(placed_map_align_));
+            MLR_LOGI(kTag, "GPU memory at the program's own addresses: %s, on pages of %llu bytes; buffers over several pieces of "
+                     "it: %s", placed_maps_ ? "yes" : "no", static_cast<unsigned long long>(placed_map_align_),
+                     sparse_pieces_ ? "yes" : "no");
         }
     }
     if (game_vulkan_) {
@@ -2685,8 +2762,9 @@ bool VkContext::create_buffer(
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     // Its uniform blocks are read in whole vectors (set_ubo_cbuffers_exact), the last one of the buffer included.
     if (ubo_cbuffers_exact_ && (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) bci.size = (size + 15) & ~VkDeviceSize{15};
-    // A sparse placement heap's buffer (MemoryPlacer::sparse): bound by the placer to the memory it backs the heap with.
-    bool sparse = sparse_heaps_ && placer && placer->place && placer->sparse && placer->sparse(placer->ctx);
+    // A sparse placement heap's buffer (MemoryPlacer::sparse): bound by the placer to the memory it backs the heap with. Or
+    // one over several pieces of memory the program shares (sparse_pieces).
+    bool sparse = (sparse_heaps_ || sparse_pieces_) && placer && placer->place && placer->sparse && placer->sparse(placer->ctx);
     if (sparse) {
         bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                     VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
@@ -2757,6 +2835,7 @@ bool VkContext::create_buffer(
                 vkBindBufferMemory(device_, out_buf.buffer, pl.memory, pl.offset) == VK_SUCCESS) {
                 out_buf.memory = VK_NULL_HANDLE;  // the placer's
                 out_buf.bound_memory = pl.memory;
+                out_buf.alias_addr = pl.alias_addr;
                 out_buf.bound_offset = pl.offset;
                 out_buf.mem_type = mem_type;
                 out_buf.size = size;
@@ -3038,7 +3117,7 @@ constexpr size_t kBindNotes = 4096;
 }  // namespace
 
 void VkContext::log_recent_binds(uint64_t finished) {
-    if (!sparse_heaps_) return;
+    if (!sparse_heaps_ && !sparse_pieces_) return;
     std::lock_guard lk(bind_notes_mtx_);
     const int64_t now = steady_ns();
     const uint64_t have = std::min<uint64_t>(bind_note_count_, kBindNotes);
@@ -3075,7 +3154,7 @@ void VkContext::log_recent_binds(uint64_t finished) {
 
 bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
     if (binds.empty()) return true;
-    if (!sparse_heaps_ || device_ == VK_NULL_HANDLE) return false;
+    if ((!sparse_heaps_ && !sparse_pieces_) || device_ == VK_NULL_HANDLE) return false;
     // Buffers first, then images; each resource's ranges together.
     std::stable_sort(binds.begin(), binds.end(), [](const SparseBufferBind& a, const SparseBufferBind& b) {
         const bool ai = a.image != VK_NULL_HANDLE, bi = b.image != VK_NULL_HANDLE;

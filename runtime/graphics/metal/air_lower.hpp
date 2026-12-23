@@ -505,6 +505,7 @@ private:
     bool call_interpolate(const AirInst& inst, const std::string& cname);
     std::unordered_map<uint32_t, VertexInputVar> vertex_inputs{};  // arg_idx -> [[attribute(n)]] input
     uint32_t in_front_facing{};
+    uint32_t in_barycentric[2]{};  // [[barycentric_coord]]: perspective correct, linear on the screen
     uint32_t in_sample_mask{};  // BuiltIn SampleMask input (uint[1]) for a [[sample_mask]] parameter
     // Post-tessellation vertex function ([[patch(triangle|quad, N)]], mod.patch_type != 0): lowered as a
     // TessellationEvaluation shader. One Input array per control-point field (Location from the
@@ -529,6 +530,12 @@ private:
     std::unordered_set<uint32_t> global_wg_vars{};  // globals placed in Workgroup storage
     // Workgroup [N x i8] arrays (TGSM) touched by 32-bit atomics are backed by [N/4 x uint] in SPIR-V so
     // OpAtomic* receives a Workgroup uint* instead of an invalid Workgroup uchar* (Death Stranding CS).
+    struct ThreadgroupArg {
+        uint32_t index = 0;  // [[threadgroup(index)]]
+        uint32_t elem = 0;   // AIR type of an element, and its bytes
+        uint32_t size = 0;
+    };
+    std::unordered_map<uint32_t, ThreadgroupArg> wg_args{};  // by the global that stands for it
     std::unordered_map<uint32_t, uint32_t> wg_u32_words{};  // global val_idx -> u32 word count (N / 4)
     std::unordered_set<uint32_t> wg_u32_spv_arr_types{};    // SPIR-V [N/4 x u32] array types
 
@@ -859,6 +866,7 @@ private:
     int const_flag(uint32_t vid);
     uint32_t as_f32(uint32_t vid);
     bool begin();
+    void threadgroup_params_to_globals();
     void declare_types();
     void declare_globals();
     void begin_entry_function();
@@ -1106,6 +1114,68 @@ private:
     void lower_call(const AirInst& inst);
     void declare_subgroup_and_demote();
     void emit_clip_emulation_test();
+    // MLR_MESH_BEGIN
+    // --- air_lower_mesh.cpp: mesh and object functions, lowered as compute functions with mesh_kind set.
+public:
+    enum class MeshKind : uint8_t { None, Mesh, Object };
+    void set_mesh(const MetallibFunction& function) {
+        mesh_fn = &function;
+        mesh_kind = function.stage == ShaderStage::Mesh ? MeshKind::Mesh : MeshKind::Object;
+    }
+
+private:
+    struct MeshField {  // of the vertex or primitive struct of mesh<V, P, ...>
+        std::string semantic;  // "data" = [[user(name)]]
+        std::string user_name, type_name;
+        uint32_t index = 0;  // the number the air.set_*_data_mesh calls know it by
+        uint32_t clip_count = 1;
+        bool primitive = false, invariant = false, is_int = false;
+        uint32_t var = 0;
+    };
+    struct ByteMemory {  // the payload, a [[threadgroup(n)]] parameter, a threadgroup variable read by bytes: words
+        uint32_t var = 0, storage = 0;
+    };
+    struct MeshStoreFn {
+        uint32_t id = 0, fn_t = 0, storage = 0, elem_t = 0;
+    };
+    MeshKind mesh_kind = MeshKind::None;
+    const MetallibFunction* mesh_fn = nullptr;
+    std::vector<MeshField> mesh_fields{};
+    uint32_t mesh_max_verts{}, mesh_max_prims{}, mesh_corners{};  // corners of a primitive: 1, 2 or 3
+    bool mesh_late_count{};  // the count is known only after the outputs are written
+    bool mesh_count_wg{};    // the count / grid is kept in threadgroup memory
+    uint32_t mesh_count_var{}, mesh_payload_var{}, mesh_cull_var{}, mesh_index_t{}, mesh_index_out{}, mesh_index_wg{};
+    uint32_t mesh_index_fn{}, mesh_index_fn_t{};
+    std::unordered_map<uint32_t, ByteMemory> mesh_bytes{};  // by value (parameter or global)
+    std::map<std::pair<uint32_t, uint32_t>, MeshStoreFn> mesh_store_fns{};  // {variable, length of the path}
+    uint32_t mesh_md_u32(uint32_t id) const;
+    const std::string& mesh_md_str(uint32_t id) const;
+    bool mesh_decode();
+    bool mesh_read_type();
+    bool mesh_plan();
+    void mesh_declare();
+    void mesh_execution_modes();
+    bool mesh_bind_parameter(AirValue& v, const AirParamMeta& pm);
+    void mesh_grid_clip();
+    void mesh_barrier();
+    uint32_t mesh_ballot_word(uint32_t bal);
+    uint32_t mesh_group_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t lane);
+    uint32_t mesh_group_first(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal);
+    uint32_t mesh_to_u32(uint32_t vid);
+    uint32_t mesh_lanes(uint32_t vid, bool is_int);
+    void mesh_store(uint32_t var, uint32_t storage, uint32_t elem_t, const std::vector<uint32_t>& path, uint32_t val);
+    uint32_t mesh_pointer_root(uint32_t vid);
+    const ByteMemory* mesh_byte_root(uint32_t vid);
+    bool mesh_bytes_atomic(const ByteMemory& m, const AirInst& inst, uint32_t at);
+    uint32_t mesh_word_ptr(const ByteMemory& m, uint32_t at, uint32_t add);
+    uint32_t mesh_bit_shift(uint32_t at, uint32_t add, uint32_t bytes);
+    uint32_t mesh_bytes_load(const ByteMemory& m, uint32_t air_t, uint32_t at, uint32_t add);
+    bool mesh_bytes_store(const ByteMemory& m, uint32_t air_t, uint32_t val, uint32_t at, uint32_t add);
+    bool mesh_lower_memory(const AirInst& inst);
+    bool mesh_lower_inst(const AirInst& inst);
+    void mesh_ret(const AirInst& inst);
+    void mesh_emit_functions();
+    // MLR_MESH_END
 
     // --- air_lower_matrix.cpp: SIMD-group matrices (<64 x half>, <64 x float>).
     struct MatForms {
@@ -1140,10 +1210,10 @@ private:
     void set_matrix(const AirInst& inst, uint32_t scalar, const MatForms& f);
     bool local_scalar_path(uint32_t pvi, LocalPtrPath& p, uint32_t& scalar_air);
     bool matrix_memory(const AirInst& inst, uint32_t first_arg, uint32_t scalar, bool store, MatMemory& m);
-    uint32_t matrix_offset(const MatMemory& m, bool lane_row, bool lane_col);
+    uint32_t matrix_offset(MatMemory& m, bool lane_row, bool lane_col);
     uint32_t matrix_fetch(const MatMemory& m, uint32_t off, uint32_t row, uint32_t col, uint32_t n);
     uint32_t matrix_local_index(const MatMemory& m, uint32_t at, uint32_t c);
-    uint32_t matrix_local_ptr(const MatMemory& m, uint32_t at, uint32_t c);
+    uint32_t matrix_local_ptr(const MatMemory& m, uint32_t at, uint32_t c, uint32_t* bit = nullptr);
     void matrix_load(const AirInst& inst, uint32_t scalar);
     void matrix_store(const AirInst& inst, uint32_t scalar);
     void matrix_multiply(const AirInst& inst, uint32_t res_scalar);

@@ -335,6 +335,10 @@ bool rbuf_views();
 // (_q2048). Set before the first shader.
 constexpr uint32_t kR64Binding = 11;
 void set_image_atomic64(bool on);
+// Fragment [[barycentric_coord]] needs VK_KHR_fragment_shader_barycentric; off: it reads as the triangle's middle, a cache
+// variant of its own (_q262144). Set before the first shader.
+void set_fragment_barycentric(bool on);
+bool fragment_barycentric();
 bool image_atomic64();
 // 64-bit atomics on buffers (2026-12-23): Metal's atomic_max / atomic_min of a device atomic_ulong. On when the device has
 // shaderBufferInt64Atomics; off: shaders with them fail the translation, a cache variant of its own (_q131072). Set
@@ -591,9 +595,30 @@ constexpr uint32_t kShaderCacheVersion = 73;
 //   k = 1: byte offset, k = 2: buffer index | step function << 8 | step rate << 16, k = 3: stride;
 // SpecId kStageInIndexSpec: index buffer index | (MTLIndexType + 1) << 8 (0 = none). Locations 0..15.
 constexpr uint32_t kStageInSpecBase = 64;
+// A kernel's `threadgroup T* p [[threadgroup(n)]]`: SpecId kThreadgroupSpecBase + n is the length of its memory in 32-bit
+// words, as the encoder gives it (-setThreadgroupMemoryLength:atIndex:); kThreadgroupArgWords without one.
+constexpr uint32_t kThreadgroupSpecBase = 40;
+constexpr uint32_t kThreadgroupArgs = 16;
+constexpr uint32_t kThreadgroupArgWords = 4;
+constexpr uint32_t kMaxThreadgroupBytes = 32768;
 constexpr uint32_t kStageInLocations = 16;
 constexpr uint32_t kStageInIndexSpec = kStageInSpecBase + kStageInLocations * 4;
 constexpr uint32_t kStageInSpecWords = kStageInLocations * 4 + 1;
+// MLR_MESH_BEGIN
+
+// Mesh and object functions (air_lower_mesh.cpp). [[threadgroup(n)]] parameters: n below kMeshThreadgroupSlots, the length
+// (-setObjectThreadgroupMemoryLength:atIndex:) in 32-bit words is the specialization constant kMeshThreadgroupSpecBase + n.
+constexpr uint32_t kMeshThreadgroupSpecBase = 40;
+constexpr uint32_t kMeshThreadgroupSlots = 16;
+// A function constant the runtime adds (make_specialized_function) for draws whose grid of threads is no multiple of the
+// threadgroup: threads outside the grid (StageArgs, as for dispatchThreads) then write nothing.
+inline constexpr char kMeshThreadsConstant[] = "mlr.mesh.threads";
+// Called by lower_air_bitcode_to_spirv for the two stages. linked: the visible functions of the stage's MTLLinkedFunctions.
+bool lower_mesh_function_to_spirv(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv, std::string& out_error,
+                                  const std::vector<const MetallibFunction*>* linked, std::vector<uint32_t>* linked_uses);
+// Number of the translator's parts for these stages (tools/translator_id.py): part of their functions' cache keys.
+uint64_t mesh_translator_id();
+// MLR_MESH_END
 
 // Push-constant layout shared by the translator and metal_runtime's PushConstantsData: 5 u64 members (StageArgs
 // table addresses of VS / FS / CS, null buffer, texture-buffer table), then kPcInlineBufs u64 buffer addresses of
@@ -826,6 +851,7 @@ public:
     // OpSpecConstant (32-bit scalar) decorated with SpecId; never deduplicated.
     uint32_t spec_const_u32(uint32_t type_id, uint32_t default_value, uint32_t spec_id);
     uint32_t spec_const_composite(uint32_t type_id, const std::vector<uint32_t>& constituents);
+    uint32_t spec_const_op(uint32_t type_id, uint32_t opcode, const std::vector<uint32_t>& operands);  // OpSpecConstantOp
     uint32_t add_variable(uint32_t ptr_type_id, uint32_t storage_class, uint32_t initializer = 0);
 
     void begin_function(uint32_t ret_type_id, uint32_t fn_id, uint32_t fn_type_id);

@@ -343,16 +343,19 @@ VaryingLink fn_varying_link(const MlrMTLFunction* vs, const MlrMTLFunction* fs) 
         !fs->varyings_scanned || vs->meta.stage != ShaderStage::Vertex || fs->meta.stage != ShaderStage::Fragment) {
         return {};
     }
-    return link_varyings(vs->vert_output_mask, vs->varying_tags, fs->frag_input_mask, fs->varying_tags);
+    return link_varyings(vs->vert_output_mask, vs->varying_tags, fs->frag_input_mask, fs->varying_tags,
+                         fs->frag_input_int_mask);
 }
 
-// fn_module_for_compile for a vertex function with its outputs moved: always a module of its own, in `temp`.
+// fn_module_for_compile for a vertex function with its outputs moved, and with the ones it lacks: always a module of its
+// own, in `temp`.
 std::atomic<uint64_t> g_stat_fn_moved{0};
 VkShaderModule fn_module_linked(MlrMTLFunction* fn, const VaryingLink& link, std::vector<VkShaderModule>& temp) {
-    if (!fn || !link.moved || !fn_has_module(fn) || !g_vk || g_vk->device() == VK_NULL_HANDLE) return fn_module_for_compile(fn, temp);
+    if (!fn || !link.changes_module() || !fn_has_module(fn) || !g_vk || g_vk->device() == VK_NULL_HANDLE) return fn_module_for_compile(fn, temp);
     std::vector<uint32_t> words = fn->spirv;
     if (words.empty() && !fn_words_for_compile(fn, words)) return fn_module_for_compile(fn, temp);
     const uint32_t moved = move_varying_outputs(words, link);
+    const uint32_t added = fill_varying_outputs(words, link);
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = words.size() * sizeof(uint32_t);
     smci.pCode = words.data();
@@ -361,8 +364,8 @@ VkShaderModule fn_module_linked(MlrMTLFunction* fn, const VaryingLink& link, std
     temp.push_back(m);
     const uint64_t n = g_stat_fn_moved.fetch_add(1, std::memory_order_relaxed) + 1;
     if ((n & (n - 1)) == 0) {
-        MLR_LOGI(kTag, "Varyings: %u outputs of vertex function %s (%s) moved to where the fragment function reads them: %s (#%llu)",
-                 moved, fn_name_or(fn, "?"), trace_fn_tag(fn).c_str(), link.key().c_str(), static_cast<unsigned long long>(n));
+        MLR_LOGI(kTag, "Varyings: %u outputs of vertex function %s (%s) moved to where the fragment function reads them, "
+                 "%u it lacks added as (0, 0, 0, 1): %s (#%llu)", moved, fn_name_or(fn, "?"), trace_fn_tag(fn).c_str(), added, link.key().c_str(), static_cast<unsigned long long>(n));
     }
     return m;
 }
@@ -372,7 +375,7 @@ VkShaderModule fn_module_linked(MlrMTLFunction* fn, const VaryingLink& link, std
 // value; Qualcomm's compiler may fail on the pair: RoboCop on driver 891.17 (0.4.2, and 0.4.4 log 090310) died in
 // mlr-pso-* on its assertion "TFDataMap[PreRasOutputEntries[i]].first != MAX_VPC_LIMIT" (a vertex output with no slot in
 // the varying map), in 0.4.4 inside a call the crash report did not list (pipeline-library parts and links were not
-// registered in g_inflight until 0.4.5).
+// registered in g_inflight until 0.4.5). fn_module_linked adds the outputs, as (0, 0, 0, 1).
 uint32_t varying_gap(const MlrMTLFunction* vs, const MlrMTLFunction* fs) {
     if (!vs || !fs || vs->is_fallback || fs->is_fallback || !vs->varyings_scanned || !fs->varyings_scanned ||
         vs->meta.stage != ShaderStage::Vertex || fs->meta.stage != ShaderStage::Fragment) {
@@ -388,7 +391,7 @@ uint32_t note_varying_gap(MlrMTLFunction* vs, MlrMTLFunction* fs) {
     const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
     if ((n & (n - 1)) == 0) {
         MLR_LOGW(kTag, "Varyings, pair #%llu: fragment function %s (%s) reads Locations 0x%08x, vertex function %s (%s) "
-                 "writes 0x%08x: 0x%08x come from no output",
+                 "writes 0x%08x: 0x%08x come from no output and read as (0, 0, 0, 1)",
                  static_cast<unsigned long long>(n), fn_name_or(fs, "?"), trace_fn_tag(fs).c_str(), fs->frag_input_mask,
                  fn_name_or(vs, "?"), trace_fn_tag(vs).c_str(), vs->vert_output_mask, gap);
     }
@@ -641,7 +644,7 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     uint32_t n_deps = 0;
     if (g_split_wait) self_deps[n_deps++] = kSplitSelfDep;
     if (sig.fetch && n) self_deps[n_deps++] = kFetchSelfDep;
-    if (g_metal4_family.load(std::memory_order_relaxed)) self_deps[n_deps++] = kOrderSelfDep;
+    if (g_metal4_family.load(std::memory_order_relaxed)) self_deps[n_deps++] = order_self_dep();
     rpci.dependencyCount = n_deps;
     rpci.pDependencies = n_deps ? self_deps : nullptr;
     VkRenderPass rp = VK_NULL_HANDLE;
@@ -989,9 +992,9 @@ VkPipeline compile_graphics_pipeline_for_rp(
             note_varying_gap(vs_fn, fs_fn);
         }
         // The game's own stages: their modules may have to be made from the SPIR-V cache (fn_module_for_compile). A vertex
-        // function whose outputs are moved has another shader than its identifier names.
+        // function whose outputs are moved or added to has another shader than its identifier names.
         const VaryingLink link = stub_vs_alone ? VaryingLink{} : fn_varying_link(vs_fn, fs_fn);
-        const bool vs_by_id = by_id && !force_stub && !has_vs && !link.moved && fn_has_identifier(vs_fn);
+        const bool vs_by_id = by_id && !force_stub && !has_vs && !link.changes_module() && fn_has_identifier(vs_fn);
         const bool fs_by_id = by_id && !force_stub && !null_fs && !stub_vs_alone && fn_has_identifier(fs_fn);
         const VkShaderModule vs_game =
             (!force_stub && !has_vs && !vs_by_id) ? fn_module_linked(vs_fn, link, temp_modules) : VK_NULL_HANDLE;
@@ -1492,6 +1495,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
             return pso;
         }
     }
+    if (desc->mesh_part) return pso;
     // Everything the build needs is in the PSO now. Read it through render_pso_main_pipeline().
     GfxBuild b = gfx_build_of(pso, pso->sig);
     if (gfx_no_wait()) {
@@ -1547,16 +1551,23 @@ const ComputeLimits& compute_limits() {
 // pipeline is wanted only if the driver has it already; set, with a null answer, when it would have to be compiled (asked
 // only of a driver with supports_cache_control()).
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z, const uint32_t* stage_in,
-                                   VkPipelineCache into, bool* not_cached) {
-    // Threadgroup size (SpecIds 0..2), then the stage-in descriptor words when there is one (kStageInSpecBase..).
-    uint32_t spec_data[3 + kStageInSpecWords] = {x, y, z};
-    VkSpecializationMapEntry entries[3 + kStageInSpecWords] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+                                   VkPipelineCache into, bool* not_cached, const uint32_t* threadgroup_words) {
+    // Threadgroup size (SpecIds 0..2), then the stage-in descriptor words when there is one (kStageInSpecBase..) and the
+    // lengths of the threadgroup memory (kThreadgroupSpecBase..).
+    uint32_t spec_data[3 + kStageInSpecWords + kThreadgroupArgs] = {x, y, z};
+    VkSpecializationMapEntry entries[3 + kStageInSpecWords + kThreadgroupArgs] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
     uint32_t n_spec = 3;
     if (stage_in) {
         for (uint32_t i = 0; i < kStageInSpecWords; ++i, ++n_spec) {
             spec_data[n_spec] = stage_in[i];
             entries[n_spec] = {kStageInSpecBase + i, n_spec * 4, 4};
         }
+    }
+    for (uint32_t i = 0; threadgroup_words && i < kThreadgroupArgs; ++i) {
+        if (!(fn->threadgroup_args >> i & 1u) || threadgroup_words[i] == 0) continue;
+        spec_data[n_spec] = threadgroup_words[i];
+        entries[n_spec] = {kThreadgroupSpecBase + i, n_spec * 4, 4};
+        ++n_spec;
     }
     VkSpecializationInfo spec{n_spec, entries, n_spec * 4, spec_data};
 
@@ -1613,7 +1624,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
         if (r != VK_SUCCESS) pipe = VK_NULL_HANDLE;
         if (hud_cached && !ahead && !t_bg_worker && !t_psolib_warmup) particles::note_kept(fn, {x, y, z});
     }
-    if (r != VK_SUCCESS && !ahead && !stage_in) {
+    if (r != VK_SUCCESS && !ahead && !stage_in && !threadgroup_words) {
         pipe = particles::from_pack(cpci, fn->pack_key, {x, y, z});
         if (pipe != VK_NULL_HANDLE) {
             r = VK_SUCCESS;
@@ -1677,12 +1688,16 @@ std::mutex g_cs_variant_mtx;
 struct CsVariantKey {
     const void* pso;
     uint32_t x, y, z;
-    bool operator==(const CsVariantKey& o) const { return pso == o.pso && x == o.x && y == o.y && z == o.z; }
+    uint64_t memory = 0;  // a hash of the lengths of its [[threadgroup(n)]] memory; 0 = none
+    bool operator==(const CsVariantKey& o) const {
+        return pso == o.pso && x == o.x && y == o.y && z == o.z && memory == o.memory;
+    }
 };
 struct CsVariantKeyHash {
     size_t operator()(const CsVariantKey& k) const {
         uint64_t h = reinterpret_cast<uintptr_t>(k.pso) * 0x9E3779B97F4A7C15ULL;
         h ^= (static_cast<uint64_t>(k.x) << 40) ^ (static_cast<uint64_t>(k.y) << 20) ^ k.z;
+        h ^= k.memory * 0xC2B2AE3D27D4EB4FULL;
         return static_cast<size_t>(h ^ (h >> 29));
     }
 };
@@ -1764,13 +1779,15 @@ bool may_go_without(const MlrMTLFunction* fn) {
     return may_be_left_out(fn->kind) && gfx_no_wait() && g_vk->supports_cache_control();
 }
 bool simulation_may_wait(const MlrMTLComputePipelineState* pso) {
-    return may_go_without(pso->fn) && !t_bg_worker && !t_psolib_warmup && !pso->has_stage_in;
+    return may_go_without(pso->fn) && !t_bg_worker && !t_psolib_warmup && !pso->has_stage_in && !pso->fn->threadgroup_args;
 }
 
 // Pipeline specialised for Metal's threadsPerThreadgroup (translated shaders take WorkgroupSize from
 // SpecIds 0..2). Returns VK_NULL_HANDLE when the size is not supported by the device, or, with *left_out set, when the
-// dispatch is to be left out this time (simulation_may_wait).
-VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* left_out = nullptr) {
+// dispatch is to be left out this time (simulation_may_wait). `threadgroup_words`: the encoder's threadgroup memory lengths;
+// a kernel with [[threadgroup(n)]] parameters has a pipeline for each set of them, which no table of the library names.
+VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* left_out = nullptr,
+                           const uint32_t* threadgroup_words = nullptr) {
     if (!pso || !fn_has_module(pso->fn)) return pso ? pso->pipeline : VK_NULL_HANDLE;
     uint32_t x = static_cast<uint32_t>(std::max<uint64_t>(1, tg.width));
     uint32_t y = static_cast<uint32_t>(std::max<uint64_t>(1, tg.height));
@@ -1783,26 +1800,31 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
         static_cast<uint64_t>(x) * y * z > lim.max_invocations) {
         return group_parts::first(pso, x, y, z, lim.max_size, lim.max_invocations);
     }
-    const CsVariantKey key{pso, x, y, z};
+    CsVariantKey key{pso, x, y, z};
+    if (!pso->fn->threadgroup_args) threadgroup_words = nullptr;
+    for (uint32_t i = 0; threadgroup_words && i < kThreadgroupArgs; ++i) {
+        if (pso->fn->threadgroup_args >> i & 1u) key.memory = (key.memory ^ threadgroup_words[i]) * 0x9E3779B97F4A7C15ULL + i + 1;
+    }
     // R10: the PSO's own slots first (no lock); see MlrMTLComputePipelineState::variant_slots.
     const bool use_slots = !legacy_record_paths();
     const uint64_t slot_key = static_cast<uint64_t>(x) | (static_cast<uint64_t>(y) << 21) | (static_cast<uint64_t>(z) << 42);
     if (use_slots) {
         for (const auto& s : pso->variant_slots) {
             const uint64_t k = s.key.load(std::memory_order_acquire);
-            if (k == slot_key) return s.pipe;
+            if (k == slot_key && s.memory == key.memory) return s.pipe;
             if (k == 0) break;  // slots are claimed in order: no later one is in use
         }
     }
     // Caches `pipe`, the value g_cs_variants holds for `key`, in a free slot (first claim wins; full = map only).
     // A background compile leaves the slots alone, so the first dispatch takes the map path and is counted.
-    auto remember = [pso, slot_key, use_slots](VkPipeline pipe) {
+    auto remember = [pso, slot_key, use_slots, memory = key.memory](VkPipeline pipe) {
         if (!use_slots || t_bg_worker) return;
         for (auto& s : pso->variant_slots) {
             uint64_t expected = 0;
             if (s.key.compare_exchange_strong(expected, MlrMTLComputePipelineState::kVariantClaiming,
                                               std::memory_order_acq_rel)) {
                 s.pipe = pipe;
+                s.memory = memory;
                 s.key.store(slot_key, std::memory_order_release);
                 return;
             }
@@ -1812,7 +1834,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
                 std::this_thread::yield();
                 expected = s.key.load(std::memory_order_acquire);
             }
-            if (expected == slot_key) return;  // another thread cached it already
+            if (expected == slot_key && s.memory == memory) return;  // another thread cached it already
         }
     };
     // The PSO library gets the variant once a dispatch has it (0.1.57; until then every compiled variant was recorded,
@@ -1820,7 +1842,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     // kernel plus linked functions, which the library does not record. The map path runs about once per variant and
     // thread (the PSO's slots answer after it); psolib_add_state_locked drops repeats.
     auto record_used = [pso, x, y, z](VkPipeline p) {
-        if (p != VK_NULL_HANDLE && !t_bg_worker && !t_psolib_warmup && !pso->fn->rt_linked) {
+        if (p != VK_NULL_HANDLE && !t_bg_worker && !t_psolib_warmup && !pso->fn->rt_linked && !pso->fn->threadgroup_args) {
             psolib_record_compute(pso->fn, x, y, z);
             if (const GroupClass c = pso->group_class.load(std::memory_order_relaxed)) {
                 if (!g_group_sizes.dispatched(c, {x, y, z})) g_cs_told_wrong.fetch_add(1, std::memory_order_relaxed);
@@ -1924,7 +1946,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     const int64_t t0 = steady_now_ns();
     bool not_cached = false;
     VkPipeline pipe = create_compute_pipeline(pso->fn, x, y, z, pso->has_stage_in ? pso->stage_in : nullptr, VK_NULL_HANDLE,
-                                              may_wait ? &not_cached : nullptr);
+                                              may_wait ? &not_cached : nullptr, threadgroup_words);
     if (not_cached) {
         {
             std::lock_guard lock(g_cs_variant_mtx);
@@ -2071,7 +2093,7 @@ void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error
     // thousand, the guesses queued 5600 compiles in a few minutes, 25 of the first 483 were ever dispatched and none of
     // the later ones, and the compiles the game was dispatching waited behind them. Since 0.5.69 a shader that tells the
     // size itself is built for it, behind those compiles and within a bound (precompute_told_variant).
-    if (g_debug_opts.compute_precompile && !fn->rt_linked && fn->lib_key) {
+    if (g_debug_opts.compute_precompile && !fn->rt_linked && fn->lib_key && !fn->threadgroup_args) {
         std::vector<std::array<uint32_t, 3>> sizes;
         {
             std::lock_guard lock(g_psolib_mtx);

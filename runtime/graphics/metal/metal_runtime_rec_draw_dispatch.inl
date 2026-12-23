@@ -1397,7 +1397,7 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
         trace_cb(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
     bool left_out = false;
-    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out);
+    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out, enc->threadgroup_words);
     if (left_out) return VK_NULL_HANDLE;
     if (pipe == VK_NULL_HANDLE) {
         if (s_drop_warn.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -1503,7 +1503,8 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     if (!enc->cmd_buf->compute_finish_pending) {
         // Vertex-shader storage writes of an earlier render pass as well (R7, docs/runtime-audit.md).
         src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                      g_mesh_stages.load(std::memory_order_relaxed);
         mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         // Host writes made before the submission are visible to it without this. The barrier stays for what the CPU
         // writes later: a command buffer may wait for a shared event the game signals after writing its data. On
@@ -1705,14 +1706,14 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
 // GPU address range of `size` bytes at `off` in a buffer; unknown address -> the whole address space (conflicts with
 // everything).
 void xfer_range(const vk::VkAllocatedBuffer& b, uint64_t off, uint64_t size, uint64_t& begin, uint64_t& end) {
-    if (b.alias_addr != 0) {  // a sparse heap's buffer: its neighbours reach the same bytes at other addresses
-        begin = b.alias_addr + off;
-        end = begin + size;
-        return;
-    }
-    if (b.device_address == 0) {
+    if (b.device_address == 0 || b.alias_addr == vk::kAliasUnknown) {
         begin = 0;
         end = ~0ULL;
+        return;
+    }
+    if (b.alias_addr != 0) {  // of a sparse heap or over the program's memory: others reach the same bytes at other addresses
+        begin = b.alias_addr + off;
+        end = begin + size;
         return;
     }
     begin = b.device_address + off;

@@ -457,7 +457,15 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
     uint64_t tess_cp_index_type = 0;  // MTLTessellationControlPointIndexType (None)
     uint64_t tess_max_factor = 16;
     bool tess_factor_scale = false;
+    bool mesh_part = false;  // of a mesh pipeline: dev_new_render_pso makes the state and leaves the build to meshdesc
 };
+namespace meshdesc {  // metal_runtime_mesh_desc.inl
+struct Build;
+struct Pipeline;
+struct EncoderState;
+}  // namespace meshdesc
+// The object and mesh shader stages for barriers and render passes; 0 until the program makes its first mesh pipeline.
+std::atomic<VkPipelineStageFlags> g_mesh_stages{0};
 
 struct FullCompileTicket;  // metal_runtime_pso_gpl.inl
 struct GfxBuild;           // metal_runtime_pso_build.inl
@@ -492,6 +500,8 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     bool tess = false;
     TessPipelineConfig tess_cfg{};
     uint32_t tess_cp_index_type = 0;  // MTLTessellationControlPointIndexType: 0 none, 1 UInt16, 2 UInt32
+    // A mesh pipeline: no vertex_fn, `main` stays empty, only drawMesh... draws with it. Freed by the dtor.
+    meshdesc::Pipeline* mesh = nullptr;
 };
 
 struct GroupParts;  // metal_runtime_group_parts.inl
@@ -520,6 +530,7 @@ struct MlrMTLComputePipelineState : objc::ObjcObject {
     static constexpr uint64_t kVariantClaiming = ~0ULL;
     struct VariantSlot {
         std::atomic<uint64_t> key{0};  // x | y << 21 | z << 42 (all >= 1), 0 = free
+        uint64_t memory = 0;           // CsVariantKey::memory
         VkPipeline pipe = VK_NULL_HANDLE;
     } variant_slots[kVariantSlots];
 };

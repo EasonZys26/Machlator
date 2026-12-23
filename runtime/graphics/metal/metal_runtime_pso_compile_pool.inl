@@ -102,7 +102,7 @@ void pso_pool_start(PsoPool& pool) {
 
 // The pipeline if the driver's cache has it, else null; b.not_cached then says that it was asked.
 VkPipeline gfx_build_from_cache(GfxBuild& b) {
-    if (b.tess || b.debug_vs || !g_vk || !g_vk->supports_cache_control()) return VK_NULL_HANDLE;
+    if (b.mesh || b.tess || b.debug_vs || !g_vk || !g_vk->supports_cache_control()) return VK_NULL_HANDLE;
     const int64_t t0 = steady_now_ns();
     const VkPipeline p = gfx_build_full(b, /*cache_only=*/true, false);
     g_gpl_cache_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
@@ -111,9 +111,11 @@ VkPipeline gfx_build_from_cache(GfxBuild& b) {
     return p;
 }
 
+namespace meshdesc { VkPipeline compile(const GfxBuild& b); }  // metal_runtime_mesh_desc.inl
 // Builds it on this thread: from the cache, else linked from libraries (b.linked), else the full compile.
 VkPipeline gfx_build_compile(GfxBuild& b) {
     b.linked = false;
+    if (b.mesh) return meshdesc::compile(b);
     if (b.tess) {
         return compile_tess_pipeline(b.vs.fn, b.fs.fn, b.sig, b.blend, b.layout, b.rp, b.vin, b.clamp, b.tess_cfg);
     }

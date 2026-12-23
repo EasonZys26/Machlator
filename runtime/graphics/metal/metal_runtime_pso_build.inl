@@ -31,6 +31,7 @@ struct GfxBuild {
     TessPipelineConfig tess_cfg{};
     bool not_cached = false;  // the driver's pipeline cache was asked: it does not have this pipeline
     bool linked = false;      // result: linked from libraries, the full compile is still to come
+    std::shared_ptr<const meshdesc::Build> mesh;  // a mesh pipeline's object and mesh functions (metal_runtime_mesh_desc.inl)
 };
 
 // The pipeline state's build for a pass with the formats `sig`: its own, or those of the pass it is used in.

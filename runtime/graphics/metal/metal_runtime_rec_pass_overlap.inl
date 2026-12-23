@@ -66,7 +66,8 @@ void wait_locked(MlrMTLRenderCommandEncoder* enc) {
 void before_draw_locked(MlrMTLRenderCommandEncoder* enc) {
     const MlrMTLRenderPipelineState* pso = enc->active_pso;
     if (!pso) return;
-    if (vertices_wait(fn_access(pso->vertex_fn))) wait_locked(enc);
+    // Object and mesh functions are not looked at: they are taken to read images.
+    if (pso->mesh || vertices_wait(fn_access(pso->vertex_fn))) wait_locked(enc);
     MlrMTLRenderCommandEncoder* const root = enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
     if (enc->rec == root->cmd_buf && fragments_write(fn_access(pso->fragment_fn))) {
         root->overlap_fragments_wrote = true;  // for the rest of the pass

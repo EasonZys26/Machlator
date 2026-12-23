@@ -111,6 +111,8 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     out.gpu_in_game_memory = true;
     out.metal4 = true;
     out.metal4_scaler = plan.metalfx;
+    out.metal4_temporal = plan.dlss;
+    if (!plan.dlss) MLR_LOGW(kTag, "MACHLATOR_METAL4_DLSS=0: DLSS pictures are enlarged bilinearly");
     // Its libraries are loaded when the game makes a program, its pipelines made at the first draw.
     const char* const ahead = std::getenv("MACHLATOR_SHADERS_AHEAD");
     out.shaders_ahead = !(ahead && ahead[0] == '0');

@@ -91,7 +91,7 @@ VkPipeline first(MlrMTLComputePipelineState* pso, uint32_t x, uint32_t y, uint32
     MlrMTLFunction* fn = pso->fn;
     const uint32_t parts = group_rules::parts_of_group(x, y, z, max_size, max_threads);
     std::vector<uint32_t> words;
-    const char* why_not = parts < 2 ? "its size cannot be divided" : pso->has_stage_in || fn->rt_linked ? "a kernel of this sort is not split"
+    const char* why_not = parts < 2 ? "its size cannot be divided" : pso->has_stage_in || fn->rt_linked || fn->threadgroup_args ? "a kernel of this sort is not split"
                           : !words_of(fn, words) ? "its SPIR-V cannot be read" : nullptr;
     const int64_t t0 = steady_now_ns();
     for (uint32_t part = 0; part < parts && !why_not; ++part) {

@@ -2736,12 +2736,228 @@ vertex Out v(uint id [[vertex_id]]) {
     EXPECT_TRUE(layer);
 }
 
+// ---- constructs of shaders translated while a game runs ----
+
+namespace {
+std::vector<std::string> calls_of(const air::AirModule& m) {
+    std::vector<std::string> out;
+    for (const air::AirInst& i : m.insts) {
+        if (i.rec_code == 34 /* CALL */ && i.callee_val_idx < m.values.size()) out.push_back(m.values[i.callee_val_idx].name);
+    }
+    return out;
+}
+size_t count_calls(const air::AirModule& m, const std::string& name) {
+    const std::vector<std::string> all = calls_of(m);
+    return static_cast<size_t>(std::count(all.begin(), all.end(), name));
+}
+std::string md_text(const air::AirModule& m, uint32_t id) {
+    if (id == 0 || id > m.md_nodes.size()) return "null";
+    const air::AirMdNode& n = m.md_nodes[id - 1];
+    if (n.is_str) return n.str;
+    if (n.is_val) return std::to_string(m.values[n.val_idx].u_val);
+    std::string s = "{";
+    for (uint32_t e : n.elems) s += (s.size() > 1 ? "," : "") + md_text(m, e);
+    return s + "}";
+}
+}  // namespace
+
+// The form Apple's compiler gives a mesh function: calls with the mesh parameter, and !air.mesh_type_info.
+TEST(MslTranslated, MeshFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 p [[position, invariant]]; float size [[point_size]]; float3 a [[user(first)]]; uint2 b [[user(locn3), flat]]; };
+struct P { uint layer [[render_target_array_index]]; bool gone [[primitive_culled]]; float4 c [[user(locn5)]]; };
+using M = metal::mesh<V, P, 64, 126, metal::topology::triangle>;
+[[mesh]] void m(M o, uint i [[thread_index_in_threadgroup]], device const float4* in [[buffer(1)]]) {
+    o.set_primitive_count(2u);
+    V v;
+    v.p = in[i];
+    v.size = 1.0;
+    v.a = in[i].xyz;
+    v.b = uint2(i);
+    o.set_vertex(i, v);
+    o.set_index(i, uchar(i));
+    o.set_indices(i * 4u, uchar4(0, 1, 2, 3));
+    P p;
+    p.layer = i;
+    p.gone = i > 7u;
+    p.c = in[0];
+    o.set_primitive(i, p);
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(m.stage, ShaderStage::Mesh);
+    ASSERT_EQ(m.param_meta.size(), 3u);
+    EXPECT_EQ(m.param_meta[0].semantic, "air.mesh");
+    for (const char* name : {"air.set_primitive_count_mesh", "air.set_position_mesh", "air.set_point_size_mesh", "air.set_index_mesh",
+                             "air.set_indices_mesh.v4i8", "air.set_vertex_data_mesh.v3f32", "air.set_vertex_data_mesh.v2i32",
+                             "air.set_render_target_array_index_mesh", "air.set_primitive_culled_mesh", "air.set_primitive_data_mesh.v4f32"}) {
+        EXPECT_EQ(count_calls(m, name), 1u) << name;
+    }
+    std::string info;
+    for (uint32_t i = 1; i <= m.md_nodes.size(); ++i) {
+        const std::string s = md_text(m, i);
+        if (s.rfind("{air.mesh_type_info,", 0) == 0) info = s;
+    }
+    EXPECT_EQ(info, "{air.mesh_type_info,{{air.position,air.invariant,air.arg_type_name,float4,air.arg_name,p},"
+                    "{air.point_size,air.arg_type_name,float,air.arg_name,size},"
+                    "{air.mesh_vertex_data,0,user(first),air.arg_type_name,float3,air.arg_name,a},"
+                    "{air.mesh_vertex_data,1,user(locn3),air.arg_type_name,uint2,air.arg_name,b}},"
+                    "{{air.render_target_array_index,air.arg_type_name,uint,air.arg_name,layer},"
+                    "{air.primitive_culled,air.arg_type_name,bool,air.arg_name,gone},"
+                    "{air.mesh_primitive_data,0,user(locn5),air.arg_type_name,float4,air.arg_name,c}},64,126,air.triangle}");
+}
+
+// drawMeshThreads with a grid that is no multiple of the threadgroup: the runtime makes a variant of the function with a
+// constant of its own, and that one leaves out the writes of threads outside the grid, for functions from source too.
+TEST(MslTranslated, MeshThreadsVariant) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 p [[position]]; float4 a [[user(locn0)]]; };
+using M = metal::mesh<V, void, 3, 1, metal::topology::triangle>;
+struct D { uint w[4]; };
+[[mesh]] void m(M o, uint i [[thread_index_in_threadgroup]], device const float4* in [[buffer(1)]]) {
+    if (i == 0u) o.set_primitive_count(1u);
+    V v;
+    v.p = in[i];
+    v.a = in[i + 3u];
+    o.set_vertex(i, v);
+    o.set_index(i, i);
+}
+[[object]] void o(object_data D& d [[payload]], mesh_grid_properties g, uint i [[thread_index_in_threadgroup]]) {
+    d.w[i] = i;
+    if (i == 0u) g.set_threadgroups_per_grid(uint3(1, 1, 1));
+}
+)";
+    for (const auto& [entry, stage] : {std::pair{"m", ShaderStage::Mesh}, std::pair{"o", ShaderStage::Object}}) {
+        MetallibFunction base, cut;
+        make_msl_function(src, MslOptions{}, {entry, stage}, base);
+        make_specialized_function(base, {{UINT32_MAX, kMeshThreadsConstant, 53 /* MTLDataTypeBool */, {1}}}, cut);
+        std::vector<uint32_t> whole_words, cut_words;
+        std::string err;
+        ASSERT_TRUE(compile_msl_function_to_spirv(base, whole_words, err)) << entry << ": " << err;
+        ASSERT_TRUE(compile_msl_function_to_spirv(cut, cut_words, err)) << entry << ": " << err;
+        const auto compares = [](const std::vector<uint32_t>& w) {  // OpUGreaterThanEqual of a thread's place and the grid
+            size_t n = 0;
+            for (size_t i = 5; i < w.size() && (w[i] >> 16) != 0; i += w[i] >> 16) n += (w[i] & 0xFFFF) == 174;
+            return n;
+        };
+        EXPECT_GT(compares(cut_words), compares(whole_words)) << entry;
+        if (const char* dir = std::getenv("MLR_MSL_TEST_OUT")) {
+            for (const auto* w : {&whole_words, &cut_words}) {
+                std::ofstream out(std::string(dir) + "/mesh_threads_" + entry + (w == &cut_words ? "_cut" : "") + ".spv", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(w->data()), static_cast<std::streamsize>(w->size() * 4));
+            }
+        }
+    }
+}
+
+TEST(MslTranslated, ObjectFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+struct D { uint w[6]; float s; };
+[[object]] void o(object_data D& d [[payload]], mesh_grid_properties g, uint i [[thread_index_in_threadgroup]],
+                  threadgroup uint* t [[threadgroup(2)]]) {
+    t[i] = i;
+    d.w[i] = t[i];
+    d.s = 1.0;
+    g.set_threadgroups_per_grid(uint3(i, 1, 1));
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(m.stage, ShaderStage::Object);
+    ASSERT_EQ(m.param_meta.size(), 4u);
+    EXPECT_EQ(m.param_meta[0].semantic, "air.payload");
+    EXPECT_EQ(m.param_meta[0].arg_size, 28u);
+    EXPECT_EQ(m.param_meta[1].semantic, "air.mesh_grid_properties");
+    EXPECT_EQ(m.param_meta[3].semantic, "air.buffer");
+    EXPECT_EQ(m.param_meta[3].location_idx, 2u);
+    const uint32_t first = m.first_local_value;
+    EXPECT_EQ(m.types[m.values[first].type_id].addrspace, 6u);
+    EXPECT_EQ(m.types[m.values[first + 3].type_id].addrspace, 3u);
+    EXPECT_EQ(count_calls(m, "air.set_threadgroups_per_grid_mesh_properties"), 1u);
+}
+
+// The length of [[threadgroup(n)]] memory is the specialization constant 40 + n; nothing is read from a buffer slot for it.
+TEST(MslTranslated, ThreadgroupParameter) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(threadgroup float4* a [[threadgroup(0)]], threadgroup uint* b [[threadgroup(3)]], uint i [[thread_index_in_threadgroup]]) {
+    a[i] = float4(i);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    b[i] = uint(a[i ^ 1u].x);
+}
+)";
+    std::vector<uint32_t> words;
+    ASSERT_EQ(spirv("threadgroup_parameter", src, &words), "");
+    uint32_t ids = 0;
+    for (size_t i = 5; i < words.size() && (words[i] >> 16) != 0; i += words[i] >> 16) {
+        if (words[i] == (4u << 16 | 71u) && words[i + 2] == 1u && words[i + 3] >= 40u && words[i + 3] < 56u) ids |= 1u << (words[i + 3] - 40u);
+    }
+    EXPECT_EQ(ids, 9u);
+}
+
+TEST(MslTranslated, MethodsAndOptnone) {
+    const std::string src = std::string(kPrelude) + R"(
+template <typename T> struct S { T e[4]; uint n; T operator[](uint i) const thread { return i < n ? e[i] : T{}; } };
+template <typename T> [[clang::optnone]] T high(T a, T b) { return mulhi(a, b); }
+kernel void k(device float4* a [[buffer(0)]], device uint* o [[buffer(1)]]) {
+    S<float4> s;
+    s.n = 3u;
+    for (uint i = 0u; i < 4u; i++) s.e[i] = a[i];
+    a[0] = s[o[2]];
+    o[0] = high(o[0], o[1]);
+}
+)";
+    EXPECT_EQ(spirv("methods_and_optnone", src), "");
+}
+
+TEST(MslTranslated, HalfMatricesAndFloatAtomics) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void k(device half* a [[buffer(0)]], device atomic_float* s [[buffer(1)]]) {
+    simdgroup_half8x8 m;
+    simdgroup_load(m, a, 8);
+    m = m * m;
+    simdgroup_store(m, a, 8);
+    atomic_fetch_add_explicit(s, 1.0f, memory_order_relaxed);
+}
+)";
+    EXPECT_EQ(spirv("half_matrices", src), "");
+    const std::string wide = std::string(kPrelude) + R"(
+kernel void k(texture2d<ulong, access::read_write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.atomic_max(p, ulong4(7ul)); }
+)";
+    EXPECT_EQ(spirv("wide_texture_atomics", wide), "");
+}
+
+TEST(MslTranslated, BarycentricAndSamplePosition) {
+    const std::string src = std::string(kPrelude) + R"(
+struct I { float4 p [[position]]; float3 b [[barycentric_coord, center_perspective]]; float3 c [[barycentric_coord, center_no_perspective]]; };
+fragment float4 f(I in [[stage_in]], uint s [[sample_id]]) { return float4(in.b + in.c, get_sample_position(s).x); }
+)";
+    std::vector<uint32_t> words;
+    ASSERT_EQ(spirv("barycentric", src, &words), "");
+    uint32_t found = 0;  // OpDecorate %x BuiltIn BaryCoordKHR / BaryCoordNoPerspKHR
+    for (size_t i = 5; i < words.size() && (words[i] >> 16) != 0; i += words[i] >> 16) {
+        if (words[i] == (4u << 16 | 71u) && words[i + 2] == 11u && (words[i + 3] == 5286u || words[i + 3] == 5287u)) ++found;
+    }
+    EXPECT_EQ(found, 2u);
+}
+
+TEST(MslTranslated, RayTracingIsRefused) {
+    const std::string src = std::string(kPrelude) + R"(
+#include <metal_raytracing>
+using namespace metal::raytracing;
+kernel void k(device float* o [[buffer(0)]]) { raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data> q; o[0] = 1.0; }
+)";
+    EXPECT_NE(spirv("refused", src).find("ray tracing is not supported in Metal source"), std::string::npos);
+    // The namespace alone asks for nothing.
+    EXPECT_EQ(spirv("raytracing_namespace", std::string(kPrelude) + "using namespace metal::raytracing;\nkernel void k(device float* o [[buffer(0)]]) { o[0] = 1.0; }\n"), "");
+}
+
 TEST(MslSpirvCross, WhatStaysRefused) {
     const auto k = [](const std::string& body) {
         return spirv("refused", std::string(kPrelude) + "kernel void k(device uint* o [[buffer(0)]]) {\n" + body + "\n}\n");
     };
     EXPECT_NE(k("float x = 1.0; o[0] = uint((&x.x)[1]);"), "");
-    EXPECT_NE(k("threadgroup uint t[2]; t[0] = 1u; threadgroup uchar* p = (threadgroup uchar*)&t[0]; o[0] = p[1];"), "");
+    EXPECT_EQ(k("threadgroup uint t[2]; t[0] = 1u; threadgroup uchar* p = (threadgroup uchar*)&t[0]; o[0] = p[1];"), "");
     EXPECT_NE(k("o[0] = simd_sum(true);"), "");
     EXPECT_NE(spirv("refused", std::string(kPrelude) + "typedef uint pair[2];\nkernel void k(device uint* o [[buffer(0)]]) { pair p; o[0] = p[0]; }\n"), "");
 }

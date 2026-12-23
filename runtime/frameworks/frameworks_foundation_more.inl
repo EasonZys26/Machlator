@@ -884,6 +884,7 @@ namespace {
 
 #include "frameworks_pointer_tables.inl"
 #include "frameworks_small_classes.inl"
+#include "frameworks_ordered_set.inl"
 
 void register_foundation_more(loader::SymbolResolver& resolver) {
     using objc::IMP;
@@ -1747,6 +1748,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
 
     register_pointer_tables();  // needs the sets
     register_small_classes();
+    register_ordered_set();
 
     // --- NSPredicate with a block --------------------------------------------------------------------------------
     if (ObjcClass* pred = objc::lookup_class("NSPredicate")) {

@@ -355,9 +355,13 @@ int main(int argc, char** argv) {
         std::vector<std::vector<const MetallibFunction*>> callable_variants;
         size_t kernels = 0;
         const bool rt_link = std::getenv("MLR_CORPUS_NO_RT_LINK") == nullptr;
+        const auto own_stage = [](ShaderStage s) {  // a pipeline stage; others are ray tracing parts
+            return s == ShaderStage::Vertex || s == ShaderStage::Fragment || s == ShaderStage::Compute ||
+                   s == ShaderStage::Mesh || s == ShaderStage::Object;
+        };
         for (const auto& fn : all) {
             if (fn.stage == ShaderStage::Compute && fn.name.rfind("rgs_", 0) == 0) ++kernels;
-            if (fn.stage == ShaderStage::Vertex || fn.stage == ShaderStage::Fragment || fn.stage == ShaderStage::Compute) continue;
+            if (own_stage(fn.stage)) continue;
             size_t n = std::find(callable_names.begin(), callable_names.end(), fn.name) - callable_names.begin();
             if (n == callable_names.size()) {
                 callable_names.push_back(fn.name);
@@ -399,8 +403,7 @@ int main(int argc, char** argv) {
                 std::vector<uint32_t> words;
                 std::string err;
                 bool good = false;
-                if (rt_link && fn.stage != ShaderStage::Vertex && fn.stage != ShaderStage::Fragment &&
-                    fn.stage != ShaderStage::Compute) {
+                if (rt_link && !own_stage(fn.stage)) {
                     // Not a stage of its own: it is checked as part of the kernels it is linked into.
                     std::printf("%s\t%s\tlinked\t\n", stem, stage_tag(fn.stage));
                     continue;
@@ -465,7 +468,26 @@ int main(int argc, char** argv) {
     }
 
     std::vector<machlator::gfx::metal::FunctionConstantValue> fc_values;
-    const bool fc_on = read_constants(fc_values);
+    bool fc_on = read_constants(fc_values);
+
+    // MLR_CORPUS_MESH_THREADS=1: mesh and object functions as for drawMeshThreads with a grid that is no multiple of the
+    // threadgroup (kMeshThreadsConstant). MLR_CORPUS_LINK=<file.air.bc>: a visible function linked to every function.
+    if (std::getenv("MLR_CORPUS_MESH_THREADS")) {
+        machlator::gfx::metal::FunctionConstantValue v;
+        v.name = machlator::gfx::metal::kMeshThreadsConstant;
+        v.type = 53;  // bool
+        v.bytes = {1};
+        fc_values.push_back(std::move(v));
+        fc_on = true;
+    }
+    MetallibFunction link;
+    std::vector<const MetallibFunction*> linked;
+    if (const char* path = std::getenv("MLR_CORPUS_LINK")) {
+        std::ifstream f(path, std::ios::binary);
+        link.name = "linked";  // the only one: found whatever the reference calls it
+        link.bitcode.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        linked.push_back(&link);
+    }
 
     std::vector<fs::path> files;
     for (const auto& e : fs::recursive_directory_iterator(in_dir)) {
@@ -545,7 +567,7 @@ int main(int argc, char** argv) {
         std::string err;
         bool good = false;
         try {
-            good = machlator::gfx::metal::lower_air_bitcode_to_spirv(fn, words, err);
+            good = machlator::gfx::metal::lower_air_bitcode_to_spirv(fn, words, err, linked.empty() ? nullptr : &linked);
         } catch (const std::exception& ex) {
             err = std::string("exception: ") + ex.what();
         }

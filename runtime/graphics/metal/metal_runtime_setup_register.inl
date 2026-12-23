@@ -4089,7 +4089,18 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                                                       : 0u);
             }
         }));
-    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, uint64_t, uint64_t) {}));
+    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t length, uint64_t index) {
+        if (!enc) return;
+        if (index < kThreadgroupArgs) {
+            enc->threadgroup_words[index] = static_cast<uint32_t>((std::min<uint64_t>(length, kMaxThreadgroupBytes) + 3) / 4);
+            return;
+        }
+        static std::atomic<bool> s_said{false};
+        if (!s_said.exchange(true)) {
+            MLR_LOGW(kTag, "setThreadgroupMemoryLength: index %llu is past the %u this runtime keeps", static_cast<unsigned long long>(index),
+                     kThreadgroupArgs);
+        }
+    }));
     // Recorded by the next dispatch; a serial encoder's dispatches have a barrier each anyway.
     objc::register_method(g_cls_compute_enc, "memoryBarrierWithScope:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t) {
         if (enc) enc->barrier_due = true;
@@ -4772,6 +4783,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     devextra::register_classes(resolver, nsobj);
     icb::register_classes(resolver, nsobj);
     meshdesc::register_classes(resolver, nsobj);
+    meshdesc::g_sampler_slot = +[](const objc::ObjcObject* s) -> uint32_t {
+        const uint64_t id = static_cast<const ExtraMetalTypes::SamplerState*>(s)->gpu_id;
+        return id >= 0x20000001ULL ? static_cast<uint32_t>(id - 0x20000001ULL) : 0u;
+    };
 
     // Autorelease is honoured for the Metal classes: their host code holds what it stores (functions, drawables,
     // events, encoders) and releases resources through the deferred queue, so an autoreleased instance can die

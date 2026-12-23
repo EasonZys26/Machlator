@@ -45,12 +45,13 @@ void full_barrier(VkCommandBuffer cmd, Site site) {
                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
                            VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        const VkPipelineStageFlags mesh = g_mesh_stages.load(std::memory_order_relaxed);
         vkCmdPipelineBarrier(cmd,
-                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                             mesh | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                  VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                             mesh | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
                                  VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                              0, 1, &mb, 0, nullptr, 0, nullptr);
         g_full_barriers.fetch_add(1, std::memory_order_relaxed);
@@ -1328,6 +1329,17 @@ constexpr VkSubpassDependency kSplitSelfDep{0, 0, kSplitWaitStages, kSplitWaitSt
 constexpr VkSubpassDependency kOrderSelfDep{0, 0, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0};
+// ... with the object and mesh shaders where the device has them. The same for the whole run: a barrier must fit the
+// dependency its pass was made with.
+inline VkSubpassDependency order_self_dep() {
+    VkSubpassDependency d = kOrderSelfDep;
+    if (g_vk && g_vk->mesh_shaders_enabled()) {
+        constexpr VkPipelineStageFlags kMesh = VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+        d.srcStageMask |= kMesh;
+        d.dstStageMask |= kMesh;
+    }
+    return d;
+}
 
 void init_indexed_draw_split(const MetalDebugOptions& opts) {
     uint32_t driver_version = 0;
