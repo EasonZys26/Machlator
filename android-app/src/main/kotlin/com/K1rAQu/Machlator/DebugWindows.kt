@@ -55,6 +55,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         str(R.string.memory) to listOf(
             RuntimeSwitch(RuntimeVars.DRIVER_HEAP, "0", str(R.string.on_by_default_our_fast_allocator), onByDefault = true),
             RuntimeSwitch("MACHLATOR_ENGINE_OBJECTS", "0", str(R.string.on_by_default_unreal_engine_4), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_FACTORY_OBJECTS", "0", str(R.string.switch_factory_objects), onByDefault = true),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", str(R.string.every_30_s_logs_how_much)),
             RuntimeSwitch(RuntimeVars.SPARSE_HEAPS, "1", str(R.string.experimental_the_game_s_placement_heaps)),
             RuntimeSwitch("MACHLATOR_SPARSE_KEEP", "1", str(R.string.only_with_machlator_sparse_heaps_memory)),

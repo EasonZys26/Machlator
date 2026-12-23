@@ -3,6 +3,7 @@
 // run_app_extras_test.py on the PC (x86-64 Android in WSL); argv[1] is the app folder that script makes.
 //
 // No message here returns a structure larger than two registers: the x86-64 message stub below has no form for it.
+#include <dirent.h>
 #include <dlfcn.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -101,6 +102,18 @@ extern "C" int darwin_stat(const char* path, machlator::darwin::DarwinStat* out)
     if (::stat(path, &st) != 0) return -1;
     out->st_mode = static_cast<decltype(out->st_mode)>(st.st_mode);
     return 0;
+}
+
+extern "C" {
+void* darwin_opendir(const char* path) { return ::opendir(path); }
+machlator::darwin::DarwinDirent* darwin_readdir(void* dir) {
+    static machlator::darwin::DarwinDirent out;
+    const dirent* const e = ::readdir(static_cast<DIR*>(dir));
+    if (!e) return nullptr;
+    std::snprintf(out.d_name, sizeof(out.d_name), "%s", e->d_name);
+    return &out;
+}
+int darwin_closedir(void* dir) { return ::closedir(static_cast<DIR*>(dir)); }
 }
 
 // --- What the frameworks take from the darwin layer: a main queue, blocks -------------------------------------------
@@ -1411,6 +1424,157 @@ static void test_secure_transport() {
     CHECK(sym<int32_t (*)(void*)>("Security", "_SSLDisposeContext")(bare) == 0);
 }
 
+// What an ARC program (objc::set_arc_program) is handed at +0: gone with its pool, there as long as it holds it, and what
+// it took out of a container or put into one stays. Elsewhere every such object stays, as it always has.
+static int64_t live_objects() {
+    g_log.clear();
+    objc::log_object_stats(1.0, 1);
+    const size_t at = g_log.find(" live |");
+    CHECK(at != std::string::npos);
+    const size_t from = at == std::string::npos ? 0 : g_log.rfind(' ', at - 1);
+    return std::strtoll(g_log.c_str() + from, nullptr, 10);
+}
+// One string for each key, whatever the number of rounds.
+static void* str_key(const std::string& s) {
+    static std::vector<std::pair<std::string, void*>> kept;
+    for (const auto& [t, o] : kept) if (t == s) return o;
+    return kept.emplace_back(s, str(s)).second;
+}
+static void test_arc_program(const std::string& dir) {
+    const std::string file = dir + "/arc.json";
+    const std::string json = R"({"bufs":[{"name":"vb_info","index":0,"rows":[1,2,3.5,true,null]},{"name":"cb0","index":3}],"o":{"k":"v"}})";
+    if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
+        std::fwrite(json.data(), 1, json.size(), f);
+        std::fclose(f);
+    }
+    void* const path = str(file);
+    void* const folder = str(dir);
+    void* const comma = str(",");
+    void* const zero = str("0");
+    const auto retain = [](void* o) { return msg(o, "retain"); };
+    const auto release = [](void* o) { msg<void>(o, "release"); };
+    // One round of what nxnative does with a shader's description, its text and a frame's data.
+    const auto round = [&] {
+        void* const pool = objc::autorelease_pool_push();
+        void* const d = msg(cls("NSData"), "dataWithContentsOfFile:", path);
+        void* const j = msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:", d, uint64_t{0}, nullptr);
+        void* const bufs = msg(j, "objectForKey:", str_key("bufs"));
+        CHECK(msg<uint64_t>(bufs, "count") == 2);
+        CHECK_TEXT(text(msg(msg(bufs, "objectAtIndex:", uint64_t{1}), "objectForKey:", str_key("name"))), "cb0");
+        void* const out = msg(cls("NSJSONSerialization"), "dataWithJSONObject:options:error:", j, uint64_t{0}, nullptr);
+        CHECK(msg<uint64_t>(out, "length") > 40);
+        void* const t = msg(cls("NSString"), "stringWithContentsOfFile:encoding:error:", path, uint64_t{4}, nullptr);
+        void* const parts = msg(t, "componentsSeparatedByString:", comma);
+        CHECK(msg<uint64_t>(parts, "count") > 5);
+        void* const changed = msg(t, "stringByReplacingOccurrencesOfString:withString:", zero, comma);
+        CHECK(msg<uint64_t>(changed, "length") == json.size());
+        CHECK_TEXT(text(msg(msg(path, "stringByDeletingLastPathComponent"), "stringByAppendingPathComponent:", msg(path, "lastPathComponent"))), file);
+        msg(msg(msg(t, "substringToIndex:", uint64_t{9}), "substringFromIndex:", uint64_t{2}), "lowercaseString");
+        msg(parts, "componentsJoinedByString:", comma);
+        void* const room = msg(cls("NSMutableData"), "dataWithLength:", uint64_t{4096});
+        CHECK(msg(room, "mutableBytes") != nullptr);
+        msg(cls("NSMutableData"), "dataWithCapacity:", uint64_t{64});
+        msg(cls("NSData"), "data");
+        msg(cls("NSData"), "dataWithData:", room);
+        msg(cls("NSData"), "dataWithBytes:length:", json.data(), uint64_t{16});
+        void* const table = msg(cls("NSHashTable"), "hashTableWithOptions:", uint64_t{0});
+        msg<void>(table, "addObject:", room);
+        CHECK(msg<uint64_t>(table, "count") == 1);
+        msg(cls("NSMapTable"), "weakToStrongObjectsMapTable");
+        // A weak table walked and asked for its members gives each a reference of the pool's.
+        void* const weak = msg(cls("NSHashTable"), "weakObjectsHashTable");
+        msg<void>(weak, "addObject:", room);
+        for (int i = 0; i < 3; ++i) CHECK(msg(weak, "member:", room) == room);
+        // Keys made again for the asking, in a list and in a block.
+        void* const dict = msg(msg(cls("NSMutableDictionary"), "alloc"), "init");
+        msg<void>(dict, "setObject:forKey:", room, msg(path, "lastPathComponent"));
+        msg<void>(dict, "setObject:forKey:", room, msg(cls("NSData"), "dataWithBytes:length:", json.data(), uint64_t{7}));
+        void* const keys = msg(dict, "allKeys");
+        CHECK(msg<uint64_t>(keys, "count") == 2);
+        for (uint64_t i = 0; i < 2; ++i) CHECK(msg(dict, "objectForKey:", msg(keys, "objectAtIndex:", i)) == room);
+        static int s_seen;
+        s_seen = 0;
+        Block each;
+        each.invoke = reinterpret_cast<void*>(+[](Block*, void* k, void* v, bool*) { s_seen += k && msg<uint64_t>(v, "length") == 4096; });
+        msg<void>(dict, "enumerateKeysAndObjectsUsingBlock:", &each);
+        CHECK(s_seen == 2);
+        CHECK(msg<uint64_t>(msg(msg(cls("NSFileManager"), "defaultManager"), "contentsOfDirectoryAtPath:error:", folder, nullptr), "count") > 3);
+        release(dict);
+        objc::autorelease_pool_pop(pool);
+    };
+    round();  // names, tables and constants made at the first use
+    round();
+    const int64_t before = live_objects();
+    for (int i = 0; i < 50; ++i) round();
+    const int64_t elsewhere = live_objects() - before;
+    CHECK(elsewhere > 50 * 20);
+
+    objc::set_arc_program(true);
+    objc::set_fresh_objects_freed(false);  // the switch in the launcher: as it was up to 0.5.82
+    round();
+    const int64_t off = live_objects();
+    for (int i = 0; i < 50; ++i) round();
+    CHECK(live_objects() - off > 50 * 20);
+    CHECK(g_log.find("MACHLATOR_FACTORY_OBJECTS=0") != std::string::npos);
+    objc::set_fresh_objects_freed(true);
+    round();
+    str_key("rows");
+    const int64_t arc = live_objects();
+    for (int i = 0; i < 500; ++i) round();
+    const int64_t left = live_objects() - arc;
+    CHECK(left == 0);
+    std::printf("an ARC program: %lld objects left after 500 rounds, %lld after 50 elsewhere\n", static_cast<long long>(left),
+                static_cast<long long>(elsewhere));
+
+    // A thread that never opens a pool: its objects go when it ends, but not what it handed on with a reference.
+    void* handed = nullptr;
+    std::thread([&] {
+        for (int i = 0; i < 20; ++i) round();
+        for (int i = 0; i < 20; ++i) {
+            void* const j = msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:",
+                                msg(cls("NSData"), "dataWithContentsOfFile:", path), uint64_t{0}, nullptr);
+            CHECK(msg<uint64_t>(msg(j, "objectForKey:", str_key("bufs")), "count") == 2);
+            if (i == 7) handed = retain(msg(j, "objectForKey:", str_key("bufs")));
+        }
+        CHECK(live_objects() > arc);
+    }).join();
+    CHECK_TEXT(text(msg(msg(handed, "objectAtIndex:", uint64_t{0}), "objectForKey:", str_key("name"))), "vb_info");
+    release(handed);
+    CHECK(live_objects() == arc);
+    // What the program holds outlives the pool: the tree itself, a part of it, a member of a dictionary, a set, an array.
+    void* const pool = objc::autorelease_pool_push();
+    void* const tree = retain(msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:",
+                                  msg(cls("NSData"), "dataWithContentsOfFile:", path), uint64_t{0}, nullptr));
+    void* const other = msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:",
+                            msg(cls("NSData"), "dataWithContentsOfFile:", path), uint64_t{0}, nullptr);
+    void* const part = retain(msg(msg(other, "objectForKey:", str_key("bufs")), "objectAtIndex:", uint64_t{0}));
+    void* const dict = msg(msg(cls("NSMutableDictionary"), "alloc"), "init");
+    void* const list = msg(msg(cls("NSMutableArray"), "alloc"), "init");
+    void* const set = msg(msg(cls("NSMutableSet"), "alloc"), "init");
+    void* const key = msg(cls("NSData"), "dataWithBytes:length:", "\x00\x01key", uint64_t{5});
+    msg<void>(dict, "setObject:forKey:", msg(path, "lastPathComponent"), key);
+    msg<void>(dict, "setObject:forKey:", msg(cls("NSMutableData"), "dataWithLength:", uint64_t{3}), msg(path, "stringByAppendingString:", comma));
+    msg<void>(list, "addObject:", msg(cls("NSString"), "stringWithContentsOfFile:encoding:error:", path, uint64_t{4}, nullptr));
+    msg<void>(set, "addObject:", key);
+    objc::autorelease_pool_pop(pool);
+    {
+        objc::AutoreleasePoolScope scope;
+        CHECK(msg<uint64_t>(msg(tree, "objectForKey:", str_key("bufs")), "count") == 2);
+        CHECK_TEXT(text(msg(part, "objectForKey:", str_key("name"))), "vb_info");
+        CHECK(msg<uint64_t>(msg(part, "objectForKey:", str_key("rows")), "count") == 5);
+        void* const again = msg(cls("NSData"), "dataWithBytes:length:", "\x00\x01key", uint64_t{5});
+        CHECK_TEXT(text(msg(dict, "objectForKey:", again)), "arc.json");
+        CHECK(msg<uint64_t>(msg(dict, "objectForKey:", msg(path, "stringByAppendingString:", comma)), "length") == 3);
+        CHECK(msg<uint64_t>(msg(dict, "allKeys"), "count") == 2);
+        CHECK(msg<uint64_t>(msg(list, "objectAtIndex:", uint64_t{0}), "length") == json.size());
+        CHECK(msg<bool>(set, "containsObject:", again));
+    }
+    for (void* o : {tree, part, dict, list, set}) release(o);
+    CHECK(live_objects() == arc);
+    objc::set_arc_program(false);
+    release(path), release(folder), release(comma), release(zero);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1444,6 +1608,7 @@ int main(int argc, char** argv) {
     test_window_queries();
     test_wait_for_events();
     test_secure_transport();
+    test_arc_program(std::string(argv[1]) + "/..");
     g_log.clear();
     test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

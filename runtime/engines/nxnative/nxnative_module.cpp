@@ -103,6 +103,9 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     const bool freed = !(objects && objects[0] == '0');
     objc::set_arc_program(freed);
     if (!freed) MLR_LOGW(kTag, "MACHLATOR_ENGINE_OBJECTS=0: the program's own objects are not freed, memory grows");
+    const char* const made = std::getenv("MACHLATOR_FACTORY_OBJECTS");
+    objc::set_fresh_objects_freed(!(made && made[0] == '0'));
+    if (made && made[0] == '0') MLR_LOGW(kTag, "MACHLATOR_FACTORY_OBJECTS=0: data and texts made for the program are not freed, memory grows");
     out.path = plan.program;
     out.argv = plan.argv;
     out.gpu_in_game_memory = true;

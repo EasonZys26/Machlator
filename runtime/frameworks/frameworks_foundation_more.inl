@@ -1232,7 +1232,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 release_any(part);
                 start = i + 1;
             }
-            return objc::autorelease_object(r);
+            return objc::autorelease_fresh(r);
         });
         AM(s, "enumerateLinesUsingBlock:", +[](void* self, SEL, void* blk) {
             if (!blk) return;
@@ -1302,7 +1302,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 set_cocoa_error(error, 261, "The file \xE2\x80\x9C" + host_path(where) + "\xE2\x80\x9D couldn\xE2\x80\x99t be read in the encoding asked for.");
                 return nullptr;
             }
-            return new_text(text);
+            return objc::fresh_objects_freed() ? made_string(text) : new_text(text);
         };
         for (const char* sel : {"stringWithContentsOfFile:encoding:error:", "stringWithContentsOfURL:encoding:error:"}) {
             ACM(s, sel, +[](ObjcClass*, SEL, void* where, uint64_t enc, void** error) -> void* { return string_from(where, enc, error); });
@@ -1509,7 +1509,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             for (size_t i = 0; i < items.size() && !stop; ++i) {
                 objc::AutoreleasePoolScope pool;
                 void* key = key_object(self->kv, items[i].first);
-                if (key_is_made(key)) objc::autorelease_object(static_cast<ObjcObject*>(key));
+                if (key_is_made(key)) objc::autorelease_fresh(static_cast<ObjcObject*>(key));
                 invoke_block(blk, key, items[i].second, &stop);
             }
         });
@@ -1557,7 +1557,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             for (const auto& kv : self ? self->kv : DictStore()) {
                 if (stop) break;
                 void* key = key_object(self->kv, kv.first);
-                if (key_is_made(key)) objc::autorelease_object(static_cast<ObjcObject*>(key));
+                if (key_is_made(key)) objc::autorelease_fresh(static_cast<ObjcObject*>(key));
                 if (call_block<bool>(blk, key, kv.second, &stop)) keys.push_back(key);
             }
             return set_with(g_cls_nsset, keys);
@@ -1800,7 +1800,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             auto* data = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
             new (&data->bytes) std::vector<uint8_t>(std::move(bytes));
             objc::set_object_dtor(data, &cf_data_obj_dtor);
-            return objc::autorelease_object(data);
+            return objc::autorelease_fresh(data);
         };
         for (const char* sel : {"dataWithContentsOfFile:", "dataWithContentsOfURL:"}) {
             ACM(d, sel, +[](ObjcClass*, SEL, void* where) -> void* { return data_from(where, nullptr); });
@@ -1839,7 +1839,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return init_from(self, other ? other->bytes : std::vector<uint8_t>());
         });
         ACM(d, "dataWithData:", +[](ObjcClass*, SEL, CFDataObj* other) -> void* {
-            return objc::autorelease_object(other ? new_data(other->bytes.data(), other->bytes.size()) : new_data(nullptr, 0));
+            return objc::autorelease_fresh(other ? new_data(other->bytes.data(), other->bytes.size()) : new_data(nullptr, 0));
         });
         for (const char* sel : {"writeToFile:atomically:", "writeToURL:atomically:"}) {
             AM(d, sel, +[](CFDataObj* self, SEL, void* where, bool atomic) -> bool {
@@ -1895,7 +1895,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 set_cocoa_error(error, 256, "The data couldn\xE2\x80\x99t be compressed or decompressed.");
                 return nullptr;
             }
-            return objc::autorelease_object(new_data(out.data(), out.size()));
+            return objc::autorelease_fresh(new_data(out.data(), out.size()));
         };
         AM(d, "compressedDataUsingAlgorithm:error:", +[](CFDataObj* self, SEL, uint64_t a, void** e) -> void* { return recode(self, a, e, true); });
         AM(d, "decompressedDataUsingAlgorithm:error:", +[](CFDataObj* self, SEL, uint64_t a, void** e) -> void* { return recode(self, a, e, false); });
