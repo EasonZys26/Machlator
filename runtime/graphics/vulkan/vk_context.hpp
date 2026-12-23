@@ -223,7 +223,7 @@ public:
         // VK_IMAGE_TYPE_3D even at depth 1 (Metal MTLTextureType3D 1x1x1: UE4's black / white volume textures).
         bool force_3d = false,
         // One more format for the views of a MUTABLE_FORMAT image, added to its format list (R64_UINT for the
-        // atomic views of RG32Uint textures); VK_FORMAT_UNDEFINED for none.
+        // atomic views of RG32Uint textures, the sRGB formats of R8 / R8G8); VK_FORMAT_UNDEFINED for none.
         VkFormat extra_view_format = VK_FORMAT_UNDEFINED);
     void destroy_image(VkAllocatedImage& img);
     // A 2D image of one mip and one layer in LINEAR tiling, for another API on this GPU to draw into (graphics/gl: the

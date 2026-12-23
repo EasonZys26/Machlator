@@ -1958,6 +1958,26 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
             img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             tex->mutable_srgb = true;
         }
+        // R8Unorm / RG8Unorm viewed as their sRGB formats: Unreal makes the pages of virtual textures as R8Unorm without a
+        // usage and reads them through an R8Unorm_sRGB view (544x136, 544x1768 in logs of two games up to 0.5.38). The view
+        // kept the image's format, so greyscale colours were read without the sRGB decode, too bright. Only for textures
+        // that are not declared as render targets or written by shaders: older Adrenos compress single-format 8-bit
+        // images, and a second format would end that for masks and the like.
+        VkFormat narrow_srgb = VK_FORMAT_UNDEFINED;
+        if ((desc->usage & 0x26) == 0 && !t_tbuf_backing) {
+            narrow_srgb = desc->pixel_format == 10   ? VK_FORMAT_R8_SRGB
+                          : desc->pixel_format == 30 ? VK_FORMAT_R8G8_SRGB
+                                                     : VK_FORMAT_UNDEFINED;
+            // The view takes over the image's usage, so the format has to allow all of it.
+            const VkFormatFeatureFlags need =
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                ((u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0u);
+            if ((vk_format_features(narrow_srgb) & need) != need) narrow_srgb = VK_FORMAT_UNDEFINED;
+        }
+        if (narrow_srgb != VK_FORMAT_UNDEFINED) {
+            img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            tex->mutable_srgb = true;
+        }
         // 0x10 PixelFormatView: views may reinterpret the texels in another format of the same size class.
         const bool reinterpret = (desc->usage & 0x10) && !is_depth && !vk::reinterpret_view_formats(vk_fmt).empty();
         if (reinterpret) {
@@ -2073,7 +2093,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 reinterpret,
                 heapmem::t_heap ? &placer : pooled ? &pool : nullptr,
                 vol1,
-                want_r64 ? VK_FORMAT_R64_UINT : VK_FORMAT_UNDEFINED);
+                want_r64 ? VK_FORMAT_R64_UINT : narrow_srgb);
         };
         const uint64_t about = tex->width * tex->height * std::max<uint64_t>(1, tex->depth) * layers * 4;
         // Formats the device cannot hold keep the object without an image, as before (logged by create_image).
