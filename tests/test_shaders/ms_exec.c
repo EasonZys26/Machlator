@@ -3,7 +3,7 @@
  * A pass with four samples a pixel draws a triangle, resolves its colour itself and stores the samples; an empty pass then
  * resolves the depth (msaa_resolve::depth_pass), vkCmdResolveImage resolves the colour once more; a kernel reads the single
  * samples. out.bin: the kernel's 16 floats a pixel, the colour resolved by the pass, by the command, the resolved depth.
- * For tests/test_msl/run_multisample_exec_test.py. */
+ * For tests/test_msl/multisample_exec.py. */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>

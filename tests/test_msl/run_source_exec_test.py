@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs exec/source_exec.metal, compiled from source by the MSL compiler, and compares what it writes with the values
 computed here: addresses in argument buffers, byte pointers, 64-bit and small integers, struct templates, parameter packs,
-operands that must not be evaluated, the choice among overloads and templates, bytes of threadgroup words.
+operands that must not be evaluated, the choice among overloads and templates, bytes of threadgroup words. Then exec/multisample.metal
+(multisample_exec.py): a target with four samples a pixel.
 
 The module comes from msl_bench (run_msl_bench.py builds it). It is executed on Mesa's software driver inside WSL (gcc,
 libvulkan-dev, mesa-vulkan-drivers); says so and passes when there is no WSL.
@@ -17,6 +18,8 @@ import sys
 import zlib
 from functools import reduce
 from pathlib import Path
+
+import multisample_exec
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = Path(__file__).resolve().parent / "exec"
@@ -96,7 +99,7 @@ def main() -> int:
         bad += 1
         print("written past the results")
     print(f"{len(want)} values: " + ("FAILED" if bad else "PASSED"))
-    return 1 if bad else 0
+    return 1 if multisample_exec.run(WORK / "spv", wsl, posix) or bad else 0
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// For run_multisample_exec_test.py: draws into a multisampled target and reads its single samples.
+// For multisample_exec.py: draws into a multisampled target and reads its single samples.
 #include <metal_stdlib>
 using namespace metal;
 
