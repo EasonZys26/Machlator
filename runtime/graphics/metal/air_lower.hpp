@@ -907,6 +907,12 @@ private:
     uint32_t ro_block_ptr_type(uint32_t member_t);
     uint32_t ro_member_ptr(uint32_t member_t, uint32_t addr_u64);
     uint32_t emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded = false, bool read_only = false);
+    // Values of any type in buffer memory: structs and arrays part by part.
+    bool in_parts(uint32_t air_t) const;
+    template <class F>
+    void for_parts(uint32_t air_t, F&& part);
+    uint32_t emit_load_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, bool read_only);
+    void emit_store_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, uint32_t value);
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
     uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
                             uint64_t align = 4, uint32_t dyn_vec4_reach = UINT32_MAX, uint32_t row_zeros = 0);

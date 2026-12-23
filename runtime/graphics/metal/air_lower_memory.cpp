@@ -255,6 +255,59 @@ uint32_t AirLowering::emit_phys_load(uint32_t spv_val_type, uint64_t align, uint
     return out_id;
 }
 
+// Is a value of this type read and written part by part in buffer memory? A struct or an array would need its layout
+// declared (Offset, ArrayStride); map_type's have none, they are made for values and variables. A driver then takes the
+// members for lying wherever it likes: Mesa read the first one for the second.
+bool AirLowering::in_parts(uint32_t air_t) const {
+    if (air_t >= mod.types.size()) return false;
+    const AirType& t = mod.types[air_t];
+    return (t.kind == AirType::Struct || t.kind == AirType::Array) && !t.elems.empty() && t.count <= 1024;
+}
+
+// Calls part(k, type, bytes from the start) for the members of a struct or the elements of an array.
+template <class F>
+void AirLowering::for_parts(uint32_t air_t, F&& part) {
+    const AirType& t = mod.types[air_t];
+    if (t.kind == AirType::Struct) {
+        for (uint32_t k = 0; k < t.elems.size(); ++k) part(k, t.elems[k], air_struct_field_offset(mod, air_t, k));
+        return;
+    }
+    const uint64_t stride = air_type_byte_size(mod, t.elems[0]);
+    for (uint32_t k = 0; k < std::max(1u, t.count); ++k) part(k, t.elems[0], k * stride);
+}
+
+// `addr_u64` is guarded already.
+uint32_t AirLowering::emit_load_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, bool read_only) {
+    const uint32_t rt = map_type(air_t);
+    if (!in_parts(air_t)) return emit_phys_load(rt, align, addr_u64, true, read_only);
+    Words made{rt, 0};
+    for_parts(air_t, [&](uint32_t, uint32_t member, uint64_t off) {
+        const uint32_t a = off ? spv.alloc_id() : addr_u64;
+        if (off) spv.emit_op(128 /* OpIAdd */, {t_u64, a, addr_u64, spv.const_u64(off)});
+        made.push_back(emit_load_of(member, off ? std::min(align, off & (0 - off)) : align, a, read_only));
+    });
+    made[1] = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, made);
+    return made[1];
+}
+
+void AirLowering::emit_store_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, uint32_t value) {
+    if (in_parts(air_t)) {
+        for_parts(air_t, [&](uint32_t k, uint32_t member, uint64_t off) {
+            const uint32_t a = off ? spv.alloc_id() : addr_u64;
+            if (off) spv.emit_op(128 /* OpIAdd */, {t_u64, a, addr_u64, spv.const_u64(off)});
+            const uint32_t v = spv.alloc_id();
+            spv.emit_op(81 /* OpCompositeExtract */, {map_type(member), v, value, k});
+            emit_store_of(member, off ? std::min(align, off & (0 - off)) : align, a, v);
+        });
+        return;
+    }
+    const uint32_t ptr_ty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, map_type(air_t));
+    const uint32_t ptr_id = spv.alloc_id();
+    spv.emit_op(120 /* OpConvertUToPtr */, {ptr_ty, ptr_id, addr_u64});
+    spv.emit_op(62 /* OpStore */, {ptr_id, value, 0x2, static_cast<uint32_t>(std::max<uint64_t>(1, align))});
+}
+
 // Reads of our own StageArgs table: the runtime guarantees stage_args_bda is a live ring address (it falls
 // back to the zero-filled null buffer, never 0), so the per-load null guard (64-bit compare + add +
 // select) is skipped. Game-supplied pointers loaded from it still go through emit_phys_load.
@@ -2600,6 +2653,8 @@ void AirLowering::lower_load(const AirInst& inst) {
         }
         if (root_id != 0) {
             out_id = root_id;
+        } else if (in_parts(inst.explicit_type)) {
+            out_id = emit_load_of(inst.explicit_type, align, ptr_preguarded ? mod.values[pvi].guarded_spv_id : guard_addr(get_val(pvi)), ro);
         } else if (ptr_preguarded) {
             out_id = emit_phys_load(res_t, align, mod.values[pvi].guarded_spv_id, true, ro);
         } else {
@@ -3007,12 +3062,12 @@ void AirLowering::lower_store(const AirInst& inst) {
             spv.emit_op(62 /* OpStore */, {local_ptrs[pvi].spv_ptr, val_id});
         }
     } else {
-        uint32_t val_spv_t = map_type(mod.values[vvi].type_id);
-        uint32_t ptr_ty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, val_spv_t);
-        uint32_t ptr_id = spv.alloc_id();
-        spv.emit_op(120 /* OpConvertUToPtr */, {ptr_ty, ptr_id, store_addr_of(pvi)});
         // The alignment the store states (none: the type's ABI alignment), as for LOAD.
         const uint64_t align = inst.align ? inst.align : air_type_align(mod, mod.values[vvi].type_id);
+        if (in_parts(mod.values[vvi].type_id)) return emit_store_of(mod.values[vvi].type_id, align, store_addr_of(pvi), val_id);
+        const uint32_t ptr_ty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, map_type(mod.values[vvi].type_id));
+        const uint32_t ptr_id = spv.alloc_id();
+        spv.emit_op(120 /* OpConvertUToPtr */, {ptr_ty, ptr_id, store_addr_of(pvi)});
         spv.emit_op(62 /* OpStore */, {ptr_id, val_id, 0x2, static_cast<uint32_t>(std::max<uint64_t>(1, align))});
     }
 }

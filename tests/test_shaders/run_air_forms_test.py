@@ -193,6 +193,12 @@ def memory_kernel() -> Kernel:
   store float %second, ptr %to, align 4
   %back = load float, ptr %to, align 4
   %x = load float, ptr addrspace(2) %in, align 4
+  ; a whole struct with an array in it, from the buffer to the end of the results: floats 5 and 6 are its array's last two
+  %all = load %T, ptr addrspace(2) %in, align 4
+  %room = getelementptr inbounds i8, ptr addrspace(1) %out, i64 SPARE
+  store %T %all, ptr addrspace(1) %room, align 4
+  %there = getelementptr inbounds i8, ptr addrspace(1) %room, i64 16
+  %fifth = load float, ptr addrspace(1) %there, align 4
   %go = fcmp oeq float %x, 1.0
   br i1 %go, label %late, label %early
 early:
@@ -206,7 +212,9 @@ end:'''.splitlines()
     k.store("half", "%h", "a global of one half", "H", [0x3C3C])
     k.store("i32", "%t2", "a constant address with inrange", "I", [33])
     k.store("float", "%back", "a member of a loaded struct, stored elsewhere", "f", [2.0])
+    k.store("float", "%fifth", "a struct with an array, loaded and stored whole", "f", [5.0])
     k.store("i32", "%e", "blocks in another order", "I", [80])
+    k.body = [line.replace("SPARE", str(len(k.want) * SLOT)) for line in k.body]  # behind the results
     return k
 
 
