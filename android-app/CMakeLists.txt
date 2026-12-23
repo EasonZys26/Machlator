@@ -139,6 +139,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/eon/eon_port.cpp"
     "${RUNTIME_DIR}/engines/nxnative/nxnative_launch.cpp"
     "${RUNTIME_DIR}/engines/nxnative/nxnative_module.cpp"
+    "${RUNTIME_DIR}/engines/nxnative/nxnative_movies.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/gog_services.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_build.cpp"

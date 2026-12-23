@@ -13,6 +13,7 @@
 //    back to the ones for reuse there, the residency set forgets it, a texture's upload memory is given back
 //    (objc::set_arc_program). Until 0.5.68 none of that ran: Mario Kart 8, whose targets change size with nearly every
 //    frame, had 2700 heaps and 4.6 GB of targets after two minutes, and Android ended it.
+//  - Its movies come without the neural network that touches them up (nxnative_movies.hpp).
 //
 // The first start of such an app in a log: 2026-12-22, the shell ended with exit(1). Started directly the same day, dmhost
 // came as far as the game's first call of the graphics and stopped itself for want of Metal 4.
@@ -35,6 +36,7 @@
 #include "../../game/stub_pool.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "nxnative_launch.hpp"
+#include "nxnative_movies.hpp"
 
 namespace machlator::engines::nxnative {
 namespace {
@@ -109,6 +111,9 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     // had 32x1x1 (2026-12-22); another size is learnt from the dispatches, and costs one background build.
     out.thread_group[0] = 32;
     out.thread_group[1] = out.thread_group[2] = 1;
+    const char* const network = std::getenv("MACHLATOR_MOVIE_NETWORK");
+    if (network && network[0] == '1') MLR_LOGW(kTag, "MACHLATOR_MOVIE_NETWORK=1: movies go through the neural network");
+    else out.library_stand_in = &plain_movie_kernels;
     return true;
 }
 

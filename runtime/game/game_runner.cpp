@@ -3077,6 +3077,7 @@ int run_game(const RunnerConfig& cfg) {
         gfx::metal::share_game_memory(first.gpu_in_game_memory);
         if (first.metal4) gfx::metal::offer_metal4(resolver);
         if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
+        gfx::metal::set_library_stand_in(first.library_stand_in);
     }
     for (bool by_exec = other_first;; by_exec = true) {
         loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);

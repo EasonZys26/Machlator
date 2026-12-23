@@ -153,6 +153,7 @@
     <string name="best">Best</string>
     <string name="beta">Beta</string>
     <string name="blending_off_a_draw_whose_alpha">Blending off: a draw whose alpha is 0 still shows.</string>
+    <string name="switch_movie_network">Games packed by nxnative: movies go through the neural network that touches up every picture, as on the console. Slow on a phone (30 ms a picture and more); without it the decoded movie is shown as it is.</string>
     <string name="blue">Blue</string>
     <string name="bottom_menu">Bottom menu</string>
     <string name="bottom_menu_note">A fixed one takes the whole edge of the screen. With the phone on its side the menu is at the left.</string>

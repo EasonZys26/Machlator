@@ -26,6 +26,23 @@ MlrMTLLibrary* alloc_mtl_library() {
     return objc::make_object<MlrMTLLibrary>(g_cls_library);
 }
 
+LibraryStandIn g_library_stand_in = nullptr;  // set before the program runs
+MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** error);
+
+// The library to hand out for `lib`: itself, or the one its engine module puts in its place (set_library_stand_in).
+MlrMTLLibrary* library_or_stand_in(MlrMTLLibrary* lib) {
+    if (!g_library_stand_in) return lib;
+    std::vector<std::string> names;
+    for (const MetallibFunction& f : lib->parsed.functions) names.push_back(f.name);
+    const char* src = g_library_stand_in(names);
+    if (!src) return lib;
+    MlrMTLLibrary* other = msl_library_from_source(src, nullptr, nullptr);
+    if (!other) return lib;
+    MLR_LOGI(kTag, "A library of %zu functions ('%s', ...) is replaced by the runtime's own", names.size(), names[0].c_str());
+    objc::release_object(lib);
+    return other;
+}
+
 void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, void** error) {
     if (!dispatch_data) return nullptr;
     const uint8_t* bytes = nullptr;
@@ -51,7 +68,7 @@ void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, v
             return nullptr;
         }
     }
-    return lib;
+    return library_or_stand_in(lib);
 }
 
 // A file that is missing or holds no functions gives nil and an error, as on a Mac (up to 0.3.7: a library without
@@ -121,7 +138,7 @@ void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** 
         objc::release_object(lib);
         return nullptr;
     }
-    return lib;
+    return library_or_stand_in(lib);
 }
 
 void* dev_new_library_with_url(MlrMTLDevice* self, objc::SEL sel, void* ns_url, void** error) {

@@ -446,6 +446,10 @@ void offer_metal4(loader::SymbolResolver& resolver);
 // The size of the thread groups this program dispatches: its kernels are built for it as they are made, not at their first
 // dispatch (which waits for the driver's compiler).
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z);
+// Asked for every compiled library the program loads (a file or its bytes), with the names of its functions: Metal source to
+// make the library from instead, or nullptr to leave it as it is.
+using LibraryStandIn = const char* (*)(const std::vector<std::string>& functions);
+void set_library_stand_in(LibraryStandIn ask);
 // Cyberpunk 2077's profile, Debug switches, off: extra views of its braindances are not drawn (probe_skip), and its
 // ambient occlusion kernel cs:600416aa9a98 runs the same invocations in 8x8 groups instead of 16x16, for the texture
 // cache (ao_tile). Both come from the OdinPunk project, measured on a Snapdragon 8 Elite.

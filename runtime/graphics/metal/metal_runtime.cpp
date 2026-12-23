@@ -972,5 +972,6 @@ namespace {
 #include "metal_runtime_mtl4.inl"
 void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
+void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }
 
 }  // namespace machlator::gfx::metal

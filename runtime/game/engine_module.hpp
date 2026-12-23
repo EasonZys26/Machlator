@@ -100,6 +100,8 @@ struct StartProgram {
     bool gpu_in_game_memory = false;
     bool metal4 = false;  // it draws with Metal 4 only (gfx::metal::offer_metal4)
     uint32_t thread_group[3] = {};  // every kernel it dispatches has groups of this size (gfx::metal::set_usual_thread_group)
+    // Shader libraries of the program to be made from other Metal source (gfx::metal::set_library_stand_in).
+    const char* (*library_stand_in)(const std::vector<std::string>& functions) = nullptr;
 };
 using StartProgramHook = bool (*)(const std::string& exe_path, StartProgram& out);
 void register_start_program_hook(StartProgramHook hook);
