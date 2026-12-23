@@ -3455,17 +3455,25 @@ bool VkContext::create_image(
         fmt_list.pViewFormats = view_formats;
         ici.pNext = &fmt_list;
     }
-    // Storage images with mip levels are kept uncompressed (2026-12-16, Turnip v27 A8xx): Death Stranding's depth
-    // pyramid (R32Float 208x117, 7 levels, written level by level by compute) held the right level 0 in a GPU copy,
-    // while every level built from it by sampling level 0 and writing the next through a storage view stayed zero
-    // (0.4.35 log 232155). The driver compresses R32Float storage images (UBWC); this takes that out for such chains.
+    // Storage images with mip levels are kept uncompressed since 0.4.36: Death Stranding's depth pyramid (R32Float
+    // 208x117, 7 levels, written level by level by compute) held the right level 0 while the levels made from it stayed
+    // zero, and the driver's compression was suspected. It was not that: the next run was the same (0.4.36, log 234025),
+    // and the cause was a view swizzle of four zeros, taken for what it says until 0.4.39. Every version up to 0.4.35 let
+    // the driver compress them. What the rule costs is memory traffic for bloom chains, depth pyramids and the like.
+    // MACHLATOR_COMPRESS_MIPS=1 leaves them to the driver again, off until a phone has shown the pictures with it.
+    static const bool s_compress_mips = [] {
+        const char* v = std::getenv("MACHLATOR_COMPRESS_MIPS");
+        const bool on = v && std::strcmp(v, "1") == 0;
+        if (on) MLR_LOGW(kTag, "Storage images with mip levels may be compressed by the driver (MACHLATOR_COMPRESS_MIPS=1)");
+        return on;
+    }();
     VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
     // t_image_uncompressed: see vk_context.hpp (a placement heap's texture at the game's offset).
     if (has_img_compression_query_ && t_image_uncompressed) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
-    } else if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
+    } else if (has_img_compression_query_ && !s_compress_mips && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
