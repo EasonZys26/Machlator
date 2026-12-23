@@ -10,9 +10,9 @@
 //   and images never share a block, so bufferImageGranularity does not apply) and, for buffers, per mapping (blocks
 //   of CPU-visible buffers are mapped once, when the block is made; blocks of Private buffers and of images are not);
 // - free ranges are found by TLSF (two-level segregated fit), one set of free lists per block: a request goes to the
-//   fullest block that has room (blocks are kept ordered by free space, as VMA does), so blocks holding little drain
-//   and are freed; ranges are coalesced at once. With pool-wide lists (0.1.227-0.1.228) a few long-lived resources
-//   sat in every block and none ever emptied (log 072111: 26 x 16 MiB buffer blocks, 52 MiB used, 364 MiB free);
+//   oldest block that has room, so the later ones drain and are freed; ranges are coalesced at once. With pool-wide
+//   lists (0.1.227-0.1.228) a few long-lived resources sat in every block and none ever emptied (log 072111: 26 x 16 MiB
+//   buffer blocks, 52 MiB used, 364 MiB free);
 // - a thread of its own ("mlr-gpu-reserve") keeps a pool that is in use above a low-water mark of free space by making
 //   the next block before it is needed, frees blocks that stayed empty, and frees the memory of large (dedicated)
 //   resources the runtime releases: vkAllocateMemory / vkFreeMemory leave the game's threads. A pool that runs dry

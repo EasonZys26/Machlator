@@ -44,6 +44,7 @@ constexpr unsigned kSlLog = 4;
 constexpr unsigned kSl = 1u << kSlLog;
 constexpr unsigned kMinLog = 8;  // log2(kGranule)
 constexpr unsigned kSmallLog = kMinLog + kSlLog;
+constexpr unsigned kFitTries = 8;  // free ranges of one class looked at for one request
 constexpr unsigned kFl = 24;  // sizes up to 2^(kSmallLog + kFl - 1): far beyond any block
 static_assert((1u << kMinLog) == GpuAllocator::kGranule, "granule and class mapping disagree");
 
@@ -86,7 +87,6 @@ struct GpuAllocator::Block {
     int64_t empty_since_ns = 0;
     Node* first = nullptr;
     // Everything below is guarded by the pool's mtx.
-    size_t idx = 0;               // position in Pool::blocks
     VkDeviceSize free_bytes = 0;  // free ranges of this block (the fence excluded)
     // TLSF free lists of this block. Each block has its own so that a pool can choose WHICH block serves a request:
     // with one set of lists for the whole pool (0.1.227-0.1.228) ranges came from whichever block freed one last, a
@@ -109,8 +109,12 @@ struct GpuAllocator::Pool {
     bool mapped = false;
     bool host_visible = false;  // the memory type can be mapped (map() of an unmapped pool)
     KindLimits lim{};
-    // Ordered by free space, fullest first: a request takes the fullest block it fits in (as VMA does), so blocks
-    // that hold little drain and get freed. Kept ordered by reorder() after every change of a block's free space.
+    // In the order they were made: a request takes the oldest block it fits in, so the later ones drain and get freed.
+    // Up to 0.5.86 the fullest block came first (as in VMA), an order that changes with every release: what was given
+    // back in one block was filled up from another, and the free space stayed spread over all of them (Hogwarts Legacy:
+    // 1856 MiB of blocks for 766 MiB in use). In a model of both changes (here and in find_free) streamed textures leave a
+    // third to a half less free space, short-lived buffers half, level changes hardly any less
+    // (tests/test_metal_logic/gpu_allocator_test.cpp).
     std::vector<std::unique_ptr<Block>> blocks MLR_GUARDED_BY(mtx);
     std::vector<Node*> spare_nodes MLR_GUARDED_BY(mtx);
     VkDeviceSize block_bytes MLR_GUARDED_BY(mtx) = 0;
@@ -165,39 +169,23 @@ struct GpuAllocator::Pool {
             if (!b.sl_bitmap[fl]) b.fl_bitmap &= ~(1u << fl);
         }
     }
-    // A free range of block `b` of at least `need` bytes (good fit: the first non-empty class whose every range is
-    // large enough).
-    static Node* find_free(const Block& b, VkDeviceSize need) {
-        if (need >= (VkDeviceSize{1} << kSmallLog)) need += (VkDeviceSize{1} << (fls64(need) - kSlLog)) - 1;
+    // A free range of block `b` that holds `size` bytes at `align`: from the smallest class that can have one upwards, a
+    // few ranges of each. Up to 0.5.86 only classes whose every range is large enough at any offset were looked at, so
+    // the hole a texture of 64 KiB (aligned to 4 KiB) left was not taken for the next one of 64 KiB. No Man's Sky, whose
+    // textures are mostly of a few sizes, had a sixth of its blocks free in pieces (517 of 3248 MiB); a model of its loading
+    // gives 9 % that way and 4 % this way.
+    static Node* find_free(const Block& b, VkDeviceSize size, VkDeviceSize align) {
         unsigned fl = 0, sl = 0;
-        mapping(need, fl, sl);
-        if (fl >= kFl) return nullptr;
-        uint32_t slm = b.sl_bitmap[fl] & (~0u << sl);
-        if (!slm) {
-            const uint32_t flm = fl + 1 < kFl ? b.fl_bitmap & (~0u << (fl + 1)) : 0;
-            if (!flm) return nullptr;
-            fl = static_cast<unsigned>(__builtin_ctz(flm));
-            slm = b.sl_bitmap[fl];
+        mapping(size, fl, sl);
+        for (; fl < kFl; ++fl, sl = 0) {
+            for (uint32_t slm = b.sl_bitmap[fl] & (~0u << sl); slm; slm &= slm - 1) {
+                Node* n = b.heads[fl][static_cast<unsigned>(__builtin_ctz(slm))];
+                for (unsigned tries = kFitTries; n && tries; n = n->next_free, --tries) {
+                    if (round_up(n->off, align) + size <= n->off + n->size) return n;
+                }
+            }
         }
-        return b.heads[fl][static_cast<unsigned>(__builtin_ctz(slm))];
-    }
-    // Moves block `b` to its place after its free space changed (one element out of order: an insertion step).
-    void reorder(Block* b) MLR_REQUIRES(mtx) {
-        size_t i = b->idx;
-        while (i > 0 && blocks[i - 1]->free_bytes > blocks[i]->free_bytes) {
-            std::swap(blocks[i - 1], blocks[i]);
-            blocks[i]->idx = i;
-            --i;
-        }
-        while (i + 1 < blocks.size() && blocks[i + 1]->free_bytes < blocks[i]->free_bytes) {
-            std::swap(blocks[i + 1], blocks[i]);
-            blocks[i]->idx = i;
-            ++i;
-        }
-        blocks[i]->idx = i;
-    }
-    void reindex() MLR_REQUIRES(mtx) {
-        for (size_t i = 0; i < blocks.size(); ++i) blocks[i]->idx = i;
+        return nullptr;
     }
     // Splits `n` (not in a free list) at `at` bytes; returns the upper part (not in a free list either).
     Node* split(Node* n, VkDeviceSize at) MLR_REQUIRES(mtx) {
@@ -212,14 +200,12 @@ struct GpuAllocator::Pool {
         n->next_phys = m;
         return m;
     }
-    // A range of `size` bytes at `align` from the fullest block that has one; the block's free space and place are
-    // updated.
+    // A range of `size` bytes at `align` from the oldest block that has one; the block's free space is updated.
     Node* take(VkDeviceSize size, VkDeviceSize align) MLR_REQUIRES(mtx) {
-        const VkDeviceSize need = size + (align > kGranule ? align - kGranule : 0);
         Node* n = nullptr;
         for (const auto& b : blocks) {
             if (b->free_bytes < size) continue;
-            if ((n = find_free(*b, need)) != nullptr) break;
+            if ((n = find_free(*b, size, align)) != nullptr) break;
         }
         if (!n) return nullptr;
         Block* blk = n->block;
@@ -232,13 +218,11 @@ struct GpuAllocator::Pool {
         }
         if (n->size > size) insert_free(split(n, size));
         blk->free_bytes -= n->size;
-        reorder(blk);
         return n;
     }
-    // Gives a range back to its block (coalesced with free neighbours); the block's free space and place are updated.
+    // Gives a range back to its block (coalesced with free neighbours); the block's free space is updated.
     void give(Node* n) MLR_REQUIRES(mtx) {
-        Block* blk = n->block;
-        blk->free_bytes += n->size;
+        n->block->free_bytes += n->size;
         if (n->prev_phys && n->prev_phys->free) {
             Node* a = n->prev_phys;
             remove_free(a);
@@ -257,7 +241,6 @@ struct GpuAllocator::Pool {
             drop_node(b);
         }
         insert_free(n);
-        reorder(blk);
     }
     VkDeviceSize largest_free() MLR_REQUIRES(mtx) {
         VkDeviceSize best = 0;
@@ -449,9 +432,7 @@ void GpuAllocator::add_block_locked(Pool& p, std::unique_ptr<Block> b) MLR_NO_TH
     blk->free_bytes = blk->size - blk->fence_bytes;
     p.block_bytes += blk->size;
     p.free_bytes += blk->free_bytes;
-    blk->idx = p.blocks.size();
     p.blocks.push_back(std::move(b));
-    p.reorder(blk);
 }
 
 void GpuAllocator::destroy_block(std::unique_ptr<Block> b) {
@@ -755,10 +736,7 @@ void GpuAllocator::tick(bool trim_all) {
                         ++p.w_freed_blocks;
                         gone.push_back(std::move(b));
                     }
-                    if (!gone.empty()) {
-                        std::erase(p.blocks, nullptr);  // keeps the order of the others
-                        p.reindex();
-                    }
+                    if (!gone.empty()) std::erase(p.blocks, nullptr);  // keeps the order of the others
                 }
                 for (auto& b : gone) destroy_block(std::move(b));
             }
@@ -793,7 +771,7 @@ GpuAllocator::Stats GpuAllocator::take_window() {
                 s.no_fit += p->w_no_fit;
                 s.waited_grow += p->w_waited_grow;
                 {
-                    // Sparse: blocks holding live ranges but less than a quarter used (what fullest-first placement
+                    // Sparse: blocks holding live ranges but less than a quarter used (what oldest-first placement
                     // is meant to drain); empty: blocks with nothing live (freed after kIdleBlockNs).
                     unsigned sparse = 0, empty = 0;
                     for (const auto& b : p->blocks) {
