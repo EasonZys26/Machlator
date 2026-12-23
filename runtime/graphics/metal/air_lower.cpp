@@ -357,6 +357,7 @@ bool AirLowering::begin() {
         if (!inline_module_functions(mod, fn, out_error)) return false;
     }
     if (fn.stage == ShaderStage::Compute) {
+        threadgroup_params_to_globals(mod, fn.name);
         static const std::vector<const MetallibFunction*> kNoLinked;
         if (!rt_link(mod, linked ? *linked : kNoLinked, out_error, linked_uses)) return false;
     } else if (fn.stage == ShaderStage::Vertex && linked != nullptr) {
