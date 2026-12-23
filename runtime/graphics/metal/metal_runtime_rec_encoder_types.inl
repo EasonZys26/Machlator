@@ -275,7 +275,11 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     CompileSlot<VkPipeline>* pso_slot = nullptr;
     PostponedDraws* postponed = nullptr;         // null: none, and every draw is recorded at once
     const PushConstantsData* draw_pc = nullptr;  // arguments of the put-off draw that is being recorded
-    uint32_t pass_w = 0, pass_h = 0;  // the pass's size, for the log (note_draw_wait)
+    uint32_t pass_w = 0, pass_h = 0;  // the pass's size
+    uint64_t pass_depth = 0;       // what PassHistory knows its depth buffer by (target_key); 0 = it has none, or is not asked
+    bool pass_view = false;        // it has the view's proportions
+    bool pass_depth_kept = false;  // it begins with the depth that was there
+    bool pass_recoloured = false;  // its colours are cleared in every frame (PassHistory::recoloured)
     uint32_t trail_pass = 0;   // draw trail: the number of this pass (0 = the trail is off)
     bool trail_begun = false;  // ... and whether this encoder has drawn
 };

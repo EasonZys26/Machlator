@@ -322,6 +322,28 @@ bool draw_spareable_locked(MlrMTLRenderCommandEncoder* enc, uint64_t vcount, uin
     return true;
 }
 
+// A draw has been recorded. Has it given the depth buffer new contents from one side to the other, whatever was there? A
+// rectangle (or one large triangle) over the whole pass that writes the depth and compares with nothing: how a depth buffer is
+// scaled down, and how a program clears one inside a pass. From here on the pass is one that is drawn again (PassHistory).
+void note_depth_filled(MlrMTLRenderCommandEncoder* enc, uint64_t vertices, uint64_t instances) {
+    const DepthStencilValues& ds = enc->raster.ds;
+    if (__builtin_expect(!ds.depth_write || ds.depth_cmp != 7 || vertices > 6 || instances > 1, 1)) return;
+    if (!enc->pass_depth || !enc->pass_depth_kept || !enc->active_pso || !enc->active_pso->rasterization_enabled) return;
+    const VkViewport& v = enc->cur_vp;  // its height is negative as a rule (enc_set_viewport)
+    const VkRect2D& c = enc->cur_sc;
+    const float x0 = std::max(v.x, static_cast<float>(c.offset.x));
+    const float y0 = std::max(std::min(v.y, v.y + v.height), static_cast<float>(c.offset.y));
+    const float x1 = std::min(v.x + v.width, static_cast<float>(c.offset.x) + static_cast<float>(c.extent.width));
+    const float y1 = std::min(std::max(v.y, v.y + v.height), static_cast<float>(c.offset.y) + static_cast<float>(c.extent.height));
+    const uint64_t screen = g_drawable_size.load(std::memory_order_relaxed);
+    if (!stands_for_pass(x0, y0, x1, y1, enc->pass_w, enc->pass_h, static_cast<uint32_t>(screen >> 32),
+                         static_cast<uint32_t>(screen))) {
+        return;
+    }
+    enc->pass_redrawn = g_pass_history.redrawn(g_present_count.load(std::memory_order_relaxed), enc->att_hash, enc->pass_depth,
+                                               true, enc->pass_view);
+}
+
 void enc_draw_primitives_impl(
     MlrMTLRenderCommandEncoder* enc,
     uint64_t prim,
@@ -372,6 +394,7 @@ void enc_draw_primitives_impl(
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += vcount * std::max<uint64_t>(1, inst_count);
     enc->prof_inst += std::max<uint64_t>(1, inst_count);
+    note_depth_filled(enc, vcount, inst_count);
     gbuf_log::note_draw(enc, 0, nullptr, vstart, 0, vcount, std::max<uint64_t>(1, inst_count), 0, base_inst);
     skin_stats::count_draw(enc, vcount * std::max<uint64_t>(1, inst_count));
     count_vertex_source(enc, vcount * std::max<uint64_t>(1, inst_count));
@@ -671,6 +694,7 @@ void enc_draw_indexed_impl(
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
     enc->prof_verts += (idx_count - thinned) * std::max<uint64_t>(1, inst_count);
     enc->prof_inst += std::max<uint64_t>(1, inst_count);
+    note_depth_filled(enc, idx_count, inst_count);
     gbuf_log::note_draw(enc, 2, idx_buf, idx_off, 0, idx_count, std::max<uint64_t>(1, inst_count), base_vertex, base_inst);
     skin_stats::count_draw(enc, idx_count * std::max<uint64_t>(1, inst_count));
     geo_stats::count_indexed(enc, idx_buf, idx_off, idx_count, inst_count);

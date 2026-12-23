@@ -100,6 +100,7 @@ struct StartProgram {
     bool gpu_in_game_memory = false;
     bool metal4 = false;  // it draws with Metal 4 only (gfx::metal::offer_metal4)
     uint32_t thread_group[3] = {};  // every kernel it dispatches has groups of this size (gfx::metal::set_usual_thread_group)
+    bool pipelines_for_draws = false;  // it makes a pipeline when a draw needs it (gfx::metal::set_pipelines_made_for_draws)
     // Shader libraries of the program to be made from other Metal source (gfx::metal::set_library_stand_in).
     const char* (*library_stand_in)(const std::vector<std::string>& functions) = nullptr;
 };

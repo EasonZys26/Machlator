@@ -71,6 +71,7 @@
 #include "../frameworks/steam_cloud.hpp"
 #include "../graphics/gl/gl_api.hpp"
 #include "../graphics/metal/metal_api.hpp"
+#include "../graphics/metal/metal_runtime_program.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
@@ -3088,6 +3089,7 @@ int run_game(const RunnerConfig& cfg) {
         if (first.metal4) gfx::metal::offer_metal4(resolver);
         if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
         gfx::metal::set_library_stand_in(first.library_stand_in);
+        gfx::metal::set_pipelines_made_for_draws(first.pipelines_for_draws);
     }
     if (const char* v = std::getenv("MACHLATOR_COLD_MEMORY"); v && std::strcmp(v, "1") == 0) {
         // Pages the GPU reads where the program has them must stay where they are.

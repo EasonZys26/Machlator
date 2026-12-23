@@ -404,6 +404,10 @@ private:
 // time (Oceanhorn 3 stood for 10.2 s in 42 such calls before its first picture), and no more are left when the first frame
 // comes than there are threads. With all of them busy it waits, and builds the pipeline itself if none has begun: a game
 // loads on more threads than we have.
+// A program that makes no pipeline before a draw needs it (for_draw) has a frame waiting for every such call, on whichever
+// thread it is made, once there are frames: it returns at once. By the rule above a frame that was 1.5 s late counted as
+// loading, and the calls that held it up stayed longer still: Hogwarts Legacy, packed by nxnative, had frames of 4.5, 6.8 and
+// 7.9 s in which such calls waited 8, 31 and 13 s on all threads together (log 033442, 2026-12-23).
 struct PsoCreateWait {
     static constexpr int64_t kMs = 1'000'000;
     static constexpr int64_t kLoadingGap = 1500 * kMs;
@@ -411,17 +415,19 @@ struct PsoCreateWait {
     static constexpr int64_t kGrace = 3 * kMs;     // a pipeline the driver has in its cache takes about this long
 
     bool draws = false;       // the calling thread records the game's render passes
+    bool for_draw = false;    // the program makes pipelines only for draws it is about to make
     bool not_cached = false;  // the driver's cache was asked: this is a real compile
     int64_t start = 0;
 
+    bool frame_waits(int64_t last_present) const { return draws || (for_draw && last_present != 0); }
     bool loading(int64_t last_present) const {
-        return !draws && (last_present == 0 || start - last_present > kLoadingGap);
+        return !frame_waits(last_present) && (last_present == 0 || start - last_present > kLoadingGap);
     }
 
     // Nanoseconds to wait before asking again; 0 = return from the call now. `free_thread`: one of ours has the build, or
     // gets to it at once.
     int64_t more(int64_t now, int64_t last_present, int64_t frame, bool free_thread) const {
-        if (draws) return not_cached ? 0 : std::max<int64_t>(0, kGrace - (now - start));
+        if (frame_waits(last_present)) return not_cached ? 0 : std::max<int64_t>(0, kGrace - (now - start));
         if (loading(last_present)) return free_thread ? 0 : kSlice;
         const int64_t usual = std::clamp<int64_t>(frame + frame / 2, 25 * kMs, 150 * kMs);
         return std::clamp<int64_t>(usual - (now - last_present), 0, kSlice);
@@ -496,11 +502,23 @@ inline bool view_shaped(uint32_t w, uint32_t h, uint32_t screen_w, uint32_t scre
     return (a > b ? a - b : b - a) * 25 <= b;  // 4 %: render scales are rounded to whole blocks of pixels
 }
 
+// Does a part of a pass, from (x0, y0) to (x1, y1), stand for all of it? The whole of it does, and so does the view's part of
+// a target that is larger than the view: an engine whose resolution changes from frame to frame keeps its targets at the
+// largest size and draws into their first corner. One tile of an atlas does not.
+inline bool stands_for_pass(float x0, float y0, float x1, float y1, uint32_t w, uint32_t h, uint32_t screen_w, uint32_t screen_h) {
+    if (!w || !h || x0 > 0.5f || y0 > 0.5f || !(x1 > 0.0f) || !(y1 > 0.0f)) return false;
+    if (x1 >= static_cast<float>(w) - 0.5f && y1 >= static_cast<float>(h) - 0.5f) return true;
+    const float fw = static_cast<float>(w), fh = static_cast<float>(h);
+    return view_shaped(w, h, screen_w, screen_h) &&
+           view_shaped(static_cast<uint32_t>(x1 < fw ? x1 : fw), static_cast<uint32_t>(y1 < fh ? y1 : fh), screen_w, screen_h);
+}
+
 // What a draw does to the stencil buffer, for one face (Metal's and Vulkan's numbers).
 struct StencilUse {
     uint32_t cmp = 7;  // always
     uint32_t fail = 0, depth_fail = 0, pass = 0;  // keep
     uint32_t write_mask = 0;
+    bool writes() const { return (write_mask & 0xFF) != 0 && (pass || depth_fail || (fail && cmp != 7)); }
 };
 
 // Draws of the same class leave the same picture in whatever order they are recorded; 0 = the order of this one counts.
@@ -515,11 +533,8 @@ inline uint64_t draw_order_class(uint32_t depth_cmp, bool depth_write, const Ste
     if (depth_write && (depth_cmp == 4 || depth_cmp == 6)) depth = 2;  // greater, greater or equal
     if (!depth_write && depth_cmp == 2) depth = 3;                     // equal
     if (!depth) return 0;
-    auto writes = [](const StencilUse& s) {
-        return (s.write_mask & 0xFF) != 0 && (s.pass || s.depth_fail || (s.fail && s.cmp != 7));
-    };
     uint64_t marks = 0;  // the stencil bits that take the value of the surface that stays
-    if (writes(stencil[0]) || writes(stencil[1])) {
+    if (stencil[0].writes() || stencil[1].writes()) {
         for (const StencilUse& s : stencil) {
             if (s.cmp != 7 || s.pass != 2 || s.depth_fail != 0) return 0;  // always, replace, keep
         }
@@ -535,6 +550,14 @@ inline uint64_t draw_order_class(uint32_t depth_cmp, bool depth_write, const Ste
 // and it has a depth buffer that was started anew in this frame or the last one (one that is kept for longer would keep
 // the hole as well). Full-screen passes have no depth buffer and are never among them.
 //
+// A depth buffer is started anew by the pass that clears it, and just as well by a draw over the whole of it that asks for no
+// comparison, or by a copy (depth_started). Hogwarts Legacy draws its effects at half the size over a depth buffer of that
+// size; nothing in the program that brings it to a Mac clears that one, for a console has no load actions to say that what
+// was there is not wanted. Up to 0.5.82 the pass counted as one that is kept, and its draws stood for their pipelines 33
+// times in six minutes, 15.3 s in all (log 033442, 2026-12-23).
+// Where the depth buffer is kept but the pass's colours are cleared in every frame, a draw that writes neither depth nor
+// stencil leaves nothing behind that lasts, and can be left out too (recoloured).
+//
 // New attachments do not make the player's view a new pass: a game makes its render targets again when a level loads or
 // the resolution changes, and that is when most new pipelines come (Oceanhorn 3, Unreal Engine 5.4, 2026-12-14: 59 draws
 // of one frame waited 6 s in turn). Nor does a pass that has not been there before: the view's first moving object brings
@@ -545,12 +568,13 @@ inline uint64_t draw_order_class(uint32_t depth_cmp, bool depth_write, const Ste
 class PassHistory {
 public:
     // A pass begins. `attachments`, `depth`: what they are told apart by; `depth_starts`: cleared by this pass, or its
-    // old contents are not wanted. `view`: it has the view's proportions.
+    // old contents are not wanted. `view`: it has the view's proportions. Asked again within the pass, it answers for what
+    // has become of the depth buffer since.
     bool redrawn(uint64_t frame, uint64_t attachments, uint64_t depth, bool depth_starts, bool view = false) {
         std::lock_guard lock(mtx_);
         if (passes_.size() > 8192) passes_.clear();  // attachments of passes long gone
-        if (depths_.size() > 8192) depths_.clear();
-        uint64_t& started = depths_[depth];
+        if (targets_.size() > 8192) targets_.clear();
+        uint64_t& started = targets_[depth];
         if (depth_starts) started = frame + 1;
         Seen& s = passes_[attachments];
         if (s.frames == 0 || frame - s.last > 3) {  // new, or back after a pause: counted anew
@@ -559,19 +583,62 @@ public:
             s.last = frame;
             if (s.frames < 3) ++s.frames;
         }
-        if (started == 0 || frame + 1 - started > 1) return false;
+        if (!fresh(started, frame)) return false;
         if (s.frames >= 3 && view) view_seen_ = true;
         return s.frames >= 3 || (view && view_seen_);
     }
 
+    // A depth buffer has got new contents from one side to the other without a pass that clears it.
+    void depth_started(uint64_t frame, uint64_t depth) {
+        std::lock_guard lock(mtx_);
+        targets_[depth] = frame + 1;
+    }
+
+    // Of a pass redrawn() has just been asked about: does it, or a pass of this frame or the last one, clear every one of its
+    // `n` colours, and is it drawn in frame after frame?
+    struct Colour {
+        uint64_t id = 0;
+        bool cleared = false;  // by this pass
+    };
+    bool recoloured(uint64_t frame, uint64_t attachments, const Colour* colours, size_t n, bool view) {
+        std::lock_guard lock(mtx_);
+        bool all = n != 0;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t& started = targets_[colours[i].id];
+            if (colours[i].cleared) started = frame + 1;
+            all = all && fresh(started, frame);
+        }
+        const auto it = passes_.find(attachments);
+        return all && it != passes_.end() && (it->second.frames >= 3 || (view && view_seen_));
+    }
+
+    // For the log: how many frames the pass was seen in (3 = at least that), and how many ago its depth buffer was started
+    // anew (-1: never, as far as is known).
+    struct Look {
+        uint32_t frames = 0;
+        int64_t depth_age = -1;
+    };
+    Look look(uint64_t frame, uint64_t attachments, uint64_t depth) {
+        std::lock_guard lock(mtx_);
+        Look l;
+        if (const auto p = passes_.find(attachments); p != passes_.end()) l.frames = p->second.frames;
+        if (const auto t = targets_.find(depth); t != targets_.end() && t->second != 0) {
+            l.depth_age = t->second > frame ? 0 : static_cast<int64_t>(frame + 1 - t->second);
+        }
+        return l;
+    }
+
 private:
+    // In this frame or the last one. (A thread that is a frame behind the others may ask after the start.)
+    static bool fresh(uint64_t started, uint64_t frame) { return started != 0 && (started > frame || frame + 1 - started <= 1); }
+
     struct Seen {
         uint64_t last = 0;
         uint32_t frames = 0;
     };
     std::mutex mtx_;
     std::unordered_map<uint64_t, Seen> passes_;
-    std::unordered_map<uint64_t, uint64_t> depths_;  // the frame + 1 a depth buffer was started anew in
+    std::unordered_map<uint64_t, uint64_t> targets_;  // the frame + 1 a depth buffer, or a colour, was started anew in
     bool view_seen_ = false;                         // a pass with the view's proportions was drawn in frame after frame
 };
 

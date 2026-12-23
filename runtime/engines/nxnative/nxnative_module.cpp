@@ -111,6 +111,9 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     // had 32x1x1 (2026-12-22); another size is learnt from the dispatches, and costs one background build.
     out.thread_group[0] = 32;
     out.thread_group[1] = out.thread_group[2] = 1;
+    // A console's game has no pipelines to make ahead: the program makes them out of the state of the draws it meets, some on
+    // threads of its own, and the thread that turns the frame into Metal waits for those.
+    out.pipelines_for_draws = true;
     const char* const network = std::getenv("MACHLATOR_MOVIE_NETWORK");
     if (network && network[0] == '1') MLR_LOGW(kTag, "MACHLATOR_MOVIE_NETWORK=1: movies go through the neural network");
     else out.library_stand_in = &plain_movie_kernels;

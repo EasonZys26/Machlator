@@ -349,6 +349,16 @@ int main() {
               "the drawing thread waits only as long as a cached pipeline takes");
         w.not_cached = true;
         check(w.more(w.start, w.start - 5 * ms, 16 * ms, true) == 0, "and not at all for a real compile");
+        w.draws = false;
+        w.for_draw = true;
+        check(w.loading(0) && w.more(w.start, 0, 16 * ms, true) == 0 && w.more(w.start, 0, 16 * ms, false) > 0,
+              "a program that makes pipelines for its draws: before its first frame as every other");
+        check(!w.loading(w.start - 5000 * ms) && w.more(w.start, w.start - 5000 * ms, 16 * ms, false) == 0,
+              "then a frame that is seconds late is no loading: the call returns, whether a thread is free or not");
+        check(w.more(w.start, w.start - 2 * ms, 16 * ms, true) == 0, "nor does it wait while frames keep coming");
+        w.not_cached = false;
+        check(w.more(w.start + 1 * ms, w.start - 2 * ms, 16 * ms, true) > 0 && w.more(w.start + 4 * ms, w.start - 2 * ms, 16 * ms, true) == 0,
+              "what the driver may have in its cache gets the time for it");
     }
     {
         PassHistory h;
@@ -395,6 +405,62 @@ int main() {
         PassHistory other;
         for (uint64_t f = 1; f < 9; ++f) other.redrawn(f, 1, 7, true);
         check(!other.redrawn(9, 2, 8, true, kView), "a shadow map drawn again says nothing about the view");
+    }
+    {
+        // Effects at half the size over a depth buffer nobody clears (Hogwarts Legacy): a draw or a copy fills it.
+        constexpr bool kView = true;
+        PassHistory h;
+        for (uint64_t f = 1; f < 5; ++f) h.redrawn(f, 1, 7, true, kView);  // the scene itself
+        check(!h.redrawn(5, 2, 8, false, kView) && !h.redrawn(6, 2, 8, false, kView), "a depth buffer nothing is known of: kept");
+        check(h.look(6, 2, 8).depth_age == -1 && h.look(6, 2, 8).frames == 2, "and the log can say so");
+        h.depth_started(7, 8);
+        check(h.redrawn(7, 2, 8, false, kView) && h.redrawn(8, 2, 8, false, kView), "filled in this frame or the last: drawn again");
+        check(h.look(8, 2, 8).depth_age == 1, "its age");
+        check(!h.redrawn(9, 2, 8, false, kView), "no longer filled: kept again");
+        check(h.redrawn(9, 2, 8, true, kView), "filled inside the pass: the answer changes there");
+        h.depth_started(20, 9);
+        check(h.redrawn(19, 3, 9, false, kView), "a thread one frame behind the one that filled it");
+        PassHistory atlas;
+        bool any = false;
+        for (uint64_t f = 1; f < 9; ++f) any = atlas.redrawn(f, 1, 7, false) || any;
+        check(!any, "a shadow atlas nobody fills as a whole stays one that is kept");
+    }
+    {
+        // The pass's colours are cleared in every frame, its depth buffer is kept.
+        constexpr bool kView = true;
+        using Colour = PassHistory::Colour;
+        PassHistory h;
+        const Colour cleared[]{{50, true}, {51, true}}, loaded[]{{50, false}, {51, false}}, one[]{{50, true}, {52, false}};
+        for (uint64_t f = 1; f < 3; ++f) {
+            h.redrawn(f, 2, 8, false);
+            check(!h.recoloured(f, 2, cleared, 2, false), "colours cleared, but a new pass: not yet");
+        }
+        h.redrawn(3, 2, 8, false);
+        check(h.recoloured(3, 2, cleared, 2, false), "in its third frame: a draw that only colours can be left out");
+        check(h.recoloured(3, 2, loaded, 2, false) && h.recoloured(4, 2, loaded, 2, false), "the pass goes on after a break");
+        h.redrawn(5, 2, 8, false);
+        check(!h.recoloured(5, 2, loaded, 2, false), "colours no longer cleared: they are kept");
+        check(!h.recoloured(5, 2, one, 2, false), "one of them kept is enough");
+        check(!h.recoloured(5, 2, nullptr, 0, false), "a pass without colours has none to clear");
+        check(!h.recoloured(5, 77, cleared, 2, kView), "a pass nobody asked about");
+        PassHistory v;
+        for (uint64_t f = 1; f < 5; ++f) v.redrawn(f, 1, 7, true, kView);
+        v.redrawn(5, 2, 8, false, kView);
+        check(v.recoloured(5, 2, cleared, 2, kView) && !v.recoloured(5, 2, cleared, 2, false), "the view's: from its first frame");
+    }
+    {
+        check(stands_for_pass(0, 0, 960, 540, 960, 540, 1920, 1080), "all of the pass");
+        check(stands_for_pass(-8, 0, 968, 540, 960, 540, 1920, 1080), "and more than that");
+        check(stands_for_pass(0, 0, 640, 360, 960, 540, 1920, 1080), "the view's part of a target kept at the largest size");
+        check(!stands_for_pass(0, 0, 320, 180, 960, 540, 1920, 1080), "not a thumbnail in its corner");
+        check(!stands_for_pass(320, 0, 960, 360, 960, 540, 1920, 1080), "nor a part somewhere else");
+        check(!stands_for_pass(0, 0, 960, 300, 960, 540, 1920, 1080), "nor its upper half");
+        check(stands_for_pass(0, 0, 2048, 2048, 2048, 2048, 1920, 1080), "the whole of a shadow map");
+        check(!stands_for_pass(0, 0, 1024, 1024, 2048, 2048, 1920, 1080), "not one tile of an atlas");
+        check(!stands_for_pass(0, 0, 1024, 576, 2048, 2048, 1920, 1080), "of whatever shape");
+        check(!stands_for_pass(0, 0, 0, 0, 960, 540, 1920, 1080) && !stands_for_pass(0, 0, 10, 10, 0, 0, 1920, 1080), "nothing");
+        const StencilUse keeps{}, marks{7, 0, 0, 2, 0xFF}, masked{7, 0, 0, 2, 0}, fails{2, 1, 0, 0, 0xFF}, never{7, 1, 0, 0, 0xFF};
+        check(!keeps.writes() && marks.writes() && !masked.writes() && fails.writes() && !never.writes(), "what writes a stencil");
     }
     {
         // One pixel under draws of one class, in two orders: the same depth, stencil and colours must be left.

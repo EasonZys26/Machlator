@@ -14,6 +14,7 @@
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
 #include "metal_runtime_particles.hpp"
+#include "metal_runtime_program.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_driver_crowd.hpp"
 #include "metal_runtime_present_pacing.hpp"
@@ -818,6 +819,8 @@ void set_render_pipelines_no_wait(bool on) {
                  "pipeline is ready, the others are put off to the end of their pass" : "every draw waits for its pipeline");
     }
 }
+
+void set_pipelines_made_for_draws(bool on) { g_pso_for_draws.store(on, std::memory_order_relaxed); }
 
 void set_low_latency(bool on) {
     if (on) {
