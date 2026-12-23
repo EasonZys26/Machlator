@@ -344,7 +344,8 @@ void log_vk_call_window(double secs, uint64_t frames) {
 }
 
 // Per-thread CPU use of the process over the window (/proc/self/task/*/stat utime+stime), the busiest threads with
-// their names, and the global recording lock (g_vk_cmd_mtx): who holds it, who waits on it.
+// their names, and the global recording lock (g_vk_cmd_mtx): who holds it, who waits on it. Called by one thread only
+// (stage0::sampler_main), which keeps the figures of the window before.
 void log_cpu_threads_window(double secs, uint64_t frames) {
     struct ThreadCpu {
         uint64_t ticks = 0;
@@ -1063,7 +1064,6 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),
              static_cast<unsigned long long>(cur.sig - prev.sig));
     log_device_thermal_state();
-    log_cpu_threads_window(secs, df);
     log_swap_depth_state(secs);
     stage0::log_window(secs, df);
     heapmem::log_stats(secs);

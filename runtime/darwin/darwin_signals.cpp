@@ -747,7 +747,7 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
 }
 
 extern "C" void* darwin_signal(int sig, void* handler) {
-    DarwinSigaction act{handler, 0, 0};
+    DarwinSigaction act{handler, 0, 2 /* SA_RESTART: signal() is BSD's on macOS, a call it interrupts goes on */};
     DarwinSigaction old{};
     if (darwin_sigaction(sig, &act, &old) != 0) {
         return reinterpret_cast<void*>(-1);

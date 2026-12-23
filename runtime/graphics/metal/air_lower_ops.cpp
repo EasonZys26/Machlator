@@ -430,6 +430,10 @@ void AirLowering::lower_cast(const AirInst& inst) {
             }
             break;
         case 9: /* PTRTOINT */
+            if (local_ptrs.count(src_vi)) {
+                fail_reason = "The address of a local or threadgroup variable as a number";  // it has none in SPIR-V
+                break;
+            }
             if (src_spv != rt) {
                 res = spv.alloc_id();
                 spv.emit_op(113 /* OpUConvert */, {rt, res, a});
@@ -486,6 +490,35 @@ void AirLowering::lower_cast(const AirInst& inst) {
 
 void AirLowering::lower_cmp(const AirInst& inst) {
     if (inst.args.size() < 2) return;
+    if (local_ptrs.count(inst.args[0]) || local_ptrs.count(inst.args[1])) {
+        // SPIR-V compares no such pointers here. Against null the answer is known, where the pointer is a variable or a place
+        // in one; a selected one may stand for null (lower_select), and this does not know which.
+        const uint32_t p = local_ptrs.count(inst.args[0]) ? inst.args[0] : inst.args[1];
+        const AirValue& other = mod.values[p == inst.args[0] ? inst.args[1] : inst.args[0]];
+        uint32_t root = p;
+        bool variable = mod.values[root].kind == AirValue::Global;
+        for (int depth = 0; depth < 32 && !variable; ++depth) {
+            const AirInst* d = nullptr;
+            for (const AirInst& i : mod.insts) {
+                if (i.val_idx == root) d = &i;
+            }
+            if (d && d->rec_code == 19 /* ALLOCA */) {
+                variable = true;
+            } else if (d && !d->args.empty() && (d->rec_code == 43 /* GEP */ || (d->rec_code == 3 /* CAST */ && d->op_kind == 11))) {
+                root = d->args[0];
+                variable = mod.values[root].kind == AirValue::Global;
+            } else {
+                break;
+            }
+        }
+        if (!variable || other.kind != AirValue::Const || !other.is_null || (inst.op_kind != 32 && inst.op_kind != 33)) {
+            fail_reason = "A comparison of pointers to local or threadgroup variables";
+            return;
+        }
+        mod.values[inst.val_idx].spv_id = spv.const_bool(inst.op_kind == 33 /* ICMP_NE */);
+        mod.values[inst.val_idx].spv_type = t_bool;
+        return;
+    }
     uint32_t a = get_val(inst.args[0]);
     uint32_t b = get_val(inst.args[1]);
     uint32_t op_t = inst.explicit_type;

@@ -1575,7 +1575,41 @@ private fun testNintendoSigns() {
     check(button(PadButtons.A).shownLabel == "A", "another game has the usual ones again")
 }
 
+/** The number that tells ControlsView to draw again: it follows all that is drawn, and a swipe of the camera is not. */
+private fun testLook() {
+    val rec = Recorder()
+    val e = engineFor(profile(ControlProfile.Type.GAMEPAD, *ControlTemplates.build(ControlTemplates.SHOOTER, ControlProfile.Type.GAMEPAD).toTypedArray()), rec)
+    val seen = HashSet<Long>()
+    var last = e.look()
+    fun changed(what: String) { val n = e.look(); check(n != last, "$what is drawn"); last = n; seen += n }
+    fun same(what: String) = check(e.look() == last, "$what draws nothing")
+    same("nothing")
+    var t = 1000L
+    val pad = e.items.first { it.isTouchpad }
+    // A place of the camera's area where nothing else stands.
+    var px = 0f
+    var py = 0f
+    for (i in 1..19) for (j in 1..19) {
+        val x = pad.cx - pad.hw + pad.hw * i / 10f
+        val y = pad.cy - pad.hh + pad.hh * j / 10f
+        if (px == 0f && !e.standsAt(x, y) && e.items.none { it.isStick && it.hit(x, y, 0f) }) { px = x; py = y }
+    }
+    e.pointerDown(1, px, py, t); changed("a finger on the camera's area")
+    for (i in 1..20) { t += 4; e.pointerMove(1, px + i * 3f, py, t); same("step $i of a swipe") }
+    e.pointerUp(1, px + 60f, py, t); changed("the finger gone")
+    val stick = e.items.first { it.isStick && !it.isDpad }
+    e.pointerDown(2, stick.cx, stick.cy, t); changed("a finger on a stick")
+    e.pointerMove(2, stick.cx + 9f, stick.cy, t + 4); changed("the stick's knob")
+    e.pointerMove(2, stick.cx + 9f, stick.cy - 4f, t + 8); changed("the knob again")
+    e.pointerUp(2, stick.cx, stick.cy, t + 12); changed("the stick let go")
+    val button = e.items.first { !it.isStick && !it.isTouchpad && !it.isService && it.el.bind == ControlElement.Bind.PAD_BUTTON }
+    e.pointerDown(3, button.cx, button.cy, t + 20); changed("a button")
+    e.pointerUp(3, button.cx, button.cy, t + 40)
+    e.enabled = false; changed("the controls out of sight")
+}
+
 fun main() {
+    testLook()
     testPadRouter()
     testPadMap()
     testPadKeys()

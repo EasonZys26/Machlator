@@ -164,7 +164,7 @@ object StoreJob {
             val job = if (old != null && old.dest == plan.dest.absolutePath) old else Job(store, id, plan.name, plan.dest.absolutePath)
             job.plan = plan; job.source = source
             job.total = plan.bytes; job.done = plan.bytes - remaining
-            job.error = null; job.stop = false
+            job.error = null; job.stop = false; job.resumeOnEnd = false; job.pauseNote = null; job.afterGame = false; job.waitWifi = false; job.retryAt = 0L
             job.state = State.QUEUED
             jobs = jobs.filter { it !== old } + job
             save(app)
@@ -229,7 +229,9 @@ object StoreJob {
         synchronized(this) {
             when (DownloadControl.cross(phaseOf(job.state), job.discarding)) {
                 DownloadControl.Cross.NONE -> return
-                DownloadControl.Cross.DISCARD_NOW -> now = true
+                // Out of the line under the same lock: until 0.5.83 its turn could come before discard() ran, which leaves
+                // a download at work alone, and the cross did nothing.
+                DownloadControl.Cross.DISCARD_NOW -> { jobs = jobs.filter { it !== job }; now = true }
                 DownloadControl.Cross.STOP_THEN_DISCARD -> { job.discarding = true; job.stop = true; now = false }
             }
         }

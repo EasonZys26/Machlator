@@ -1,9 +1,14 @@
 // The "game" of the libc++ bridge test: ordinary C++ built against libc++ headers set up as Apple's are (namespace __1,
 // alternate string layout, Darwin's mbstate_t and ctype bits; see run_libcxx_test.py). Everything these headers leave
 // undefined is an import that only the bridge answers.
+#include <cerrno>
+#undef ENOTEMPTY
+#define ENOTEMPTY 66  // Darwin's: std::errc below takes it
+
 #include <any>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <locale>
@@ -11,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 static_assert(sizeof(std::string) == 24 && sizeof(std::wstring) == 24);
@@ -266,6 +272,26 @@ void test_errors() {
         caught = true;
     }
     CHECK(caught);
+
+    // Numbers and texts are Darwin's; a category of the game's own answers with the game's std::string.
+    const std::error_code full(66, std::system_category());
+    CHECK(full == std::errc::directory_not_empty && full.message() == "Directory not empty");
+    CHECK(full.default_error_condition() == std::errc::directory_not_empty);
+    CHECK(std::generic_category().message(66) == "Directory not empty");
+    CHECK(std::make_error_condition(std::errc::directory_not_empty).message() == "Directory not empty");
+    CHECK(std::string(std::system_category().name()) == "system");
+    CHECK(std::error_code(5000, std::system_category()).message().find("unspecified") == 0);
+    struct Own : std::error_category {
+        const char* name() const noexcept override { return "own"; }
+        std::string message(int ev) const override { return "the game's own text, too long for the short form, " + std::to_string(ev); }
+    };
+    static const Own own;
+    try {
+        throw std::system_error(std::error_code(7, own), "loading");
+    } catch (const std::system_error& e) {
+        CHECK(std::string(e.what()) == "loading: the game's own text, too long for the short form, 7");
+        CHECK(e.code().value() == 7 && e.code().category() == own && e.code().message() == own.message(7));
+    }
 }
 
 void test_files(const char* dir) {
@@ -276,6 +302,76 @@ void test_files(const char* dir) {
     const auto t = std::filesystem::last_write_time(dir);
     const auto now = std::filesystem::file_time_type::clock::now();
     CHECK(t <= now && now - t < std::chrono::hours(24 * 365));
+
+    namespace fs = std::filesystem;
+    const fs::path base = fs::path(dir) / "a folder of the file system test";
+    CHECK(fs::create_directory(base) && !fs::create_directory(base) && fs::is_empty(base));
+    CHECK(fs::create_directories(base / "one" / "two") && fs::create_directory(base / "empty", base));
+    std::ofstream(base / "one" / "save.tmp") << "0123456789";
+    std::ofstream(base / "one" / "two" / "deep.txt") << "x";
+    std::error_code ec;
+
+    CHECK(!fs::remove(base / "one", ec) && ec.value() == 66 && ec == std::errc::directory_not_empty);
+    CHECK(ec.message() == "Directory not empty");
+    CHECK(!fs::remove(base / "nothing", ec) && !ec);
+    CHECK(fs::file_size(base / "nothing", ec) == static_cast<std::uintmax_t>(-1));
+    CHECK(ec == std::errc::no_such_file_or_directory && ec.category() == std::generic_category());
+    bool caught = false;
+    try {
+        fs::remove(base / "one");
+    } catch (const fs::filesystem_error& e) {
+        const std::string what = e.what();
+        caught = e.path1() == base / "one" && e.path2().empty() && e.code() == std::errc::directory_not_empty &&
+                 what.find("Directory not empty") != std::string::npos && what.find("save") == std::string::npos;
+        const fs::filesystem_error copy = e;
+        CHECK(copy.path1() == e.path1() && std::string(copy.what()) == what);
+    }
+    CHECK(caught);
+    caught = false;
+    try {
+        throw fs::filesystem_error("the game's own", base, std::make_error_code(std::errc::directory_not_empty));
+    } catch (const std::system_error& e) {
+        caught = std::string(e.what()).find("the game's own") != std::string::npos && e.code().value() == 66;
+    }
+    CHECK(caught);
+
+    fs::rename(base / "one" / "save.tmp", base / "one" / "save.dat");
+    CHECK(!fs::exists(base / "one" / "save.tmp") && fs::file_size(base / "one" / "save.dat") == 10);
+    fs::resize_file(base / "one" / "save.dat", 4);
+    CHECK(fs::file_size(base / "one" / "save.dat") == 4);
+    fs::permissions(base / "one" / "save.dat", fs::perms::owner_read | fs::perms::owner_write);
+    CHECK(fs::status(base / "one" / "save.dat").permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    fs::last_write_time(base / "one" / "save.dat", t - std::chrono::hours(1));
+    CHECK(fs::last_write_time(base / "one" / "save.dat") == t - std::chrono::hours(1));
+    fs::create_hard_link(base / "one" / "save.dat", base / "hard");
+    CHECK(fs::hard_link_count(base / "hard") == 2 && fs::equivalent(base / "hard", base / "one" / "save.dat"));
+    fs::create_symlink("one/save.dat", base / "soft");
+    fs::copy_symlink(base / "soft", base / "soft2");
+    CHECK(fs::read_symlink(base / "soft2") == "one/save.dat");
+    fs::directory_entry entry(base / "hard");
+    CHECK(entry.is_regular_file() && entry.file_size() == 4);
+    CHECK(fs::path("a/./b/../c").lexically_normal() == "a/c");
+
+    std::vector<std::pair<std::string, int>> seen;
+    fs::recursive_directory_iterator it(base);
+    for (; it != fs::recursive_directory_iterator(); ++it) seen.emplace_back(it->path().filename().string(), it.depth());
+    std::sort(seen.begin(), seen.end());
+    const std::vector<std::pair<std::string, int>> want = {{"deep.txt", 2}, {"empty", 0}, {"hard", 0}, {"one", 0},
+                                                           {"save.dat", 1}, {"soft", 0}, {"soft2", 0}, {"two", 1}};
+    CHECK(seen == want);
+    int shallow = 0;
+    for (fs::recursive_directory_iterator i(base), end; i != end; ++i, ++shallow) i.disable_recursion_pending();
+    CHECK(shallow == 5);
+    fs::recursive_directory_iterator none(base / "nothing", ec);
+    CHECK(ec == std::errc::no_such_file_or_directory && none == fs::recursive_directory_iterator());
+
+    fs::copy(base / "one", base / "copy", fs::copy_options::recursive);
+    CHECK(fs::exists(base / "copy" / "two" / "deep.txt"));
+    const fs::path before = fs::current_path();
+    fs::current_path(base);
+    CHECK(fs::exists("hard"));
+    fs::current_path(before);
+    CHECK(fs::remove(base / "hard") && fs::remove(base / "empty") && fs::remove_all(base) == 11 && !fs::exists(base));
 }
 
 }  // namespace
@@ -298,7 +394,12 @@ extern "C" int guest_main(const char* dir) {
         }
         printf("%s: %s\n", t.name, g_failed == before ? "ok" : "FAILED");
     }
-    test_files(dir);
+    try {
+        test_files(dir);
+    } catch (const std::exception& e) {
+        ++g_failed;
+        printf("  exception: %s\n", e.what());
+    }
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -87,6 +87,7 @@ struct Block {
     // (chunk_idle_locked).
     std::vector<uint32_t> refs;
     std::vector<uint8_t> used;
+    std::vector<std::chrono::steady_clock::time_point> idle_since;  // of the chunk's newest entry in g_idle_chunks
     // The first chunk a shader got through a buffer over half the heap (bound at an offset there). How far it reads or
     // writes from there is not known, so nothing from this chunk on is given back.
     size_t shader_from = SIZE_MAX;
@@ -201,6 +202,7 @@ struct ViewEntry {
 constexpr int kMaxViews = 2048;
 ViewEntry g_views[kMaxViews];
 std::atomic<int> g_view_count{0};
+std::atomic<int> g_view_end{0};  // entries from here on were never used: the searches stop there
 Block* g_view_block[kMaxViews];  // the block of each entry (g_mtx)
 // Fault-side counters (the handler takes no lock): touches answered with anonymous pages because the backing did not
 // come in time / could not be made, and read() ranges made accessible ahead.
@@ -213,6 +215,7 @@ int view_register(Block* blk, void* base, VkDeviceSize size, VkDeviceSize chunk,
         g_views[i].chunk.store(chunk, std::memory_order_relaxed);
         g_views[i].anon.store(anon, std::memory_order_relaxed);
         g_view_block[i] = blk;
+        if (i >= g_view_end.load(std::memory_order_relaxed)) g_view_end.store(i + 1, std::memory_order_release);
         g_views[i].end.store(reinterpret_cast<uintptr_t>(base) + size, std::memory_order_release);
         g_view_count.fetch_add(1, std::memory_order_relaxed);
         return i;
@@ -230,7 +233,7 @@ void view_unregister(int slot) {
 // The entry holding addr, -1 if none (lock-free: the fault handler).
 int view_find(uintptr_t a) {
     if (g_view_count.load(std::memory_order_relaxed) == 0) return -1;
-    for (int i = 0; i < kMaxViews; ++i) {
+    for (int i = 0, n = g_view_end.load(std::memory_order_acquire); i < n; ++i) {
         const uintptr_t e = g_views[i].end.load(std::memory_order_acquire);
         if (e == 0 || a >= e) continue;
         if (a >= g_views[i].begin.load(std::memory_order_relaxed)) return i;
@@ -402,6 +405,14 @@ bool keep_chunks() {
     return keep;
 }
 
+void queue_idle_chunk_locked(const std::shared_ptr<Heap>& h, Block* b, size_t c,
+                             std::chrono::steady_clock::time_point now) {
+    if (h->dead || !chunk_idle_locked(*h, *b, c) || keep_chunks()) return;
+    b->idle_since[c] = now;
+    g_idle_chunks.push_back(IdleChunk{h, b, c, now});
+    g_idle_chunk_count.store(g_idle_chunks.size(), std::memory_order_relaxed);
+}
+
 void unplace_locked(Placed& p) {
     if (!p.block) return;
     Block& b = *p.block;
@@ -412,11 +423,8 @@ void unplace_locked(Placed& p) {
         const auto now = std::chrono::steady_clock::now();
         for (size_t c = c0; c <= c1; ++c) {
             if (b.refs[c]) --b.refs[c];
-            if (!p.heap->dead && chunk_idle_locked(*p.heap, b, c) && !keep_chunks()) {
-                g_idle_chunks.push_back(IdleChunk{p.heap, p.block, c, now});
-            }
+            queue_idle_chunk_locked(p.heap, p.block, c, now);
         }
-        g_idle_chunk_count.store(g_idle_chunks.size(), std::memory_order_relaxed);
         p.counted = false;
     }
     if (p.fixed) {
@@ -666,18 +674,25 @@ void add_chunk_bind(const Block& blk, size_t c, VkBuffer buf, VkDeviceSize boff,
 // CPU wrote there on anonymous pages first is copied in), and bound for every live buffer over it.
 bool commit_chunk_locked(Block& blk, size_t c, SparseBinds& binds) {
     if (blk.chunks[c] != VK_NULL_HANDLE) return true;
-    VkDeviceMemory m = VK_NULL_HANDLE;
-    if (!g_vk->allocate_block(blk.chunk, blk.type, m)) return false;
     uint8_t* at = blk.mapped ? static_cast<uint8_t*>(blk.mapped) + c * blk.chunk : nullptr;
     std::unique_ptr<uint8_t[]> saved;
     if (at && blk.anon && blk.anon[c].load(std::memory_order_acquire)) {
         saved.reset(new (std::nothrow) uint8_t[blk.chunk]);
-        if (saved && mprotect(at, blk.chunk, PROT_READ | PROT_WRITE) == 0) {
+        if (!saved) {
+            // Backing it now would replace the CPU's bytes with zeros: it stays as it is, as when no chunk can be had.
+            static bool s_said = false;
+            if (!s_said) MLR_LOGE(kTag, "Sparse heap: no memory to carry a chunk's CPU bytes over; the chunk is not backed");
+            s_said = true;
+            return false;
+        }
+        if (mprotect(at, blk.chunk, PROT_READ | PROT_WRITE) == 0) {
             std::memcpy(saved.get(), at, blk.chunk);
         } else {
             saved.reset();
         }
     }
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    if (!g_vk->allocate_block(blk.chunk, blk.type, m)) return false;
     if (at && !g_vk->map_block_at(m, blk.chunk, at)) {
         g_vk->free_block(m, blk.chunk, false);
         return false;
@@ -809,6 +824,10 @@ bool on_memory_fault(void* addr) {
             if (ok) return true;
         }
     }
+    // The heap may have gone during the wait, and another one may lie there now: then the access runs again.
+    if (g_views[v].end.load(std::memory_order_acquire) <= a || g_views[v].begin.load(std::memory_order_relaxed) != base) {
+        return view_find(a) >= 0;
+    }
     // Anonymous pages for the chunk: the CPU goes on; the bytes reach the GPU when the chunk is backed.
     const uintptr_t idx = (a - base) / chunk;
     if (auto* an = g_views[v].anon.load(std::memory_order_acquire)) an[idx].store(1, std::memory_order_release);
@@ -822,7 +841,7 @@ bool on_memory_fault(void* addr) {
 void on_memory_prepare(const void* p, size_t n) {
     if (g_view_count.load(std::memory_order_relaxed) == 0) return;
     const uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + n;
-    for (int i = 0; i < kMaxViews; ++i) {
+    for (int i = 0, views = g_view_end.load(std::memory_order_acquire); i < views; ++i) {
         const uintptr_t ve = g_views[i].end.load(std::memory_order_acquire);
         if (ve == 0) continue;
         const uintptr_t vb = g_views[i].begin.load(std::memory_order_relaxed);
@@ -931,6 +950,7 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             nb->chunks.assign(static_cast<size_t>(bsize / chunk), VK_NULL_HANDLE);
             nb->refs.assign(nb->chunks.size(), 0);
             nb->used.assign(nb->chunks.size(), 0);
+            nb->idle_since.resize(nb->chunks.size());
             static uint64_t s_alias = 0;  // above every device address; 2^40 bytes apart
             nb->alias_base = (1ULL << 62) + ((++s_alias & 0x1fffffULL) << 40);
             if (host) {
@@ -980,6 +1000,7 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         const size_t c1 = std::min(static_cast<size_t>((off + rsize - 1) / chunk), blk->chunks.size() - 1);
         bool failed = false;
         size_t fresh = 0;
+        std::vector<size_t> made;
         if (!spanning) {
             for (size_t c = c0; c <= c1; ++c) {
                 if (blk->chunks[c] != VK_NULL_HANDLE) continue;
@@ -988,6 +1009,7 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
                     break;
                 }
                 ++fresh;
+                made.push_back(c);
             }
             (img ? g_st.stex_chunks : g_st.sbuf_chunks) += fresh;
         }
@@ -1005,6 +1027,9 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         if (failed) {
             ++g_st.sfb_alloc;
             log_fb("a chunk could not be allocated or mapped");
+            // The ones it got first hold memory for nobody: given back like a gone texture's.
+            const auto now = std::chrono::steady_clock::now();
+            for (const size_t c : made) queue_idle_chunk_locked(hp, blk, c, now);
         } else {
             const VkBuffer nbuf = img ? VK_NULL_HANDLE : reinterpret_cast<VkBuffer>(r.handle);
             const VkImage nimg = img ? reinterpret_cast<VkImage>(r.handle) : VK_NULL_HANDLE;
@@ -1459,6 +1484,7 @@ void give_back_chunks(std::vector<std::pair<VkDeviceMemory, VkDeviceSize>>& out)
                 if (b.get() == it.block) blk = b.get();
             }
             if (!blk || !chunk_idle_locked(*it.heap, *blk, it.chunk)) continue;  // gone, in use again, or given back
+            if (blk->idle_since[it.chunk] != it.since) continue;  // used since and idle again: a later entry is for that
             const VkDeviceSize cb = static_cast<VkDeviceSize>(it.chunk) * blk->chunk, ce = cb + blk->chunk;
             for (const auto& [handle, sb] : blk->sbufs) {
                 const VkDeviceSize s = std::max(sb.off, cb), e = std::min(sb.off + sb.size, ce);

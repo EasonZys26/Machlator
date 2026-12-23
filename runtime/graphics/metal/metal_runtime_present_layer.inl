@@ -469,7 +469,7 @@ std::atomic<bool> g_drawable_own_format{false};
 void fsr_forget_drawable_backing(MlrMTLTexture* tex);  // metal_runtime_mtlfx.inl
 MlrMTLTexture* composite_backing_texture(MlrCAMetalLayer* l, uint32_t w, uint32_t h, VkExtent2D sc_ext,
                                          uint32_t image_index) {
-    constexpr uint32_t kSlots = 8;
+    constexpr uint32_t kSlots = 16;  // more than any swapchain here has images: two of them must not share a texture
     // A replaced texture's reference is dropped this many presents later: every drawable holds a reference of its own
     // (layer_next_drawable), so this delay only covers raw pointers outside drawables (the FSR drawable table, cleared
     // at once, may still be read by a thread that loaded it just before).

@@ -827,7 +827,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_fd("_NSEqualSizes", +[](double w1, double h1, double w2, double h2) -> bool { return w1 == w2 && h1 == h2; });
     reg_fd("_NSIsEmptyRect", +[](double, double, double w, double h) -> bool { return w <= 0 || h <= 0; });
     reg_fd("_NSPointInRect", +[](double px, double py, double rx, double ry, double rw, double rh) -> bool {
-        return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
+        return px >= rx && px < rx + rw && py >= ry && py < ry + rh;  // the far edges belong to the next rectangle
     });
     // NSMouseInRect(point, rect, flipped): x in [minX, maxX); y in [minY, maxY) when flipped, else (minY, maxY].
     // SDL2's Cocoa_WindowListener mouseDown: drops a click outside the content view's frame with it: unresolved

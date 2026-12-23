@@ -157,10 +157,19 @@ struct MlrMTLTexture : objc::ObjcObject {
     // texture. A view (tex_new_view) has none of its own.
     MlrMTLBuffer* cpu_shadow = nullptr;
     uint32_t cpu_shadow_bpp = 0;
+    bool cpu_shadow_old = false;  // written past the copy since it was made (tex_level0_written; __atomic)
     // Resource lifetime (see "Resource lifetime"): kTexOwn* bits. 0 = nothing is released when the
     // game drops the texture (swapchain images, creation paths not audited yet).
     uint8_t own_mask = 0;
 };
+// A pass, an upload or a copy that does not fill the CPU copy writes level `level` / slice `slice` of `t`: from now on
+// getBytes: asks the GPU. Until 0.5.83 it went on answering with the texels of its first call.
+inline void tex_level0_written(MlrMTLTexture* t, uint64_t level, uint64_t slice) {
+    if (!t || t->view_base_mip + level != 0 || t->view_base_layer + slice != 0) return;
+    for (; t; t = t->parent) {  // a view writes into the image of the texture it was made of
+        if (__atomic_load_n(&t->cpu_shadow, __ATOMIC_RELAXED)) __atomic_store_n(&t->cpu_shadow_old, true, __ATOMIC_RELEASE);
+    }
+}
 constexpr uint8_t kTexOwnImageRef = 1;     // holds a reference on vk_img.image (g_image_owners)
 constexpr uint8_t kTexOwnSlot = 2;         // gpu_id's bindless slot returns to the free list on release
 constexpr uint8_t kTexOwnTbufBacking = 4;  // holds a reference on tbuf_backing, dropped on release
@@ -539,6 +548,7 @@ struct MlrCAMetalDrawable : objc::ObjcObject {
     bool composite = false;
     bool acquire_taken = false;  // composite: acquire_sem already waited on by a submitted command buffer
     bool shown = false;  // a committed command buffer presents it; else drawable_dtor gives its swapchain image back
+    bool claimed = false;  // the first command buffer committed with it (cb_commit_now, atomic): no other presents it
     bool texture_retained = false;  // composite: holds a reference on `texture` (released by drawable_dtor)
     VkImage swap_image = VK_NULL_HANDLE;
     VkExtent2D swap_extent{};

@@ -396,6 +396,21 @@ fun main(args: Array<String>) {
         val outS = runCatching { StoreDownload(shopS).run(s, 8, { d, t, ph -> if (written(d, t, ph)) for (ci in s.files[3].chunks.indices) spoil(s, 3, ci) }, { false }) }
         check("with digests of the chunks the same drive ends the run the same way",
             outS.exceptionOrNull()?.message?.contains(StoreDownload.DRIVE_UNRELIABLE) == true && shopS.fetched.get() == all, outS.exceptionOrNull() ?: outS.getOrNull())
+
+        // Files of one chunk, whose own digest and the file's are of the same bytes: read back changed, and named wrongly
+        // by the store.
+        val o = plan(File(root, "o")); val shopO = Shop()
+        var spoiledO = false
+        val outO = runCatching {
+            StoreDownload(shopO).run(o, 8, { d, t, ph -> if (written(d, t, ph) && !spoiledO) { spoiledO = true; spoil(o, 2, 0); spoil(o, 4, 0) } }, { false })
+        }
+        check("a changed file of one chunk is fetched again", outO.getOrNull() == StoreDownload.Outcome.DONE && complete(o) && shopO.fetched.get() == all + 2,
+            outO.exceptionOrNull() ?: "${shopO.fetched.get()} fetched for $all pieces")
+        val q0 = plan(File(root, "q"))
+        val q = StoreDownload.layOut("Test", File(File(root, "q"), "game"), File(File(root, "q"), "journal"), q0.files.mapIndexed { fi, f ->
+            StoreDownload.Item(f.path, f.size, if (fi == 4) sha(byteArrayOf(1)) else f.hash, f.group, f.chunks, false) }, listOf("empty"), emptyList(), emptyList(), "v1")
+        val outQ = runCatching { StoreDownload(Shop()).run(q, 8, quiet, { false }) }
+        check("one whose file checksum differs is not taken for good", outQ.isFailure || outQ.getOrNull() != StoreDownload.Outcome.DONE, outQ.getOrNull())
     }
 
     // Another version of the game in the folder, no journal (an installed game repaired): what is the same stays, also in

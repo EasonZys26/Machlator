@@ -2446,13 +2446,10 @@ void AirLowering::lower_load(const AirInst& inst) {
 
 void AirLowering::lower_store(const AirInst& inst) {
     if (inst.args.size() < 2) return;
-    uint32_t pvi = inst.args[0];
-    uint32_t vvi = inst.args[1];
-    // LLVM 15 STORE arg ordering: check whether args[0] is value & args[1] is pointer
-    if (!local_ptrs.count(pvi) && !multi_ptrs.count(pvi) && !mod.values[pvi].is_physical_ptr &&
-        (local_ptrs.count(vvi) || multi_ptrs.count(vvi) || mod.values[vvi].is_physical_ptr)) {
-        std::swap(pvi, vvi);
-    }
+    // The decoder puts the address first, whatever the record's form. (Until 0.5.83 the two were exchanged when only the
+    // stored value was known to be a pointer: a pointer stored through a phi of two addresses went to the wrong place.)
+    const uint32_t pvi = inst.args[0];
+    const uint32_t vvi = inst.args[1];
     if (multi_ptrs.count(vvi)) {
         fail_reason = "Store of a phi/select of local pointers";
         return;
@@ -2833,6 +2830,14 @@ void AirLowering::lower_atomicrmw(const AirInst& inst) {
     if (local_ptrs.count(pvi) && !wg_ptr) {
         // Private/Function memory is per-invocation: a plain read-modify-write is exact.
         uint32_t ptr = local_ptrs[pvi].spv_ptr;
+        if (local_ptrs[pvi].elem_spv_type != rt) {
+            const auto [lp_ptr, lp_ty] = first_leaf_ptr(local_ptrs[pvi], spv.numeric_type_bits(rt));
+            if (lp_ty != rt) {
+                fail_reason = "Mismatched local atomicrmw pointer element type";
+                return;
+            }
+            ptr = lp_ptr;
+        }
         spv.emit_op(61 /* OpLoad */, {rt, res, ptr});
         uint32_t nv = 0;
         uint16_t op = 0;
@@ -2885,6 +2890,12 @@ void AirLowering::lower_atomicrmw(const AirInst& inst) {
         }
         if (op == 0 || is_float) {
             fail_reason = "Unsupported atomicrmw op " + std::to_string(inst.op_kind);
+            return;
+        }
+        if (const uint32_t bits = atomic_int_bits(inst.explicit_type); bits == 8 || bits == 16) {
+            fail_reason = "Unsupported atomicrmw on a " + std::to_string(bits) + "-bit integer";
+            return;
+        } else if (bits == 64 && !use_int64_atomics(wg_ptr, "atomicrmw on a 64-bit integer")) {
             return;
         }
         if (wg_ptr) {

@@ -54,7 +54,7 @@ struct DeferredRelease {
 };
 std::mutex g_release_mtx;  // guards everything below
 std::unordered_map<VkImage, ImageOwner> g_image_owners;
-std::vector<DeferredRelease> g_releases;
+std::deque<DeferredRelease> g_releases;  // freed at the head; tens of thousands can wait during a level load
 size_t g_release_armed = 0;  // entries at the head of g_releases whose ticket has its number (reap_released_resources)
 // The ids of one kind of texture: base + slot, slots 1 .. slots - 2 (metal_shaders.hpp kTexBufHandleBit says why not the
 // first and the last). Guarded by g_release_mtx.
@@ -459,6 +459,9 @@ void unregister_buffer_range(uint64_t base, uint64_t released_frame, uint64_t si
 namespace shadow3d {
 bool take(VkImage image3d, vk::VkAllocatedImage& shadow, std::vector<VkImageView>& views);
 }
+namespace staging_check {
+void forget(VkImage img);
+}
 
 // Destroys released resources whose GPU work has completed. Called by cb_commit after its locks are dropped (M4,
 // since 2026-11-30; inside the exclusive commit in legacy lock mode, as up to then). It needs no recording lock: each
@@ -510,6 +513,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     if (ready.empty()) return;
     VkDevice dev = g_vk->device();
     std::vector<uint64_t> freed_ids;
+    bool images = false;
     for (DeferredRelease& d : ready) {
         for (VkPipeline p : d.pipelines) vkDestroyPipeline(dev, p, nullptr);
         for (const auto& [mem, size] : d.chunks) g_vk->free_block(mem, size, false);
@@ -518,20 +522,40 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             reset_bindless_slot(d.slot);
             freed_ids.push_back(kTexIdBase + d.slot);
         }
-        if (d.image != VK_NULL_HANDLE) {
-            {
-                // Render-target views are cached per VkImage; the handle value may be reused.
-                std::lock_guard lock(g_rt_view_mtx);
+        images = images || d.image != VK_NULL_HANDLE;
+    }
+    // The views of all released images go together: the framebuffer cache is searched once a call, not once an image.
+    std::vector<vk::VkAllocatedImage> shadows;
+    if (images) {
+        std::vector<VkImageView> views;
+        {
+            // Render-target views are cached per VkImage; the handle value may be reused.
+            std::lock_guard lock(g_rt_view_mtx);
+            for (const DeferredRelease& d : ready) {
+                if (d.image == VK_NULL_HANDLE) continue;
                 auto it = g_rt_views.lower_bound(std::make_tuple(d.image, 0u, 0u, static_cast<VkFormat>(0), 0u));
                 while (it != g_rt_views.end() && std::get<0>(it->first) == d.image) {
-                    d.owner.views.push_back(it->second);
+                    views.push_back(it->second);
                     it = g_rt_views.erase(it);
                 }
             }
-            std::sort(d.owner.views.begin(), d.owner.views.end());
-            d.owner.views.erase(std::unique(d.owner.views.begin(), d.owner.views.end()), d.owner.views.end());
-            purge_fb_cache_views(d.owner.views);  // framebuffers first: they reference the views
-            for (VkImageView v : d.owner.views) vkDestroyImageView(dev, v, nullptr);
+        }
+        for (const DeferredRelease& d : ready) {
+            if (d.image == VK_NULL_HANDLE) continue;
+            views.insert(views.end(), d.owner.views.begin(), d.owner.views.end());
+            // A 3D render target's 2D-array shadow image goes with it (shadow3d::take says why).
+            vk::VkAllocatedImage shadow{};
+            if (shadow3d::take(d.image, shadow, views) && shadow.image != VK_NULL_HANDLE) shadows.push_back(shadow);
+        }
+        std::sort(views.begin(), views.end());
+        views.erase(std::unique(views.begin(), views.end()), views.end());
+        purge_fb_cache_views(views);  // framebuffers first: they reference the views
+        for (VkImageView v : views) vkDestroyImageView(dev, v, nullptr);
+        for (vk::VkAllocatedImage& shadow : shadows) g_vk->destroy_image(shadow);
+    }
+    for (DeferredRelease& d : ready) {
+        if (d.image != VK_NULL_HANDLE) {
+            staging_check::forget(d.image);  // the driver may give the next image the same handle
             // Through VkContext, so the bytes leave its memory statistics too. Up to 0.1.130 the image and its
             // memory were freed here directly and "GPU memory: images" (also -[MTLDevice currentAllocatedSize])
             // only ever grew: 7.3 GiB reported with 2.3 GiB really held (log 092729).
@@ -543,17 +567,6 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             if (d.owner.kind != 0) {
                 g_img_bytes_by_kind[d.owner.kind].fetch_sub(d.owner.alloc_bytes, std::memory_order_relaxed);
                 g_img_count_by_kind[d.owner.kind].fetch_sub(1, std::memory_order_relaxed);
-            }
-            {
-                // A 3D render target's 2D-array shadow image goes with it (shadow3d::take says why).
-                vk::VkAllocatedImage shadow{};
-                std::vector<VkImageView> shadow_views;
-                if (shadow3d::take(d.image, shadow, shadow_views)) {
-                    std::sort(shadow_views.begin(), shadow_views.end());
-                    purge_fb_cache_views(shadow_views);  // framebuffers first: they reference the views
-                    for (VkImageView v : shadow_views) vkDestroyImageView(dev, v, nullptr);
-                    if (shadow.image != VK_NULL_HANDLE) g_vk->destroy_image(shadow);
-                }
             }
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.image));  // before the handle can be reused
             const texmem::Placed pooled = texmem::take(heapmem::handle_of(d.image));
@@ -1262,15 +1275,6 @@ void* buf_contents(MlrMTLBuffer* self, objc::SEL) {
         // What the CPU gets from a 32-bit float readback (a depth pyramid it culls with): at most every 2 s per buffer,
         // min / max / zeros / ones / NaN of the copied region (Death Stranding's terrain blinking, 0.4.29).
         const bool rb_f32 = self->rb_fmt == VK_FORMAT_R32_SFLOAT, rb_u16 = self->rb_fmt == VK_FORMAT_R16_UNORM;
-        // Frame by frame (cpu_reads, GBUF lines): the non-zero texels of a 16-bit unorm readback, every read.
-        if (rb_u16 && self->vk_buf.mapped && self->rb_w && self->rb_h &&
-            static_cast<uint64_t>(self->rb_w) * self->rb_h * 2 <= self->vk_buf.size &&
-            static_cast<uint64_t>(self->rb_w) * self->rb_h <= (1u << 20)) {
-            const uint16_t* vu = static_cast<const uint16_t*>(self->vk_buf.mapped);
-            uint32_t nz = 0;
-            for (uint32_t i = 0, n = self->rb_w * self->rb_h; i < n; ++i) nz += vu[i] != 0;
-            cpu_reads::g_r16_nz.store(nz, std::memory_order_relaxed);
-        }
         if ((rb_f32 || rb_u16) && self->vk_buf.mapped && self->rb_w && self->rb_h &&
             static_cast<uint64_t>(self->rb_w) * self->rb_h * (rb_f32 ? 4 : 2) <= self->vk_buf.size) {
             static std::mutex s_mtx;
@@ -1279,8 +1283,10 @@ void* buf_contents(MlrMTLBuffer* self, objc::SEL) {
             bool go = false;
             {
                 std::lock_guard l(s_mtx);
-                int64_t& t = s_last[self];
-                if (s_last.size() < 256 && now - t > 2'000'000'000) { t = now; go = true; }
+                if (s_last.size() < 256) {  // 256 buffers seen: no more of these lines
+                    int64_t& t = s_last[self];
+                    if (now - t > 2'000'000'000) { t = now; go = true; }
+                }
             }
             if (go) {
                 const float* vf = static_cast<const float*>(self->vk_buf.mapped);
@@ -1585,6 +1591,12 @@ inline void want_snapshot(const MlrMTLCommandBuffer::StagingCheck& c) {
                  c.w, c.h, n);
     }
 }
+// The image is about to be destroyed: a later one with the same handle is another texture.
+void forget(VkImage img) {
+    if (g_snap_n.load(std::memory_order_relaxed) == 0) return;
+    std::lock_guard lock(g_snap_mtx);
+    if (g_snap_images.erase(img) != 0) g_snap_n.fetch_sub(1, std::memory_order_relaxed);
+}
 // At commit (cb_number_locked): bytes written between encoding and commit are legal in Metal (the GPU reads them when
 // it runs), so the commit hash is the reference for the GPU-side check; a change here is logged as information.
 inline void on_commit(MlrMTLCommandBuffer* cb) {
@@ -1736,6 +1748,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
     auto* tex = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
     tex->device = dev;
     tex->gpu_id = alloc_texture_id(desc && desc->texture_type == 9);
+    tex->own_mask |= kTexOwnSlot;  // from here on: a texture that gets no image gives its slot back too
     objc::set_object_dtor(tex, &mtl_texture_dtor);  // acts only on what own_mask marks as owned
     if (!desc) return tex;
     tex->mtl_pixel_format = desc->pixel_format;
@@ -1790,7 +1803,6 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
         // The slot (gpu_id) returns to the free list when the game releases the texture: reset_bindless_slot clears
         // its texture-buffer table entry once the GPU is done with it. Until 0.1.214 neither the slot nor the backing
         // buffer was ever released (slots up to 15629 in log 212611).
-        tex->own_mask |= kTexOwnSlot;
         note_slot_live(tex);
         if (backing && backing->vk_buf.device_address && off < backing->vk_buf.size) {
             // The texture uses the buffer's memory: it keeps the buffer alive (Metal's texture.buffer is a strong
@@ -2122,7 +2134,6 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
             }
             tex->vk_img.current_layout = home;
             image_owner_create(tex, {tex->vk_img.view, tex->array_view, tex->cube_view, tex->storage_view, tex->r64_view});
-            tex->own_mask |= kTexOwnSlot;
             note_slot_live(tex);
             if (tex->storage && !is_3d) frame_probe::watch_add(tex);
             if (is_3d) {
@@ -2262,7 +2273,7 @@ uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
 // the written region into a host buffer of the texture's own (cpu_shadow), in the same command buffer; getBytes: reads
 // that buffer, after waiting for the last committed copy into it (0.2.15, host_read_*: UE reads without waiting for
 // the command buffer, which a Mac's GPU has long finished by then; ours runs a frame behind). What reaches the
-// texture other ways (render passes, compute writes) is not in the copy: getBytes: of a texture without one logs it.
+// texture other ways (render passes, compute writes, uploads) is not in the copy: getBytes: then asks the GPU.
 // 0.3.71: the copy is made at the texture's first getBytes: and filled then with the whole of level 0 read back from
 // the GPU; until 0.3.70 it was made at the first blit copy into ANY Shared / Managed texture, read or not. Hollow
 // Knight Silksong (Unity) copies its 2360x1080 frame into three Shared textures 4-7 times a frame for its full-screen
@@ -2311,7 +2322,8 @@ MlrMTLBuffer* tex_cpu_shadow_wanted(MlrMTLTexture* t) {
 // getBytes: where no CPU copy has the texels (0.3.8; until then the caller's memory stayed unchanged): the region is copied
 // into a host buffer by a command buffer of its own, after everything committed so far, and the call waits for it. False:
 // it could not be made.
-bool tex_read_back(MlrMTLTexture* t, void* out, uint64_t bpr, const MTLRegion& r, uint64_t level, uint64_t slice) {
+bool tex_read_back(MlrMTLTexture* t, void* out, uint64_t bpr, const MTLRegion& r, uint64_t level, uint64_t slice,
+                   uint64_t bpi = 0) {
     if (!t || !out || t->vk_img.image == VK_NULL_HANDLE || t->is_swapchain_image || t->sample_count > 1) return false;
     if (level < t->mip_skip) return false;  // the image goes without this level (texture_mip_skip)
     uint32_t bb = 4, bd = 1;
@@ -2348,23 +2360,30 @@ bool tex_read_back(MlrMTLTexture* t, void* out, uint64_t bpr, const MTLRegion& r
     }
     if (ok) {
         const uint64_t pitch = bpr ? bpr : row;
+        const uint64_t image = bpi ? bpi : pitch * rows;
         const auto* src = static_cast<const uint8_t*>(b->vk_buf.mapped);
         for (uint64_t y = 0; y < rows * depth; ++y) {
-            std::memcpy(static_cast<uint8_t*>(out) + y * pitch, src + y * row, static_cast<size_t>(row));
+            std::memcpy(static_cast<uint8_t*>(out) + y / rows * image + y % rows * pitch, src + y * row, static_cast<size_t>(row));
         }
     }
     objc::release_object(b);
     return ok;
 }
 
-// -getBytes:bytesPerRow:(bytesPerImage:)fromRegion:mipmapLevel:(slice:) of a texture with an image.
-void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r, uint64_t level, uint64_t slice) {
+// -getBytes:bytesPerRow:(bytesPerImage:)fromRegion:mipmapLevel:(slice:) of a texture with an image. `bpi`: from one slice of
+// a 3D texture to the next in the caller's memory; 0: they lie next to each other.
+void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r, uint64_t level, uint64_t slice,
+                         uint64_t bpi = 0) {
     MlrMTLBuffer* sh = nullptr;
     {
         std::lock_guard lock(g_cpu_shadow_mtx);
         sh = t ? t->cpu_shadow : nullptr;
     }
-    if (!sh && t && out && level == 0 && slice == 0 && t->mip_skip == 0) {
+    // The CPU copy knows only the blit copies into this very object. A texture that shaders may write, a view (its image is
+    // written through its parent and other views too) and one that something else has written since (tex_level0_written)
+    // are read from the GPU each time.
+    const bool past_copy = t && (t->storage || t->parent || __atomic_load_n(&t->cpu_shadow_old, __ATOMIC_ACQUIRE));
+    if (!sh && !past_copy && t && out && level == 0 && slice == 0 && t->mip_skip == 0) {
         // The first getBytes: of this texture: its CPU copy is made now and filled with the whole level as the GPU
         // has it (after everything committed so far); blit copies into the texture keep it current from here on.
         if (MlrMTLBuffer* made = tex_cpu_shadow(t)) {
@@ -2375,9 +2394,9 @@ void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r,
         }
     }
     const uint32_t bpp = t ? t->cpu_shadow_bpp : 0;
-    if (!sh || !out || !bpp || level != 0 || slice != 0 || r.origin.x + r.size.width > t->vk_img.width ||
+    if (!sh || past_copy || !out || !bpp || level != 0 || slice != 0 || r.origin.x + r.size.width > t->vk_img.width ||
         r.origin.y + r.size.height > t->vk_img.height) {
-        if (tex_read_back(t, out, bpr, r, level, slice)) {
+        if (tex_read_back(t, out, bpr, r, level, slice, bpi)) {
             static std::atomic<uint64_t> s_read{0};
             const uint64_t k = s_read.fetch_add(1, std::memory_order_relaxed) + 1;
             if ((k & (k - 1)) == 0) {
@@ -2443,7 +2462,9 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->parent_level = levels.length ? static_cast<uint32_t>(levels.location) : 0;
         v->parent_slice = slices.length ? static_cast<uint32_t>(slices.location) : 0;
     }
-    v->gpu_id = alloc_texture_id(t && t->tbuf_backing);
+    // A 2D texture over a buffer's bytes has a backing too, but its views are image views (registered below as such).
+    v->gpu_id = alloc_texture_id(t && t->tbuf_backing && t->vk_img.image == VK_NULL_HANDLE);
+    v->own_mask |= kTexOwnSlot;
     objc::set_object_dtor(v, &mtl_texture_dtor);
     if (t && t->mip_skip && levels.length) {
         // The game's range as the image's; a range of left-out levels alone shows the image's first one.
@@ -2583,7 +2604,6 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         // Views created here belong to the shared image; duplicates of the parent's handles (fallbacks
         // above) are deduplicated when the image is destroyed.
         image_owner_add_view(v, {v->vk_img.view, v->array_view, v->storage_view, v->cube_view, v->r64_view});
-        v->own_mask |= kTexOwnSlot;
         if (v->tbuf_backing) {  // a view of a 2D texture over a buffer: the same memory, so it holds the buffer too
             objc::retain_object(v->tbuf_backing);
             v->own_mask |= kTexOwnTbufBacking;
@@ -2610,7 +2630,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         // View of a texture buffer: the same memory in the view's pixel format under the view's own slot, holding the
         // backing buffer as the parent does (the copy above took the pointer, not a reference).
         objc::retain_object(t->tbuf_backing);
-        v->own_mask |= kTexOwnTbufBacking | kTexOwnSlot;
+        v->own_mask |= kTexOwnTbufBacking;
         note_slot_live(v);
         register_texture_buffer(v, t->tbuf_addr, t->tbuf_host, t->tbuf_bytes);
     }

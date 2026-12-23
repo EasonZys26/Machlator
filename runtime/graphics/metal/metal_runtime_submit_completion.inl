@@ -430,6 +430,9 @@ std::atomic<uint64_t> g_completed_seq{0};
 // the handlers).
 std::atomic<uint64_t> g_handled_seq{0};
 thread_local bool t_completion_thread = false;
+// The item the completion thread works on (used by that thread only): it is no longer in g_cq.
+uint64_t g_cq_now_seq = 0;
+VkFence g_cq_now_fence = VK_NULL_HANDLE;
 // When each of the last kDoneTimes submissions finished on the GPU (mono_now_ns on the completion thread), for
 // gpu_done_ns: the pacer reaches a frame later than that when it held the previous one.
 struct DoneTime {
@@ -934,6 +937,8 @@ void completion_thread_main() {
             pc = std::move(g_cq.front());
             g_cq.pop_front();
         }
+        g_cq_now_seq = pc.seq;
+        g_cq_now_fence = pc.fence;
         // Metal runs the handlers inside an autorelease pool of its own: what they autorelease dies with this
         // iteration. Scheduled handlers are here only with MACHLATOR_SCHEDULED_LATE.
         objc::AutoreleasePoolScope handler_pool;
@@ -1384,6 +1389,43 @@ bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
                               [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
 }
 
+// -waitUntilCompleted from a handler that runs on the completion thread, for a buffer this thread has yet to complete:
+// nobody else would complete it, so its fence is waited for here (up to 0.5.82 the game stood still for good). The fence
+// stays valid: only this thread retires the item. -status says Completed from here on (wait_left_out); the buffer's own
+// handlers and event values follow in their order.
+void wait_on_completion_thread(MlrMTLCommandBuffer* cb) {
+    const uint64_t seq = cb->submit_seq;
+    const int64_t t0 = mono_now_ns();
+    for (;;) {
+        bool found = seq == g_cq_now_seq;
+        VkFence fence = found ? g_cq_now_fence : VK_NULL_HANDLE;
+        if (!found) {
+            std::lock_guard lock(g_cq_mtx);
+            for (const PendingCompletion& p : g_cq) {
+                if (p.seq != seq) continue;
+                found = true;
+                fence = p.fence;
+                break;
+            }
+        }
+        if (found) {
+            // Not without an end: the buffer may wait for an event value that a buffer before it signals on this thread.
+            if (fence == VK_NULL_HANDLE || vkWaitForFences(g_vk->device(), 1, &fence, VK_TRUE, 5000000000ULL) != VK_TIMEOUT) break;
+            MLR_LOGW(kTag, "waitUntilCompleted in a completion handler: command buffer #%llu is not done after 5 s, not waited "
+                     "for any longer", static_cast<unsigned long long>(seq));
+            return;
+        }
+        // Another thread is in the middle of committing it.
+        if (mono_now_ns() - t0 > 2000000000LL) {
+            MLR_LOGW(kTag, "waitUntilCompleted in a completion handler: command buffer #%llu is not submitted after 2 s, not "
+                     "waited for", static_cast<unsigned long long>(seq));
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    cb->wait_left_out.store(true, std::memory_order_release);
+}
+
 // Blocks until the command buffer's GPU work finished (no-op for never-committed buffers, which Metal
 // would wait on forever).
 void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
@@ -1398,13 +1440,15 @@ void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
         return;
     }
     const int64_t t0 = mono_now_ns();
-    {
+    if (t_completion_thread) {
+        if (g_completed_seq.load(std::memory_order_acquire) < cb->submit_seq) wait_on_completion_thread(cb);
+    } else {
         scheduled_dispatch::HandlerWaits waits;
         std::unique_lock lock(g_cq_mtx);
         g_done_cv.wait(lock, [cb] { return g_completed_seq.load(std::memory_order_acquire) >= cb->submit_seq; });
         // From inside a handler: the handlers cannot be waited for. Elsewhere at most two seconds, so a handler that
         // itself waits for this thread is a hitch and a log line, not a hang.
-        if (!t_completion_thread && !scheduled_dispatch::t_handler_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
+        if (!scheduled_dispatch::t_handler_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
                 return g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq;
             })) {
             static std::atomic<uint32_t> s_log{0};

@@ -177,7 +177,11 @@ bool pso_pool_busy() {
 // newRenderPipelineState with background builds on.
 void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
     const bool draws = t_pass_frame != 0 && g_present_count.load(std::memory_order_relaxed) + 1 - t_pass_frame <= 1;
-    if (!draws && pso_set_aside(b) && g_pso_pool.submit(pso->main, GfxBuild(b), pso, /*background=*/true, BuildRank::kAside)) return;
+    if (!draws && pso_set_aside(b)) {
+        // Refused when the app is closing: the slot has the build all the same, and it must not get a second one.
+        if (!g_pso_pool.submit(pso->main, std::move(b), pso, /*background=*/true, BuildRank::kAside)) g_pso_pool.wait(pso->main);
+        return;
+    }
     if (const VkPipeline p = gfx_build_from_cache(b)) {
         pso->main.value = p;
         return;

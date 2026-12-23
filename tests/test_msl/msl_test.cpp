@@ -103,6 +103,31 @@ TEST(MslPreprocess, ErrorHasLineAndColumn) {
     EXPECT_FALSE(preprocess("#if 1\nA\n", {}, out, err));  // unterminated
 }
 
+TEST(MslPreprocess, ExpansionIsNotJoinedWithItsNeighbours) {
+    const std::string out = pp("#define LOW -1\n#define SUB(a,b) a-b\n#define T float\n#define CAT(a,b) a##b\n"
+                               "int a = x-LOW;\nint b = SUB(x,-2);\nCAT(T, 2) c; x <<= 1; CAT(<,<) d;\n");
+    EXPECT_NE(out.find("x- -1;"), std::string::npos) << out;
+    EXPECT_NE(out.find("x- -2;"), std::string::npos) << out;
+    EXPECT_NE(out.find("T2 c; x <<= 1; << d;"), std::string::npos) << out;
+}
+
+TEST(MslPreprocess, ConditionsClangAccepts) {
+    EXPECT_NE(pp("#if __has_include(<nothing>)\nA\n#else\nB\n#endif\n").find('B'), std::string::npos);
+    EXPECT_NE(pp("#if defined(__has_feature) && __has_feature(x)\nA\n#else\nB\n#endif\n").find('B'), std::string::npos);
+    EXPECT_NE(pp("#define N 0\n#if N != 0 && 10 / N > 2\nA\n#else\nB\n#endif\n").find('B'), std::string::npos);
+    EXPECT_NE(pp("\xEF\xBB\xBF#define Q 7\nQ\n").find('7'), std::string::npos);
+}
+
+TEST(MslLexer, BinaryHexFloatAndSeparators) {
+    std::vector<Token> t;
+    std::string err;
+    ASSERT_TRUE(tokenize(pp("0b101 0x1.8p-2f 1'000 0x1p4"), t, err)) << err;
+    EXPECT_EQ(t[0].int_value, 5u);
+    EXPECT_DOUBLE_EQ(t[1].float_value, 0.375);
+    EXPECT_EQ(t[2].int_value, 1000u);
+    EXPECT_DOUBLE_EQ(t[3].float_value, 16.0);
+}
+
 // ---- lexer / parser ----
 
 TEST(MslLexer, Literals) {
@@ -1369,6 +1394,93 @@ fragment float4 f(float4 p [[ position ]], constant Mtl_VrrData& mtl_VrrBuffer [
     MslOptions off;
     off.constants = {fcv<uint8_t>(3, 53, 0)};
     EXPECT_EQ(spirv("unity_vrr_off", src, nullptr, off), "");
+}
+
+// Pipeline reflection of a function made from source: what a compiled library's metadata would list.
+TEST(MslReflection, ParametersOfASourceFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+constant bool has_extra [[function_constant(0)]];
+struct Light { float3 position; float radius; };
+struct Globals {
+    float4x4 view;
+    float3 eye;
+    float time;
+    Light lights[3];
+    uint2 size;
+    half4 tint;
+};
+struct Varyings { float4 position [[position]]; float2 uv; };
+fragment float4 shade(Varyings in [[stage_in]],
+                      constant Globals& globals [[buffer(2)]],
+                      const device float4* table [[buffer(5)]],
+                      device uint* counters [[buffer(6)]],
+                      constant float4& unread [[buffer(7)]],
+                      constant float4& extra [[buffer(8), function_constant(has_extra)]],
+                      texture2d<float, access::sample> albedo [[texture(3)]],
+                      texture2d<half, access::write> target [[texture(4)]],
+                      depth2d<float> shadow [[texture(5)]],
+                      sampler smp [[sampler(1)]]) {
+    counters[0] = globals.size.x;
+    target.write(half4(globals.tint), uint2(0, 0));
+    float4 c = albedo.sample(smp, in.uv) * table[1] + shadow.sample(smp, in.uv);
+    if (has_extra) { c += extra; }
+    return c + float4(globals.eye * globals.time, globals.lights[1].radius) + globals.view[0];
+}
+)";
+    MetallibFunction fn, with_extra;
+    make_msl_function(src, MslOptions{}, {"shade", ShaderStage::Fragment}, fn);
+    make_specialized_function(fn, {{0, "", 53 /* MTLDataTypeBool */, {1}}}, with_extra);
+    std::vector<air::AirParamMeta> ps, more;
+    std::string err;
+    ASSERT_TRUE(msl_function_params(fn, ps, err)) << err;
+    ASSERT_TRUE(msl_function_params(with_extra, more, err)) << err;
+    EXPECT_EQ(more.size(), ps.size() + 1);
+    std::map<std::string, air::AirParamMeta> by;
+    for (const auto& p : ps) by[p.arg_name] = p;
+    EXPECT_EQ(by.size(), 8u);
+    EXPECT_EQ(by.count("extra"), 0u);
+    const auto is = [&](const char* name, const char* semantic, uint32_t index, const char* access, const char* type) {
+        const air::AirParamMeta& p = by[name];
+        EXPECT_EQ(p.semantic, semantic) << name;
+        EXPECT_EQ(p.location_idx, index) << name;
+        EXPECT_EQ(p.access, access) << name;
+        EXPECT_EQ(p.type_name, type) << name;
+        EXPECT_EQ(p.unused, std::string(name) == "unread") << name;
+    };
+    is("globals", "air.buffer", 2, "air.read", "Globals");
+    is("table", "air.buffer", 5, "air.read", "float4");
+    is("counters", "air.buffer", 6, "air.read_write", "uint");
+    is("unread", "air.buffer", 7, "air.read", "float4");
+    is("albedo", "air.texture", 3, "air.read", "texture2d<float, sample>");
+    is("target", "air.texture", 4, "air.write", "texture2d<half, write>");
+    is("shadow", "air.texture", 5, "air.read", "depth2d<float, sample>");
+    is("smp", "air.sampler", 1, "", "sampler");
+    EXPECT_EQ(by["table"].arg_size, 16u);
+    EXPECT_EQ(by["counters"].arg_align, 4u);
+
+    const air::AirParamMeta& g = by["globals"];
+    EXPECT_EQ(g.arg_align, 16u);
+    ASSERT_EQ(g.struct_members.size(), 6u);
+    struct Want { const char* name; uint32_t offset, size, count; const char* type; };
+    const Want want[] = {{"view", 0, 64, 0, "float4x4"}, {"eye", 64, 16, 0, "float3"}, {"time", 80, 4, 0, "float"},
+                         {"lights", 96, 32, 3, "Light"}, {"size", 192, 8, 0, "uint2"}, {"tint", 200, 8, 0, "half4"}};
+    for (size_t i = 0; i < 6; ++i) {
+        const auto& m = g.struct_members[i];
+        EXPECT_EQ(m.name, want[i].name);
+        EXPECT_EQ(m.offset, want[i].offset) << m.name;
+        EXPECT_EQ(m.size, want[i].size) << m.name;
+        EXPECT_EQ(m.count, want[i].count) << m.name;
+        EXPECT_EQ(m.type, want[i].type) << m.name;
+    }
+    EXPECT_EQ(g.arg_size, 208u);
+    ASSERT_EQ(g.struct_members[3].members.size(), 2u);
+    EXPECT_EQ(g.struct_members[3].members[1].name, "radius");
+    EXPECT_EQ(g.struct_members[3].members[1].offset, 16u);
+
+    MetallibFunction broken;
+    make_msl_function("fragment float4 shade(", MslOptions{}, {"shade", ShaderStage::Fragment}, broken);
+    EXPECT_FALSE(msl_function_params(broken, ps, err));
+    EXPECT_FALSE(err.empty());
 }
 
 TEST(MslEntryPoints, ListsAll) {

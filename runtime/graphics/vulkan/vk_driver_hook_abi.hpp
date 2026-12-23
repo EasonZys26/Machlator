@@ -58,6 +58,8 @@ extern "C" {
 typedef int (*MlrVkHookKgslContextsFn)(machlator::gfx::vk::VkHookKgslContext* out, int max);
 // 1 = the driver runs on its own heap (`out` filled), 0 = it does not.
 typedef int (*MlrVkHookHeapStatsFn)(machlator::gfx::vk::VkHookHeapStats* out);
+// Gives the memory of that heap's free pages back to the system. Returns the bytes.
+typedef uint64_t (*MlrVkHookHeapTrimFn)(void);
 // Returns 0 on success, negative on ABI mismatch / bad parameters.
 typedef int (*MlrVkHookInitFn)(const machlator::gfx::vk::VkHookParams* params);
 // Returns the hook's accumulated status text; *hal_loaded = 1 when the custom HAL was loaded.

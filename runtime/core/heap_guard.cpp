@@ -90,9 +90,9 @@ LineFn g_line = nullptr;
 AddrFn g_addr = nullptr;
 
 // What each thread keeps: whether it is in this module's own work (its allocations go to the system's malloc then) and
-// the bounds of its stack. NOT thread_local: the NDK's is emulated (__emutls_get_address) and takes its memory from
-// malloc, which is this module again: 0.4.99 ran out of stack that way in the first thread made after the start. The
-// values lie in the keys themselves, nothing is allocated for them. Made by start(), used only after it.
+// the bounds of its stack. NOT thread_local: the emulated ones of the NDK's default (this library's too until 0.5.82) take
+// their memory from malloc, which is this module again: 0.4.99 ran out of stack that way in the first thread made after
+// the start. The values lie in the keys themselves, nothing is allocated for them. Made by start(), used only after it.
 pthread_key_t g_key_inside, g_key_lo, g_key_hi;
 bool inside() { return pthread_getspecific(g_key_inside) != nullptr; }
 void set_inside(bool on) { pthread_setspecific(g_key_inside, on ? &g_key_inside : nullptr); }

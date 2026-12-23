@@ -88,6 +88,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             engine.enabled = v
             wake()
             updatePointer()
+            invalidate()
         }
 
     /** The gear was tapped: GameActivity opens the settings panel. */
@@ -307,17 +308,11 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
     // ---------------------------------------------------------------- time: turbo, macros, sticks that move the mouse
 
     private var ticking = false
-    private var lastLook = 0
+    private var drawnLook = 0L
 
-    /** What decides the picture, as one number: a tick redraws only when it changed. */
-    private fun lookOfState(): Int {
-        var h = if (engine.hidden) 1 else 0
-        if (engine.rmbArmed) h += 2
-        for (it in engine.items) {
-            h = h * 31 + (if (it.pressed) 1 else 0) + (if (it.latched) 2 else 0) + (if (it.running) 4 else 0) + (it.sector + 1) * 8 +
-                (if (it.engaged) 64 else 0)
-        }
-        return h
+    /** After a touch or a tick: a finger that turns the camera moves many times a frame and changes nothing drawn here. */
+    private fun redrawIfChanged() {
+        if (editing || engine.look() != drawnLook) invalidate()
     }
 
     private val ticker = object : Runnable {
@@ -326,11 +321,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             if (!active || editing) return
             engine.tick(SystemClock.uptimeMillis())
             updatePointer()
-            val look = lookOfState()
-            if (look != lastLook) {
-                lastLook = look
-                invalidate()
-            }
+            redrawIfChanged()
             schedule()
         }
     }
@@ -406,6 +397,8 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
 
     // ---------------------------------------------------------------- touches of the game
 
+    private val fingers = Array(11) { IntArray(it) }  // by how many there are: a move comes many times a frame
+
     private fun controlTouch(ev: MotionEvent) {
         val now = SystemClock.uptimeMillis()
         followGameCursor()
@@ -423,7 +416,10 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
                 engine.pointerDown(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
             }
             MotionEvent.ACTION_MOVE -> {
-                engine.syncPointers(IntArray(ev.pointerCount) { ev.getPointerId(it) }, now)
+                val n = ev.pointerCount
+                val ids = fingers.getOrNull(n) ?: IntArray(n)
+                for (i in 0 until n) ids[i] = ev.getPointerId(i)
+                engine.syncPointers(ids, now)
                 for (i in 0 until ev.pointerCount) engine.pointerMove(ev.getPointerId(i), ev.getX(i), ev.getY(i), now)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
@@ -816,7 +812,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         controlTouch(ev)
         // The countdown to the fade starts when the last finger leaves.
         wake()
-        invalidate()
+        redrawIfChanged()
         return true
     }
 
@@ -829,6 +825,7 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val u = engine.unit
+        drawnLook = engine.look()
         if (editing && !offline) canvas.drawColor(0x66000000)
         painter.layerOn = engine.layerOn
         // Areas first, so the things standing on them are drawn over their outlines.

@@ -198,6 +198,7 @@ void renc_order_draws(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t after, uint
         missing("order", "a barrier inside a pass after another stage than the vertex stage: left out");
         return;
     }
+    record_postponed(enc);  // the draws put off so far are among those the barrier follows
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = kOrderSelfDep.srcAccessMask;
     mb.dstAccessMask = kOrderSelfDep.dstAccessMask;
@@ -808,7 +809,12 @@ void register_device() {
     });
     on("newArgumentTableWithDescriptor:error:", +[](void*, SEL, void*, void** err) -> void* {
         if (err) *err = nullptr;
-        return objc::make_object<ArgumentTable>(g_cls_table);
+        auto* t = objc::make_object<ArgumentTable>(g_cls_table);
+        // No two tables share a version: an encoder keeps the address of the one it has seen, and a table made where a
+        // released one lay would pass for it.
+        static std::atomic<uint64_t> s_tables{0};
+        t->st.version = (s_tables.fetch_add(1, std::memory_order_relaxed) + 1) << 32;
+        return t;
     });
     on("newResidencySetWithDescriptor:error:", +[](void*, SEL, void*, void** err) -> void* {
         if (err) *err = nullptr;

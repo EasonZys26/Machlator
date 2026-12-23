@@ -555,6 +555,25 @@ int main() {
         check(wrong == 0 && pool.stats.aside_now == 0 && pool.stats.running == 0 && pool.stats.queued == 0, "four threads: nothing lost");
     }
     {
+        // The thread builds none set aside while somebody waits. It ends the awaited build and looks again before the one
+        // who waits has woken: the end of that wait has to tell it.
+        Run r(1);
+        r.pool.set_ahead_of_need(8);
+        Zeroed needed, aside;
+        std::atomic<bool> begun{false}, go{false};
+        r.pool.submit(*needed.s, Build{nullptr, 1, &begun, &go}, nullptr, true);
+        until(begun);
+        r.pool.submit(*aside.s, Build{nullptr, 2}, nullptr, true, BuildRank::kAside);
+        std::thread later([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the wait below has begun
+            go = true;
+        });
+        r.pool.wait(*needed.s);
+        later.join();
+        check(r.pool.wait_for(*aside.s, 3'000'000'000), "one set aside is built once nobody waits any more");
+        r.pool.cancel(*aside.s);  // its slot goes before the pool
+    }
+    {
         check(!AsideRule::set_aside(50, 12000, 10, 0), "little is recorded: all are built");
         check(!AsideRule::set_aside(600, 200, 0, 0), "a few new ones: built");
         check(AsideRule::set_aside(600, 400, 20, 0), "hundreds that nothing draws with: set aside");

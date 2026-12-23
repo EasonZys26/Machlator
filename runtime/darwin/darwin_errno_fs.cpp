@@ -376,6 +376,17 @@ void bundle_changed(const std::string& mapped, bool names = false) {
     } else {
         t.folders.erase(parent);
         t.folders.erase(host);
+        // Folders made in one go (create_directories("a/b/c") names only the last one): every folder above whose table does
+        // not have the next name yet is listed again, or all of the new ones stay "not there" for the game.
+        for (std::string d = parent; d.size() > path_roots().bundle_dir.size();) {
+            const size_t cut = d.rfind('/');
+            const std::string name = d.substr(cut + 1);
+            d.resize(cut);
+            const auto it = t.folders.find(d);
+            if (it != t.folders.end() && it->second && it->second->find(name)) break;
+            t.folders.erase(d);
+            t.changed[d] = now;
+        }
     }
 }
 
@@ -1065,8 +1076,8 @@ static std::string unlisted_bundle_file(const char* path) {
     return host;
 }
 
-void note_host_path_changed(const std::string& host) {
-    bundle_changed(host);
+void note_host_path_changed(const std::string& host, bool names) {
+    bundle_changed(host, names);
 }
 
 int open_game_file(const char* path, int host_flags, int mode) {
@@ -1559,7 +1570,8 @@ extern "C" ssize_t darwin_pwritev(int fd, const iovec* iov, int count, off_t off
 
 extern "C" off_t darwin_lseek(int fd, off_t off, int whence) {
     if (!guest_fd_io_begin(fd, "lseek", __builtin_return_address(0))) return -1;
-    off_t r = ::lseek(fd, off, whence);
+    // SEEK_HOLE and SEEK_DATA are 3 and 4 on Darwin, the other way round here.
+    off_t r = ::lseek(fd, off, whence == 3 ? SEEK_HOLE : whence == 4 ? SEEK_DATA : whence);
     const int host_errno = errno;
     guest_fd_io_end(fd);
     if (r < 0) {
@@ -1749,6 +1761,12 @@ bool net_fs_result(bool handled, int err, int& r) {
 extern "C" int darwin_unlink(const char* path) {
     std::string mapped = remap_darwin_path(path);
     int r = 0, err = 0;
+    // "Remove it if it is there": nothing changes, so the folders' tables stay.
+    if (known_absent_in_bundle(mapped)) {
+        errno = ENOENT;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
     bundle_changed(mapped, true);
     if (vfs::active() && net_fs_result(vfs::remove_path(mapped, false, err), err, r)) return r;
     r = ::unlink(mapped.c_str());
@@ -2402,6 +2420,9 @@ static int record_lock(int fd, int cmd, DarwinFlock* dl) {
 
 // Reached from mlr_darwin_fcntl (darwin_crt.cpp) by a tail branch, so the return address is the game's call site.
 extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
+    // A number the game has closed is held back for a while (/dev/null): "is it open?" must say no.
+    if (!guest_fd_io_begin(fd, "fcntl", __builtin_return_address(0))) return -1;
+    guest_fd_io_end(fd);
     switch (cmd) {
         case 0: /* F_DUPFD */ {
             int r = guest_fd_adopt(::fcntl(fd, F_DUPFD, static_cast<int>(arg)));
@@ -2471,6 +2492,7 @@ extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
             }
             if (arg != 0) return apply_fadvise(fd, cmd, 0, 0, POSIX_FADV_NOREUSE);
             return 0;
+        case 102:  // F_GETPATH_NOFIRMLINK
         case kDarwinFGetPath: {
             char* out = reinterpret_cast<char*>(arg);
             if (!out) {
@@ -2788,6 +2810,7 @@ extern "C" int darwin_dirfd(void* raw_dir) {
     }
     const int fd = ::dirfd(wrap->host_dir);
     if (fd < 0) sync_darwin_errno_from_host();
+    else guest_fd_stdio_seen(fd);  // opendir may have got a number the game closed earlier: it is open again
     return fd;
 }
 

@@ -359,6 +359,28 @@ inline bool start(const RealHeap& real) {
     return true;
 }
 
+// The device is short of memory: what the free pages still hold goes back. Returns the bytes. A page in the pool has no
+// live block, and the lock keeps it there meanwhile.
+inline size_t trim() {
+    if (!__atomic_load_n(&g_base, __ATOMIC_ACQUIRE)) return 0;
+    const int e = errno;
+    size_t gone = 0;
+    pthread_mutex_lock(&g_pool_mtx);
+    for (int kind = 0; kind < 2; ++kind) {
+        const size_t bytes = (kind ? kBigUnits : 1) * kUnit;
+        for (Page* p = g_pool[kind]; p && g_pool_kept[kind] != 0; p = p->next) {
+            if (!p->kept) continue;
+            madvise(page_memory(p), bytes, MADV_DONTNEED);  // reads as zeros when used again
+            p->kept = false;
+            g_pool_kept[kind] -= bytes;
+            gone += bytes;
+        }
+    }
+    pthread_mutex_unlock(&g_pool_mtx);
+    errno = e;
+    return gone;
+}
+
 inline Stats stats() {
     pthread_mutex_lock(&g_pool_mtx);
     const Stats s = g_stats;

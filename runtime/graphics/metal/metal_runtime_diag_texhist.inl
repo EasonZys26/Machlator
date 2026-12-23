@@ -840,11 +840,10 @@ std::vector<std::string> describe(VkImage img) {
 // What the CPU reads back, frame by frame (0.4.46, Death Stranding: the game submits ~160 objects only in rare single
 // frames, a CPU-side decision; GBUF lines). Counted in buf_contents for buffers a texture -> buffer copy writes, read
 // once per game frame by gbuf_log::on_frame and shown next to that frame's G-buffer draws: reads whose last committed
-// copy had not finished (waited for), reads while a newer copy was recorded but not committed (the game then gets the
-// older one), and the texels that are not zero in a 16-bit unorm readback (the game's 512x512 R16Unorm one).
+// copy had not finished (waited for), and reads while a newer copy was recorded but not committed (the game then gets the
+// older one).
 namespace cpu_reads {
 std::atomic<uint32_t> g_reads{0}, g_early{0}, g_newer{0};
-std::atomic<uint32_t> g_r16_nz{0xFFFFFFFFu};  // last R16Unorm readback read this frame (~0u = none)
 }  // namespace cpu_reads
 
 // What the game's culling kernel leaves in its buffers, frame by frame (0.4.52, Death Stranding: a fixed group of
@@ -877,11 +876,11 @@ inline bool window_at(uint64_t f) {
 }
 inline bool window_now() { return window_at(g_present_count.load(std::memory_order_relaxed)); }
 inline void note_host_ptr(uint64_t dev_addr) {
-    if (!dev_addr) return;
+    if (!g_perf_diag || !dev_addr) return;
     std::lock_guard l(g_mtx);
     if (g_host_ptrs.size() < 200000) g_host_ptrs.insert(dev_addr);
 }
-// After each dispatch of any kernel (hash = first 8 bytes of its hash).
+// After each dispatch of any kernel, with performance diagnostics (hash = first 8 bytes of its hash).
 inline void note_dispatch(uint64_t hash, const void* cb, uint64_t ab, uint64_t gx, uint64_t gy, uint64_t gz) {
     if (hash != kKernelHash || !cb) return;
     const uint64_t f = g_present_count.load(std::memory_order_relaxed);

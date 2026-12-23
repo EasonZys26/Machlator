@@ -316,6 +316,7 @@ private:
         bool min_lod = false;  // a min_lod_clamp the lowering does not translate: the caller fails the translation
     };
     bool min_lod_logged = false;  // a min_lod_clamp of this shader was ignored and logged (sample_lod)
+    bool run_time_offset_logged = false;  // a sample of this shader has an offset that is no constant (sample_lod)
 
     struct PendingPhi {
         size_t op_start = 0;
@@ -1008,6 +1009,10 @@ private:
     uint32_t sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal);
     bool waterfall_bf(const AirInst& bf);
     uint32_t glsl1(const AirInst& inst, uint32_t ext_op, uint32_t a);
+    void lower_derivative(const AirInst& inst, uint16_t op);
+    uint32_t atomic_int_bits(uint32_t air_type) const;
+    bool use_int64_atomics(bool threadgroup, const std::string& what);
+    bool atomic_minmax64(const AirInst& inst, const std::string& cname, const std::string& opn, bool is_signed);
     bool call_ray_query(const AirInst& inst, const std::string& cname);
     bool call_fabs(const AirInst& inst, const std::string& cname);
     bool call_fast_floor(const AirInst& inst, const std::string& cname);

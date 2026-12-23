@@ -344,18 +344,16 @@ void enc_draw_primitives_impl(
     if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
         draw_bounds_check(enc, prim, vstart, vcount, inst_count, base_inst, nullptr, 0, false, 0, nullptr, 0);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
     {
         RecGuard rg(enc->rec);
         if (ready) {
             bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         }
-        // The raster state goes first: it binds the encoder's pipeline when one is pending (the first draw after
-        // setRenderPipelineState:) or the raster owner changed, and that bind must not come after the point / line
-        // variant PrimitiveClassScope binds. Until 2026-12-21 it did, here and in the three draws below (not in the
-        // indirect command buffer's): such a draw ran with the triangle pipeline and a point / line topology.
-        apply_raster_state_locked(enc);
-        PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-        if (!prim_class.ok) return;
+        if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+        apply_raster_state_locked(enc, by_class);
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) {
             frame_probe::dp_note_data(enc, VK_NULL_HANDLE, 0, false, 0, static_cast<int64_t>(vstart));
@@ -380,7 +378,8 @@ void enc_draw_primitives_impl(
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
         g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
             1, std::memory_order_relaxed);
-        uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t sdc = g_swap_draw_log_count.load(std::memory_order_relaxed) >= 5
+                                 ? 6 : g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
             auto* fsf = enc->active_pso ? enc->active_pso->fragment_fn : nullptr;
@@ -632,15 +631,16 @@ void enc_draw_indexed_impl(
         draw_bounds_check(enc, prim, 0, idx_count, inst_count, base_inst, idx_buf, idx_off,
                           vk_it == VK_INDEX_TYPE_UINT16, base_vertex, nullptr, 0);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
     {
         RecGuard rg(enc->rec);
         if (ready) {
             bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         }
-        const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
-        apply_raster_state_locked(enc);  // before the scope: see enc_draw_primitives_impl
-        PrimitiveClassScope prim_class(enc, prim, no_raster);
-        if (!prim_class.ok) return;
+        if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+        apply_raster_state_locked(enc, by_class);
         bind_index_buffer_locked(enc, idx_buf->vk_buf.buffer, idx_off, vk_it);
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) {
@@ -680,7 +680,8 @@ void enc_draw_indexed_impl(
         g_swap_draw_count.fetch_add(1, std::memory_order_relaxed);
         g_swap_depth_state[((enc->raster.ds.depth_cmp & 7) << 1) | (enc->raster.ds.depth_write ? 1 : 0)].fetch_add(
             1, std::memory_order_relaxed);
-        uint64_t sdc = g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t sdc = g_swap_draw_log_count.load(std::memory_order_relaxed) >= 5
+                                 ? 6 : g_swap_draw_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sdc <= 5) {
             auto* vsf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
             auto* fsf = enc->active_pso ? enc->active_pso->fragment_fn : nullptr;
@@ -770,13 +771,15 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     if (g_draw_bounds_check.load(std::memory_order_relaxed)) {
         draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, nullptr, 0, false, 0, ibuf, ioff);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
     RecGuard rg(enc->rec);
     if (ready) {
         bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
     }
-    apply_raster_state_locked(enc);  // before the scope: see enc_draw_primitives_impl
-    PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-    if (!prim_class.ok) return;
+    if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+    apply_raster_state_locked(enc, by_class);
     bind_vertex_buffers_locked(enc);
     if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "drawIndirect", 0);
     if (skip_empty_indirect()) {
@@ -812,13 +815,15 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
         draw_bounds_check(enc, prim, 0, UINT64_MAX, UINT64_MAX, 0, ibuf, ioff, vk_it == VK_INDEX_TYPE_UINT16, 0,
                           indbuf, indoff);
     }
+    const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
     RecGuard rg(enc->rec);
     if (ready) {
         bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
     }
-    apply_raster_state_locked(enc);  // before the scope: see enc_draw_primitives_impl
-    PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
-    if (!prim_class.ok) return;
+    if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+    apply_raster_state_locked(enc, by_class);
     bind_index_buffer_locked(enc, ibuf->vk_buf.buffer, ioff, vk_it);
     bind_vertex_buffers_locked(enc);
     if (enc->dp_pass) {
@@ -1004,12 +1009,13 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
             while (j < s.size() && s[j].offset == s[i].offset) ++j;
             const uint64_t off = s[i].offset;
             if (off + 8 <= b->vk_buf.size && (off & 3) == 0) {
-                // Read back at completion (diagnostics): at most 4096 slots a command buffer.
+                // Read back at completion (diagnostics): at most 4096 slots a command buffer. Neighbours in the same
+                // buffer share one reference (vis_check_on_complete).
                 if (enc->cmd_buf) {
                     auto*& vc = enc->cmd_buf->vis_check;
                     if (!vc) vc = new std::vector<std::pair<MlrMTLBuffer*, uint64_t>>();
                     if (vc->size() < 4096) {
-                        objc::retain_object(b);
+                        if (vc->empty() || vc->back().first != b) objc::retain_object(b);
                         vc->push_back({b, off});
                     }
                 }
@@ -1084,7 +1090,8 @@ void vis_check_on_complete(MlrMTLCommandBuffer* cb, bool read) {
     if (!vc) return;
     cb->vis_check = nullptr;
     uint64_t zero = 0, nonzero = 0, unmapped = 0;
-    for (const auto& [b, off] : *vc) {
+    for (size_t i = 0; i < vc->size(); ++i) {
+        const auto& [b, off] = (*vc)[i];
         if (read) {
             const auto* base = static_cast<const uint8_t*>(b->vk_buf.mapped);
             if (!base) {
@@ -1095,7 +1102,7 @@ void vis_check_on_complete(MlrMTLCommandBuffer* cb, bool read) {
                 ++(v ? nonzero : zero);
             }
         }
-        objc::release_object(b);
+        if (i + 1 == vc->size() || (*vc)[i + 1].first != b) objc::release_object(b);
     }
     delete vc;
     vis_stats::read_zero.fetch_add(zero, std::memory_order_relaxed);
@@ -2008,7 +2015,7 @@ void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
     if (enc->active_pso) {
-        cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
+        if (g_perf_diag) cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
     }
     if (rbt) rbt_dispatch(enc, gx, gy, gz, tg, "ran");
     if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {
@@ -2091,7 +2098,7 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     group_parts::others_locked(enc, pipe, [=](VkCommandBuffer cmd) { vkCmdDispatch(cmd, gx, gy, gz); });
     if (enc->active_pso) {
-        cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
+        if (g_perf_diag) cull_watch::note_dispatch(gbuf_log::fn_hash8(enc->active_pso->fn), enc->cmd_buf, enc->cs_args.buffers[16], gx, gy, gz);
     }
     if (rbt) rbt_dispatch(enc, threads.width, threads.height, threads.depth, tg, "threads ran (groups = threads)");
     if (rb_trace::g_any_level_kernel.load(std::memory_order_relaxed) && enc->active_pso) {

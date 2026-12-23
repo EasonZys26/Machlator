@@ -517,7 +517,7 @@ bool record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView swap_view, 
     ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
     ib.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    if (ib.newLayout == VK_IMAGE_LAYOUT_UNDEFINED) ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (ib.newLayout == VK_IMAGE_LAYOUT_UNDEFINED) ib.newLayout = tex_home_layout(src);
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
                          0, nullptr, 1, &ib);
     src->vk_img.current_layout = ib.newLayout;
@@ -682,7 +682,8 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     back.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, std::max(1u, src->vk_img.mip_levels), 0,
                              std::max(1u, src->vk_img.array_layers)};
     back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    back.newLayout = src_home;
+    // A drawable shown before anything was drawn into it: no image can go back to UNDEFINED.
+    back.newLayout = src_home == VK_IMAGE_LAYOUT_UNDEFINED ? tex_home_layout(src) : src_home;
     back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     back.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -691,7 +692,7 @@ void record_composite_into(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, uint32_t
     vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
                          nullptr, 2, both);
-    src->vk_img.current_layout = src_home;
+    src->vk_img.current_layout = back.newLayout;
 }
 
 void record_drawable_composite(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d) MLR_REQUIRES(g_vk_cmd_mtx) {

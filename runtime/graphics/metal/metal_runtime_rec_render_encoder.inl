@@ -436,8 +436,10 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
         ib.srcOffsets[1] = {static_cast<int32_t>(sw), static_cast<int32_t>(sh), 1};
         ib.dstSubresource = {daspect, r.dst_mip, r.dst_layer, 1};
         ib.dstOffsets[1] = {static_cast<int32_t>(dw), static_cast<int32_t>(dh), 1};
+        // A format that is not filtered (integers, 32-bit floats on many devices) may only be blitted with NEAREST.
+        const bool linear = vk_format_features(si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         vkCmdBlitImage(cmd, si.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       1, &ib, VK_FILTER_LINEAR);
+                       1, &ib, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     {
         ScopedBarrierBatch both(cmd);
@@ -449,6 +451,7 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     set_layout(si, src_home);
     set_layout(di, dst_home);
     fsr_note_copy_write(dst);
+    tex_level0_written(dst, 0, 0);
     const uint64_t n = g_copies.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4 || (n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "MSAA resolve #%llu: color[%u] id=0x%llx %s %ux%u (%llu samples asked) level %u -> resolve texture "
@@ -639,6 +642,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         } else {
             fsr_note_image_write(tex);
         }
+        tex_level0_written(tex, a->level, a->slice);
     }
     MlrMTLRenderPassColorAttachment* da =
         (rpd->depth_attachment && rpd->depth_attachment->texture) ? rpd->depth_attachment : nullptr;
@@ -1348,6 +1352,7 @@ void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipeline
             vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, target_pipe);
             hot_add(kHotPipeBinds);
             enc->pipe_pending = false;
+            enc->sent_class_pipeline = VK_NULL_HANDLE;
         }
     }
 }
@@ -1524,7 +1529,11 @@ void enc_set_vertex_stride(MlrMTLRenderCommandEncoder* enc, uint64_t stride, uin
 // - legacy_record_paths: all of it on any change, as up to 0.1.224.
 // A sub-encoder's secondary command buffer starts with no state at all (raster_owner == nullptr): its first draw sends
 // everything.
-void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+// `by_class`: the variant of the encoder's pipeline this draw needs for its points or lines (class_pipeline), null for the
+// pipeline itself. A run of such draws binds it once, and the first other draw after them binds the encoder's own again.
+void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_class = VK_NULL_HANDLE)
+    MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    const VkPipeline want = by_class != VK_NULL_HANDLE ? by_class : enc->bound_pipeline;
     EncoderRasterState& r = enc->raster;
     VkCommandBuffer cmd = enc->rec->cmd;
     if (__builtin_expect(trail::g_on, 0)) trail::before_draw_locked(enc);  // every draw comes by here
@@ -1536,8 +1545,8 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         enc->vb_cache_valid = false;
         enc->ib_cache_valid = false;
         enc->dyn_valid = false;
-        if (enc->bound_pipeline != VK_NULL_HANDLE) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, enc->bound_pipeline);
+        if (want != VK_NULL_HANDLE) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
             hot_add(kHotPipeBinds);
         }
         vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
@@ -1546,9 +1555,9 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         enc->pipe_pending = enc->vp_pending = enc->sc_pending = false;
     } else {
         // R5: what the setters left for this draw. Flushed in either mode, so a mode switch leaves nothing behind.
-        if (enc->pipe_pending) {
-            if (enc->bound_pipeline != VK_NULL_HANDLE) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, enc->bound_pipeline);
+        if (enc->pipe_pending || enc->sent_class_pipeline != by_class) {
+            if (want != VK_NULL_HANDLE) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
                 hot_add(kHotPipeBinds);
             }
             enc->pipe_pending = false;
@@ -1564,6 +1573,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
             enc->sc_pending = false;
         }
     }
+    enc->sent_class_pipeline = by_class;
     enc->rec->raster_owner = enc;
     // Variable rate shading test: the pass's rate, once per encoder and again whenever another encoder or an internal pass
     // recorded into rec->cmd since (every game pipeline takes it as dynamic state, GfxFixedState).

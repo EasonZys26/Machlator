@@ -317,6 +317,11 @@ bool rbuf_views();
 constexpr uint32_t kR64Binding = 11;
 void set_image_atomic64(bool on);
 bool image_atomic64();
+// 64-bit atomics on buffers (2026-12-23): Metal's atomic_max / atomic_min of a device atomic_ulong. On when the device has
+// shaderBufferInt64Atomics; off: shaders with them fail the translation, a cache variant of its own (_q131072). Set
+// before the first shader.
+void set_buffer_atomic64(bool on);
+bool buffer_atomic64();
 // Translations since start that read buffers through views: shaders eligible (vertex / fragment without device
 // writes), shaders with at least one such load, and the loads.
 void note_rbuf_translation(uint32_t loads);

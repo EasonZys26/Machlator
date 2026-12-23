@@ -158,12 +158,13 @@ void pace_next_drawable() {
     const uint32_t limit = g_fps_limit.load(std::memory_order_relaxed);
     const int64_t now0 = mono_now_ns();
     // Two drawables per game frame: the game's MetalFX frame interpolation (seen in this layer) or its FSR 3 frame
-    // generation (asked from the runner, only when a limit needs it).
+    // generation (asked from the runner, only when a limit needs it). Up to 0.5.82 the thermal guard alone did not count as
+    // one: its 30 fps were then 30 drawables, i.e. 15 frames of the game.
     const bool mtlfx_fg = game_fg::active(now0);
-    const bool fsr3_fg = limit != 0 && !mtlfx_fg && external_fg::active(now0);
-    const bool fg = mtlfx_fg || fsr3_fg;
     const int64_t eco_period = std::max<int64_t>(mtlfx_fg ? fg_eco::game_period_ns(now0) : 0,
                                                  thermal_guard::game_period_ns(now0));
+    const bool fsr3_fg = (limit != 0 || eco_period != 0) && !mtlfx_fg && external_fg::active(now0);
+    const bool fg = mtlfx_fg || fsr3_fg;
     int64_t sleep_ns = 0;
     {
         std::lock_guard lock(s_mtx);
@@ -212,7 +213,13 @@ void pace_next_drawable() {
         // The game's own frame generation takes two drawables per game frame: the limit is about game frames.
         // Whole refreshes of the panel where the limit is nearly that: a game paced by its display link runs at the
         // panel's beat (60 fps = 2 x 8.279 ms), and a limit of 16.667 ms next to it loses a tick again and again.
-        const int64_t panel = frameworks::panel_refresh_period_ns();
+        int64_t panel = frameworks::panel_refresh_period_ns();
+        if (panel == 0) {
+            // Nothing watches the panel's beat (a game without a display link): what the swapchain reports, unless it is far
+            // from the display's mode.
+            const int64_t mode = framegen::display_period_ns(), seen = g_vk->refresh_cycle_ns();
+            if (seen > 0 && std::llabs(seen - mode) * 33 < mode) panel = seen;
+        }
         const int64_t period = frameworks::vsync::limit_period(game_period / (fg ? 2 : 1), panel);
         g_paced_period_ns.store(period, std::memory_order_relaxed);
         if (by_timer) {
@@ -270,6 +277,10 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
     g_stat_next_drawable.fetch_add(1, std::memory_order_relaxed);
     pace_next_drawable();
     VkSemaphore acq_sem = acquire_semaphore(g_vk->device());  // reused or new (R6)
+    if (acq_sem == VK_NULL_HANDLE) {  // no memory: an acquire needs one
+        g_stat_next_drawable_failed.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
     uint32_t img_idx = 0;
     VkResult acq_res = VK_SUCCESS;
     const int64_t acq_t0 = mono_now_ns();

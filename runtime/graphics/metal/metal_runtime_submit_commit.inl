@@ -250,6 +250,15 @@ void cb_commit_now(MlrMTLCommandBuffer* cb) {
     cb->commit_tid = static_cast<int32_t>(gettid());
     machlator::darwin::placement::note_commit();
     cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
+    if (MlrCAMetalDrawable* d = cb->pending_present; d && __atomic_exchange_n(&d->claimed, true, __ATOMIC_ACQ_REL)) {
+        // Another command buffer has shown this drawable: its swapchain image is not ours any more.
+        cb->pending_present = nullptr;
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+            MLR_LOGW(kTag, "presentDrawable: drawable %llu is presented by a second command buffer: shown once",
+                     static_cast<unsigned long long>(d->drawable_id));
+        }
+    }
     cb->presents = cb->pending_present != nullptr;
     PendingPresent pp;
     // Frame generation: what the engine plans for this frame and a swapchain image per generated frame. Before the
@@ -398,14 +407,14 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
         bar.image = ptex->vk_img.image;
         bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         bar.dstAccessMask = 0;
-        VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        // Where the submission waits for the acquired image (cb_submit_locked).
+        const VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         if (ptex->vk_img.current_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
             // Rendered by an earlier command buffer: keep the contents (no UNDEFINED transition) and
             // make this submission's semaphore signal wait for those color writes.
             bar.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
             bar.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
             bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
             present_sync = "cross-cmdbuf";
         } else {
             // Nothing ever rendered into this drawable: only a layout transition is needed.

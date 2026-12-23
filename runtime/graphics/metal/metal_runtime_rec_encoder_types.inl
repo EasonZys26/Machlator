@@ -92,6 +92,8 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLRenderCommandEncoder* parallel_root = nullptr;  // root encoder when parallel_child == true
     MlrMTLRenderPipelineState* active_pso = nullptr;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
+    // The point / line variant of it that rec->cmd holds instead since the last draw (apply_raster_state_locked).
+    VkPipeline sent_class_pipeline = VK_NULL_HANDLE;
     VkFramebuffer active_fb = VK_NULL_HANDLE;
     // Framebuffer fetch (active_sig.fetch): set kFetchSet with the pass's color attachments as input attachments,
     // owned by the framebuffer cache entry (fetch_set_for_fb). Bound before each draw of a fetch pipeline.

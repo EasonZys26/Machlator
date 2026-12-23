@@ -216,6 +216,13 @@ AirLowering::SampleLod AirLowering::sample_lod(const AirInst& in, const std::str
             mask |= 0x8;  // ConstOffset
             words.push_back(get_val(in.args[offset_arg]));
         } else {
+            // Vulkan takes an offset known only at run time in gathers alone (without maintenance8). Drivers may still do
+            // what is meant, so the shader is kept.
+            if (!run_time_offset_logged) {
+                run_time_offset_logged = true;
+                MLR_LOGW("AIR2SPV", "%s: %s with an offset known only at run time: the driver need not take it", fn.name.c_str(),
+                         callee.c_str());
+            }
             spv.add_capability(25 /* ImageGatherExtended */);
             mask |= 0x10;  // Offset
             words.push_back(get_val(in.args[offset_arg]));
@@ -293,10 +300,14 @@ void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
     uint32_t out = c_v4f;
     if (ret_st != t_v4f32 && inst.explicit_type < mod.types.size()) {
         const auto& t = mod.types[inst.explicit_type];
-        out = spv.alloc_id();
-        const bool half = t.kind == AirType::Vector && !t.elems.empty() && t.elems[0] < mod.types.size() &&
-                          mod.types[t.elems[0]].kind == AirType::Half;
-        spv.emit_op(half ? 115 /* OpFConvert */ : 124 /* OpBitcast */, {ret_st, out, c_v4f});
+        const AirType* e = t.kind == AirType::Vector && !t.elems.empty() && t.elems[0] < mod.types.size() ? &mod.types[t.elems[0]]
+                                                                                                             : nullptr;
+        if (e && e->kind == AirType::Int) {
+            out = int_texel(ret_st, e->bits, c_v4f);
+        } else {
+            out = spv.alloc_id();
+            spv.emit_op(e && e->kind == AirType::Half ? 115 /* OpFConvert */ : 124 /* OpBitcast */, {ret_st, out, c_v4f});
+        }
     }
     mod.values[inst.val_idx].spv_id = out;
     mod.values[inst.val_idx].spv_type = ret_st;
@@ -354,7 +365,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
     nonuniform(tex_obj, tid32);
     uint32_t col = spv.alloc_id();
     if (is_rw_3d) {
-        uint32_t xyz = get_val(inst.args[1]);
+        uint32_t xyz = texel_coord(inst.args[1]);
         if (is_sint3 || is_uint3) {
             uint32_t icol = spv.alloc_id();
             uint32_t iv_t = spv.type_vector(is_sint3 ? t_i32 : t_u32, 4);
@@ -364,7 +375,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
             spv.emit_op(98 /* OpImageRead */, {t_v4f32, col, tex_obj, xyz});
         }
     } else if (is_read) {
-        uint32_t xyz = get_val(inst.args[1]);
+        uint32_t xyz = texel_coord(inst.args[1]);
         uint32_t lod = spv.const_u32(0);
         if (inst.args.size() > 2) {
             uint32_t lt = mod.values[inst.args[2]].type_id;
@@ -449,8 +460,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
                         spv.emit_op(115 /* OpFConvert */, {m_spv, m_val, col});
                     } else if (mt.kind == AirType::Vector && !mt.elems.empty() && mt.elems[0] < mod.types.size() &&
                                mod.types[mt.elems[0]].kind == AirType::Int) {
-                        m_val = spv.alloc_id();
-                        spv.emit_op(124 /* OpBitcast */, {m_spv, m_val, col});
+                        m_val = int_texel(m_spv, mod.types[mt.elems[0]].bits, col);
                     } else {
                         m_val = spv.const_null(m_spv);
                     }
@@ -500,7 +510,19 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
     SampleLod dref_lod;
     dref_lod.opcode = 88;
     dref_lod.ops = {0x2 /* Lod */, spv.const_f32(0.0f)};
-    if (ri + 5 < inst.args.size()) {
+    if (cname.rfind(is_arr ? "air.sample_compare_depth_2d_array_grad" : "air.sample_compare_depth_2d_grad", 0) == 0) {
+        // The gradients follow the reference, then what the colour form has: float min_lod, i1, int2 offset, i32.
+        if (ri + 2 >= inst.args.size() || kind_of(inst.args[ri + 1]) != static_cast<int>(AirType::Vector) ||
+            kind_of(inst.args[ri + 2]) != static_cast<int>(AirType::Vector)) {
+            fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+            return true;
+        }
+        size_t next = ri + 3;
+        const bool min_lod = next < inst.args.size() && kind_of(inst.args[next]) == static_cast<int>(AirType::Float);
+        if (min_lod) ++next;
+        dref_lod = sample_lod(inst, cname, ~0u, ~0u, static_cast<uint32_t>(ri + 1), static_cast<uint32_t>(next + 1),
+                              min_lod ? static_cast<uint32_t>(ri + 3) : ~0u);
+    } else if (ri + 5 < inst.args.size()) {
         dref_lod = sample_lod(inst, cname, static_cast<uint32_t>(ri + 3), static_cast<uint32_t>(ri + 4), ~0u,
                               static_cast<uint32_t>(ri + 2), static_cast<uint32_t>(ri + 5));
     }
@@ -1332,10 +1354,7 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
         spv.emit_op(op, {want_t, cv, color});
         color = cv;
     }
-    if (!is_3d || (mod.values[inst.args[1]].spv_type ? mod.values[inst.args[1]].spv_type
-                                                      : map_type(mod.values[inst.args[1]].type_id)) == t_v3u32) {
-        xyz = write_coord(xyz);
-    }
+    xyz = write_coord(xyz);
     spv.emit_op(99 /* OpImageWrite */, {img, xyz, color});
     return true;
 }

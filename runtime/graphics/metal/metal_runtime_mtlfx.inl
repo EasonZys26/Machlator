@@ -60,6 +60,8 @@ struct MlrMTLFXScaler : objc::ObjcObject {
     uint32_t sg_hist_w = 0, sg_hist_h = 0, sg_in_w = 0, sg_in_h = 0, sg_out_w = 0, sg_out_h = 0;
     uint32_t sg_hist_cur = 0;
     bool sg_hist_valid = false;
+    // Images that could not be made (no memory) are asked for again after this time, not at every frame.
+    int64_t sg_retry_ns = 0, fsr3_retry_ns = 0;
     // FSR 3.1 (mtlfx::fsr3): its images and the values it carries from frame to frame, made on its first encode.
     mtlfx::fsr3::State* fsr3 = nullptr;
 };
@@ -407,6 +409,8 @@ bool ensure_pipeline() {
     return true;
 }
 
+constexpr int64_t kRetryNs = 5'000'000'000;  // MlrMTLFXScaler::sg_retry_ns, fsr3_retry_ns
+
 namespace sgsr2 {
 void retire(vk::VkAllocatedImage& img, VkImageView& view);
 void sweep();
@@ -421,6 +425,7 @@ bool ensure_history(MlrMTLFXScaler* s, uint32_t w, uint32_t h) {
         MLR_LOGI(kTag, "MTLFX: output size changed %ux%u -> %ux%u; previous history images retired", s->hist_w,
                  s->hist_h, w, h);
         for (int i = 0; i < 2; ++i) sgsr2::retire(s->hist[i], s->hist_view[i]);
+        s->hist_w = s->hist_h = 0;  // what fails below must not pass for the old size's
     }
     const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -795,7 +800,12 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
             uint32_t cw, uint32_t ch, uint32_t out_w, uint32_t out_h) {
     if (!ensure()) return false;
     sweep();
-    if (!ensure_images(s, cw, ch, out_w, out_h, !direct_out)) return false;
+    if (s->sg_retry_ns != 0 && mono_now_ns() < s->sg_retry_ns) return false;
+    s->sg_retry_ns = 0;
+    if (!ensure_images(s, cw, ch, out_w, out_h, !direct_out)) {
+        s->sg_retry_ns = mono_now_ns() + kRetryNs;
+        return false;
+    }
     const bool use_depth = depth && depth->array_view != VK_NULL_HANDLE && depth->width > 0 && depth->height > 0;
     const bool reset = s->reset || !s->sg_hist_valid;
 
@@ -1443,6 +1453,8 @@ State* ensure_state(MlrMTLFXScaler* s, uint32_t rw, uint32_t rh, uint32_t uw, ui
         g_retired.push_back({s->fsr3, g_epoch.load(std::memory_order_relaxed)});
         s->fsr3 = nullptr;
     }
+    if (s->fsr3_retry_ns != 0 && mono_now_ns() < s->fsr3_retry_ns) return nullptr;
+    s->fsr3_retry_ns = 0;
     State* st = new State();
     st->rw = rw;
     st->rh = rh;
@@ -1488,8 +1500,10 @@ State* ensure_state(MlrMTLFXScaler* s, uint32_t rw, uint32_t rh, uint32_t uw, ui
     array_of(st->frame_info, VK_FORMAT_R32G32B32A32_SFLOAT, st->frame_info_array);
     if (!ok) {
         MLR_LOGE(kTag, "MTLFX FSR 3: images for %ux%u -> %ux%u not made; the temporal scaler stays ours", rw, rh, uw, uh);
-        std::lock_guard lock(g_rmtx);
-        g_retired.push_back({st, g_epoch.load(std::memory_order_relaxed)});
+        // No command buffer names it. Until 0.5.82 it waited eight encodes like a used one, while each of them made another:
+        // up to eight sets of images on a device that had no memory for one.
+        release_state(st);
+        s->fsr3_retry_ns = mono_now_ns() + kRetryNs;
         return nullptr;
     }
     MLR_LOGI(kTag, "MTLFX FSR 3: images for render %ux%u, output %ux%u (SPD %ux%u, %u mips)", rw, rh, uw, uh, hw, hh,
@@ -1801,13 +1815,27 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
 }
 
 // The scaler goes (its last reference was released): its images wait for the command buffers that may still name them.
-void retire_state(State* st) {
-    if (!st) return;
-    std::lock_guard lock(g_rmtx);
-    g_retired.push_back({st, g_epoch.load(std::memory_order_relaxed)});
-}
-
 }  // namespace fsr3
+
+// The scaler goes: all its images to the deferred release, which waits for the command buffers that may name them, also
+// those not committed yet (until 0.4.16 FSR 3.1's stayed behind with every scaler released, until 0.5.82 the others).
+void release_images(MlrMTLFXScaler* s) {
+    const auto give = [](vk::VkAllocatedImage& img, VkImageView& view) {
+        if (img.image == VK_NULL_HANDLE) return;
+        sgsr2::Retired r{img, view, 0};
+        sgsr2::release_now(r);
+        img = {};
+        view = VK_NULL_HANDLE;
+    };
+    for (int i = 0; i < 2; ++i) {
+        give(s->hist[i], s->hist_view[i]);
+        give(s->sg_hist[i], s->sg_hist_view[i]);
+    }
+    give(s->sg_mdc, s->sg_mdc_view);
+    give(s->sg_luma, s->sg_luma_view);
+    give(s->sg_out, s->sg_out_view);
+    if (s->fsr3) fsr3::release_state(std::exchange(s->fsr3, nullptr));
+}
 
 // --- Vela FSR 4: the fifth implementation (kImplVela4) ------------------------------------------------------------
 // The game's colour / depth / motion go straight to Vela's FSR 4.1.1 provider (vela_fsr4.hpp), which records its

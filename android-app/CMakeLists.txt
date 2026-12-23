@@ -4,12 +4,14 @@ project(machlator LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime")
+set(RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../runtime")
 
 # CPU baseline of every library below, the same as ARCH_FLAGS in tools/build_apk.py (docs/runtime-audit.md, 3.8): LSE
 # atomics (ldadd / cas / swp) and LDAPR inline instead of the NDK's ARMv8.0 outline helpers (__aarch64_ldadd8_acq_rel
 # ...). The game binary itself needs ARMv8.5. add_compile_options reaches C, C++ and asm of the targets declared after it.
-add_compile_options(-march=armv8.2-a+lse+rcpc)
+# -fno-emulated-tls: real ELF thread-locals (Android 10+; minSdk is 31). The NDK's default is a call of
+# __emutls_get_address for each access, and that one allocates with malloc.
+add_compile_options(-march=armv8.2-a+lse+rcpc -fno-emulated-tls -gline-tables-only -fno-omit-frame-pointer)
 
 # The source lists of the add_library() calls and of target_sources(machlator ...) below are the single description of
 # what goes into the native libraries: tools/build_apk.py (the build that produces every APK) reads them from this
@@ -162,10 +164,27 @@ target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")
 target_compile_options(machlator PRIVATE -fno-semantic-interposition)
 # Lock discipline checked at build time (runtime/core/thread_annotations.hpp).
 target_compile_options(machlator PRIVATE -Wthread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
+target_compile_options(machlator PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+# As in tools/build_apk.py: the version the log starts with, and the translator's number, which empties the shader cache
+# when the translator changes (tools/translator_id.py).
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/main/AndroidManifest.xml" MLR_MANIFEST)
+string(REGEX MATCH "android:versionName=\"([^\"]*)\"" MLR_VERSION_MATCH "${MLR_MANIFEST}")
+set_source_files_properties("${RUNTIME_DIR}/game/game_runner.cpp" PROPERTIES
+    COMPILE_DEFINITIONS "MLR_BUILD_VERSION_RAW=${CMAKE_MATCH_1}")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/translator_id.py"
+    OUTPUT_VARIABLE MLR_TRANSLATOR_ID OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set_source_files_properties("${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp" PROPERTIES
+    COMPILE_DEFINITIONS "MLR_TRANSLATOR_ID=0x${MLR_TRANSLATOR_ID}ULL")
+file(GLOB MLR_TRANSLATOR_FILES CONFIGURE_DEPENDS "${RUNTIME_DIR}/graphics/metal/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MLR_TRANSLATOR_FILES})
 # No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).
 target_link_libraries(machlator PRIVATE android dl aaudio mediandk log)
 # The runtime's own malloc calls pass the heap check first (runtime/core/heap_guard.cpp); as in tools/build_apk.py.
 target_link_options(machlator PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free -Wl,--wrap=posix_memalign -Wl,--wrap=malloc_usable_size -Wl,--wrap=getline)
+# Its calls of its own exported functions go straight to them, not through a symbol search by name at load and the PLT: no
+# other library defines or replaces them.
+target_link_options(machlator PRIVATE -Wl,-Bsymbolic-functions)
 
 # Custom Vulkan driver hook (see docs/custom_drivers.md): -z global, no libc++.
 add_library(mlr_vkhook SHARED "${RUNTIME_DIR}/graphics/vulkan/vk_driver_hook.cpp")
@@ -252,4 +271,5 @@ target_link_libraries(mlr_sqlite3 PRIVATE dl log m)
 # The Steam host (SteamHostService.kt, process ":steam"): signs Valve's Android Steam client - downloaded by the player
 # from Valve's server, never in the APK - in with the launcher's session. Android side only: no runtime code, no game.
 add_library(mlr_steamhost SHARED "src/main/cpp/steam_host/steam_host.cpp")
+target_compile_options(mlr_steamhost PRIVATE -fvisibility=hidden)
 target_link_libraries(mlr_steamhost PRIVATE dl log)

@@ -443,7 +443,9 @@ extern "C" int darwin_sysctl(
         *darwin_errno_ptr() = kDarwinEINVAL;
         return -1;
     }
-    MLR_LOGI(kTag, "sysctl([%d, %d], namelen=%u)", name[0], name[1], namelen);
+    char key[48];
+    std::snprintf(key, sizeof(key), "sysctl:%d.%d.%u", name[0], name[1], namelen);
+    if (log_first_time(key)) MLR_LOGI(kTag, "sysctl([%d, %d], namelen=%u) (logged once per name)", name[0], name[1], namelen);
     if (name[0] == kCtlKern) {
         if (name[1] == kKernOsrelease) return write_sysctl_str(oldp, oldlenp, "24.5.0");
         if (name[1] == kKernHostname) return write_sysctl_str(oldp, oldlenp, "machlator");
@@ -562,21 +564,20 @@ extern "C" int darwin_NSGetExecutablePath(char* buf, uint32_t* bufsize) {
 // _NSGetArgc / _NSGetArgv / _NSGetEnviron (crt_externs.h): pointers to the program's argument count, argument vector
 // and environment. A game may read them before main() runs (Palworld, UE 5, from a static initializer: log
 // 20261206_122521, where the unresolved stub's return value was dereferenced and the game fell at address 0), so the
-// runner sets them before the static initializers (darwin_set_program_args).
+// runner sets them before the static initializers (darwin_set_program_args). The environment is the one getenv, setenv and
+// `_environ` work on (up to 0.5.83 an empty list: Java's System.getenv() walks it).
 namespace {
 int g_ns_argc = 0;
 char* g_ns_no_args[] = {nullptr};
 char** g_ns_argv = g_ns_no_args;
-char** g_ns_environ = g_ns_no_args;
 }  // namespace
-extern "C" void darwin_set_program_args(int argc, char** argv, char** envp) {
+extern "C" void darwin_set_program_args(int argc, char** argv) {
     g_ns_argc = argc;
     g_ns_argv = argv ? argv : g_ns_no_args;
-    g_ns_environ = envp ? envp : g_ns_no_args;
 }
 extern "C" int* darwin_NSGetArgc() { return &g_ns_argc; }
 extern "C" char*** darwin_NSGetArgv() { return &g_ns_argv; }
-extern "C" char*** darwin_NSGetEnviron() { return &g_ns_environ; }
+extern "C" char*** darwin_NSGetEnviron() { return &environ; }
 
 // libSystem's _availability_version_check(count, versions[]): what `@available(macOS N, *)` asks. compiler-rt's
 // __isPlatformVersionAtLeast, linked into the game, looks it up with dlsym at the first check; without it, it falls

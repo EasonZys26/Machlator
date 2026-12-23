@@ -737,7 +737,13 @@ bool AirLowering::plan_control_flow() {
         bb_labels[0] = bb0_lbl;
         for (uint32_t b = 1; b < mod.num_bbs; ++b) bb_labels[b] = spv.alloc_id();
         dummy_exit_lbl = spv.alloc_id();
-
+    }
+    for (const auto& ins : mod.insts) {
+        if (ins.rec_code == 12 /* SWITCH */) has_switch = true;
+    }
+    // Structure in block order. Not looked for where the structurizer runs in any case: only the unstructured emission
+    // reads what this finds.
+    if (mod.num_bbs > 1 && !has_switch && !mod.has_fwd_ref) {
         std::vector<std::vector<uint32_t>> succs(mod.num_bbs);
         for (const auto& ins : mod.insts) {
             if (ins.bb_idx >= mod.num_bbs) continue;
@@ -773,6 +779,31 @@ bool AirLowering::plan_control_flow() {
         };
 
         std::vector<uint8_t> merge_claimed(mod.num_bbs + 1, 0);
+
+        // An edge to a block laid out earlier is a loop only if there is no way to its source around that block. Without
+        // that check a function whose blocks lie in another order got a loop header that does not dominate its latch.
+        for (uint32_t v = 0; v < mod.num_bbs && !shared_merge_conflict; ++v) {
+            std::vector<uint8_t> seen;
+            for (uint32_t u = v + 1; u < mod.num_bbs && !shared_merge_conflict; ++u) {
+                if (std::find(succs[u].begin(), succs[u].end(), v) == succs[u].end()) continue;
+                if (v == 0) break;  // the entry dominates every block
+                if (seen.empty()) {
+                    seen.assign(mod.num_bbs, 0);
+                    std::vector<uint32_t> work{0};
+                    seen[0] = 1;
+                    while (!work.empty()) {
+                        const uint32_t x = work.back();
+                        work.pop_back();
+                        for (uint32_t s : succs[x]) {
+                            if (s == v || seen[s]) continue;
+                            seen[s] = 1;
+                            work.push_back(s);
+                        }
+                    }
+                }
+                if (seen[u]) shared_merge_conflict = true;
+            }
+        }
 
         // Loops via backedges u -> v (v <= u). A header with backedges from two blocks has no structured form here
         // (a SPIR-V loop has one back-edge block, the continue target): the structurizer takes that function. Until
@@ -822,7 +853,7 @@ bool AirLowering::plan_control_flow() {
         }
 
         // Selection merges for forward conditional branches (never on loop latches / backedges)
-        for (uint32_t b = 0; b < mod.num_bbs; ++b) {
+        for (uint32_t b = 0; b < mod.num_bbs && !shared_merge_conflict; ++b) {
             if (succs[b].size() < 2 || loop_hdr_merge_cont[b].first != UINT32_MAX) continue;
             bool has_backedge = false;
             for (uint32_t s : succs[b]) {
@@ -876,9 +907,6 @@ bool AirLowering::plan_control_flow() {
                 }
             }
         }
-    }
-    for (const auto& ins : mod.insts) {
-        if (ins.rec_code == 12 /* SWITCH */) has_switch = true;
     }
     // Forward references: some value is used in a block laid out before its (dominating) definition block, so
     // block-order emission would read it before it exists; the structured plan emits in dominator order.

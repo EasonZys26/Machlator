@@ -1048,7 +1048,12 @@ void aq_stream_restart_worker(AudioQueueObj* q, AAudioStream* dead) {
         if (g_aq_live.count(q) == 0 || q->stream) return;
         rc = aq_open_stream_locked(q);
     }
-    if (rc == AAUDIO_OK) AAudioStream_requestStart(q->stream);
+    bool started;  // a queue stopped meanwhile starts its stream with the next AudioQueueStart
+    {
+        std::lock_guard qlock(q->mtx);
+        started = q->started;
+    }
+    if (rc == AAUDIO_OK && started) AAudioStream_requestStart(q->stream);
     MLR_LOGI(kTag, "AudioQueue #%u: AAudio stream reopened after an error: %s", q->id,
              rc == AAUDIO_OK ? "ok" : AAudio_convertResultToText(rc));
 }

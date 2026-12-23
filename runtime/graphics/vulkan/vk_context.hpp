@@ -530,6 +530,8 @@ public:
     // VK_EXT_shader_image_atomic_int64 enabled with shaderImageInt64Atomics, and R64_UINT storage images take atomics
     // (Metal ulong texture atomics through R64_UINT views, metal_shaders.hpp kR64Binding).
     bool image_atomic_int64() const { return has_image_atomic64_; }
+    // shaderBufferInt64Atomics enabled (with shaderInt64): 64-bit atomics on buffers.
+    bool buffer_atomic_int64() const { return has_buffer_atomic64_; }
     // pipelineCreationCacheControl (Vulkan 1.3): VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks the
     // pipeline cache only and returns VK_PIPELINE_COMPILE_REQUIRED instead of compiling.
     bool supports_cache_control() const { return has_cache_control_; }
@@ -728,6 +730,7 @@ private:
     bool has_exec_props_ = false;
     bool has_gpl_ = false;
     bool has_image_atomic64_ = false;
+    bool has_buffer_atomic64_ = false;
     bool has_dmabuf_export_ = false;
     bool has_memory_fd_ = false;  // VK_KHR_external_memory_fd is enabled
     bool sparse_heaps_ = false;              // see sparse_heaps()

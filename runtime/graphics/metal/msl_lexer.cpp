@@ -4,6 +4,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -53,13 +54,28 @@ bool tokenize(const std::string& src, std::vector<Token>& out, std::string& err)
         if (std::isdigit(static_cast<unsigned char>(c)) ||
             (c == '.' && i + 1 < n && std::isdigit(static_cast<unsigned char>(src[i + 1])))) {
             size_t j = i;
-            const bool hex = c == '0' && i + 1 < n && (src[i + 1] == 'x' || src[i + 1] == 'X');
+            const bool bin = c == '0' && i + 2 < n && (src[i + 1] == 'b' || src[i + 1] == 'B') && (src[i + 2] == '0' || src[i + 2] == '1');
+            const bool hex = bin || (c == '0' && i + 1 < n && (src[i + 1] == 'x' || src[i + 1] == 'X'));
             bool is_float = false;
-            if (hex) {
+            uint64_t bits = 0;
+            if (bin) {
+                for (j += 2; j < n && (src[j] == '0' || src[j] == '1'); ++j) {
+                    if (bits >> 63) return fail(line, col, "binary literal of more than 64 bits");
+                    bits = bits << 1 | static_cast<uint64_t>(src[j] - '0');
+                }
+            } else if (hex) {
                 j += 2;
                 while (j < n && std::isxdigit(static_cast<unsigned char>(src[j]))) ++j;
-                if (j < n && (src[j] == '.' || src[j] == 'p' || src[j] == 'P')) {
-                    return fail(line, col, "hexadecimal floating literals are not supported");
+                if (j < n && (src[j] == '.' || src[j] == 'p' || src[j] == 'P')) {  // 0x1.8p-2
+                    is_float = true;
+                    if (src[j] == '.') ++j;
+                    while (j < n && std::isxdigit(static_cast<unsigned char>(src[j]))) ++j;
+                    size_t k = j + 1;
+                    if (k < n && (src[k] == '+' || src[k] == '-')) ++k;
+                    if (j >= n || (src[j] != 'p' && src[j] != 'P') || k >= n || !std::isdigit(static_cast<unsigned char>(src[k]))) {
+                        return fail(line, col, "hexadecimal floating literal without an exponent");
+                    }
+                    for (j = k; j < n && std::isdigit(static_cast<unsigned char>(src[j]));) ++j;
                 }
             } else {
                 while (j < n && std::isdigit(static_cast<unsigned char>(src[j]))) ++j;
@@ -78,7 +94,12 @@ bool tokenize(const std::string& src, std::vector<Token>& out, std::string& err)
                     }
                 }
             }
-            const std::string digits = src.substr(i, j - i);
+            std::string digits = src.substr(i, j - i);
+            if (bin) {  // read below as the hexadecimal literal of the same value
+                char buf[24];
+                std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(bits));
+                digits = buf;
+            }
             std::string suffix;
             while (j < n && (std::isalnum(static_cast<unsigned char>(src[j])) || src[j] == '_')) suffix += src[j++];
             t.text = src.substr(i, j - i);

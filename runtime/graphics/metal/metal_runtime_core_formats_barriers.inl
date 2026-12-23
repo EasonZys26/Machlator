@@ -285,6 +285,19 @@ struct BarrierBatch {
     VkImageMemoryBarrier img[16];
     uint32_t n = 0;
     VkPipelineStageFlags src = 0, dst = 0;
+
+    void gather(const VkImageMemoryBarrier& bar, VkPipelineStageFlags s, VkPipelineStageFlags d) {
+        // Full: those already here go first. Until 0.5.82 the 17th was recorded at once, before the sixteen it came after.
+        if (n >= 16) {
+            vkCmdPipelineBarrier(cmd, src, dst, 0, 0, nullptr, 0, nullptr, n, img);
+            count_barrier(kBarImageLayout);
+            n = 0;
+            src = dst = 0;
+        }
+        img[n++] = bar;
+        src |= s;
+        dst |= d;
+    }
 };
 thread_local BarrierBatch* t_barrier_batch = nullptr;
 
@@ -300,14 +313,12 @@ public:
 
     // An image barrier of the caller's own, recorded with the gathered ones.
     void add(const VkImageMemoryBarrier& bar, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
-        if (done_ || b_.n >= 16) {
+        if (done_) {
             vkCmdPipelineBarrier(b_.cmd, src, dst, 0, 0, nullptr, 0, nullptr, 1, &bar);
             count_barrier(kBarImageLayout);
             return;
         }
-        b_.img[b_.n++] = bar;
-        b_.src |= src;
-        b_.dst |= dst;
+        b_.gather(bar, src, dst);
     }
 
     // Records what was gathered and `mb` (null = none) in one call; later transitions are recorded one by one again.
@@ -372,6 +383,16 @@ void cmd_transition_image(
         src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else if (old_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+        // A drawable that a render pass or a blit of this command buffer wrote, or one just acquired: the submission waits
+        // for the image at COLOR_ATTACHMENT_OUTPUT (cb_submit_locked), and only a barrier that starts there comes after it.
+        src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        // What the image held is dropped, but what still uses it has to be over: the acquire of a drawable, an upscaler's
+        // passes and copies of an earlier frame. No memory to make visible.
+        src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
     if (new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -389,10 +410,8 @@ void cmd_transition_image(
                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     }
-    if (BarrierBatch* b = t_barrier_batch; b && b->cmd == cmd && b->n < 16) {
-        b->img[b->n++] = bar;
-        b->src |= src_stage;
-        b->dst |= dst_stage;
+    if (BarrierBatch* b = t_barrier_batch; b && b->cmd == cmd) {
+        b->gather(bar, src_stage, dst_stage);
         return;
     }
     vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &bar);

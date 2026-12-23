@@ -1252,15 +1252,20 @@ namespace {
 std::mutex g_port_mtx;
 std::unordered_map<uint32_t, pthread_t> g_pthread_by_port;
 
-// `t` may be the game's handle (guest_pthread.hpp); the map holds host pthread_t values.
-uint32_t port_of(pthread_t t) {
-    if (t) {
-        t = guest_to_host(t);
-        if (!t) return 0;  // MACH_PORT_NULL: the thread is gone
+// `t` may be the game's handle (guest_pthread.hpp); the map holds host pthread_t values. The name is noted in the handle:
+// allocators and lock libraries ask for the calling thread's at every lock, and each time took g_port_mtx.
+uint32_t port_of(pthread_t asked) {
+    if (!asked) asked = pthread_self();
+    if (const uint32_t known = guest_port(asked)) return known;
+    pthread_t t = asked;
+    t = guest_to_host(t);
+    if (!t) return 0;  // MACH_PORT_NULL: the thread is gone
+    const pid_t tid = pthread_equal(t, pthread_self()) ? gettid() : pthread_gettid_np(t);
+    {
+        std::lock_guard lock(g_port_mtx);
+        g_pthread_by_port[static_cast<uint32_t>(tid)] = t;
     }
-    const pid_t tid = (t == 0 || pthread_equal(t, pthread_self())) ? gettid() : pthread_gettid_np(t);
-    std::lock_guard lock(g_port_mtx);
-    g_pthread_by_port[static_cast<uint32_t>(tid)] = t ? t : pthread_self();
+    if (tid > 0) guest_set_port(asked, static_cast<uint32_t>(tid));  // after the map has it
     return static_cast<uint32_t>(tid);
 }
 
@@ -3238,9 +3243,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         return memmem(h, hl, n, nl);
     });
     reg(sys, "_memset_pattern8", +[](void* dst, const void* pattern, size_t len) {
-        auto* d = static_cast<uint8_t*>(dst);
-        const auto* p = static_cast<const uint8_t*>(pattern);
-        for (size_t i = 0; i < len; ++i) d[i] = p[i & 7];
+        fill_pattern(dst, pattern, 8, len);
     });
     // mincore: Darwin's vector holds one char per page like Linux's (MINCORE_INCORE = 1 is the same bit).
     reg(sys, "_mincore", +[](void* addr, size_t len, char* vec) -> int {

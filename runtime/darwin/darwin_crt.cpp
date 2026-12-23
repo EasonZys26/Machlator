@@ -252,6 +252,11 @@ void darwin_os_unfair_lock_lock_with_flags(uint32_t*, uint32_t);
 bool darwin_os_unfair_lock_trylock(uint32_t*);
 void darwin_os_unfair_lock_unlock(uint32_t*);
 int darwin_os_sync_wait_on_address(void*, uint64_t, size_t, uint32_t);
+int darwin_os_sync_wait_on_address_with_timeout(void*, uint64_t, size_t, uint32_t, uint32_t, uint64_t);
+int darwin_os_sync_wait_on_address_with_deadline(void*, uint64_t, size_t, uint32_t, uint32_t, uint64_t);
+int darwin_ulock_wait(uint32_t, void*, uint64_t, uint32_t);
+int darwin_ulock_wait2(uint32_t, void*, uint64_t, uint64_t, uint64_t);
+int darwin_ulock_wake(uint32_t, void*, uint64_t);
 int darwin_os_sync_wake_by_address_any(void*, size_t, uint32_t);
 int darwin_os_sync_wake_by_address_all(void*, size_t, uint32_t);
 uint64_t darwin_game_mach_absolute_time();
@@ -2308,9 +2313,7 @@ void register_darwin_symbols(
     reg("_lldiv", +[](long long a, long long b) -> std::lldiv_t { return std::lldiv(a, b); });
     // memset_pattern4: fills len bytes with the 4-byte pattern, the last copy cut short.
     reg("_memset_pattern4", +[](void* dst, const void* pattern, size_t len) {
-        auto* d = static_cast<uint8_t*>(dst);
-        const auto* p = static_cast<const uint8_t*>(pattern);
-        for (size_t i = 0; i < len; ++i) d[i] = p[i & 3];
+        fill_pattern(dst, pattern, 4, len);
     });
     reg("_wmemcmp", &std::wmemcmp);
     reg("_wcstod", +[](const wchar_t* s, wchar_t** e) -> double { return std::wcstod(s, e); });
@@ -2457,6 +2460,11 @@ void register_darwin_symbols(
     reg("_os_unfair_lock_trylock", &darwin_os_unfair_lock_trylock);
     reg("_os_unfair_lock_unlock", &darwin_os_unfair_lock_unlock);
     reg("_os_sync_wait_on_address", &darwin_os_sync_wait_on_address);
+    reg("_os_sync_wait_on_address_with_timeout", &darwin_os_sync_wait_on_address_with_timeout);
+    reg("_os_sync_wait_on_address_with_deadline", &darwin_os_sync_wait_on_address_with_deadline);
+    reg("___ulock_wait", &darwin_ulock_wait);
+    reg("___ulock_wait2", &darwin_ulock_wait2);
+    reg("___ulock_wake", &darwin_ulock_wake);
     reg("_os_sync_wake_by_address_any", &darwin_os_sync_wake_by_address_any);
     reg("_os_sync_wake_by_address_all", &darwin_os_sync_wake_by_address_all);
     reg("_mach_absolute_time", &darwin_game_mach_absolute_time);
@@ -2703,6 +2711,8 @@ void register_darwin_symbols(
     reg("_pthread_sigmask", &darwin_pthread_sigmask);
     reg("_sigaction", &darwin_sigaction);
     reg("_signal", &darwin_signal);
+    // macOS saves the signal mask in setjmp (not in _setjmp). Left out: two system calls for each pair, and a game that
+    // leaves a signal handler with longjmp has not been seen.
     reg("_setjmp", &darwin_setjmp);
     reg("__setjmp", &darwin_setjmp);
     reg("_longjmp", &darwin_longjmp);

@@ -918,6 +918,50 @@ static void test_wait_for_events() {
     msg<void>(kept, "release");
     CHECK(g_dates_freed == 11);
 }
+// Clicks and events the game looks at later than they came: a press and its release between two turns of the run loop are
+// both shown, in order, and an event of a kind the game does not ask for now waits for the call that does.
+static std::string g_clicks;
+static void test_quick_clicks() {
+    void* left = msg(msg(msg(msg(cls("GCMouse"), "mice"), "firstObject"), "mouseInput"), "leftButton");
+    CHECK(left != nullptr);
+    static Block changed{.invoke = reinterpret_cast<void*>(+[](void*, void*, float, bool down) { g_clicks += down ? "L+" : "L-"; })};
+    msg<void>(left, "setPressedChangedHandler:", &changed);
+    const auto turns = [](int ms) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < end) {
+            fw::main_run_loop_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return std::exchange(g_clicks, std::string());
+    };
+    const auto click = [] {
+        fw::push_mouse_button(fw::kMouseLeft, true);
+        fw::push_mouse_button(fw::kMouseLeft, false);
+    };
+    turns(400);  // what the tests before this one left
+    click();
+    CHECK_TEXT(turns(150), "L+L-");
+    click();
+    click();
+    CHECK_TEXT(turns(400), "L+L-L+L-");
+    msg<void>(left, "setPressedChangedHandler:", static_cast<void*>(nullptr));
+
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    const auto next = [&](uint64_t types) -> uint64_t {
+        void* e = msg(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", types, static_cast<void*>(nullptr),
+                      static_cast<void*>(nullptr), true);
+        return e ? msg<uint64_t>(e, "type") : 0;
+    };
+    constexpr uint64_t kAny = ~uint64_t{0}, kKeyDown = 10, kKeyUp = 11, kLeftDown = 1, kLeftUp = 2;
+    while (next(kAny)) {}
+    fw::push_key(0, true);
+    click();
+    fw::push_key(0, false);
+    CHECK(next(1u << kLeftDown) == kLeftDown);
+    CHECK(next((1u << kKeyDown) | (1u << kKeyUp)) == kKeyDown);
+    CHECK(next(1u << kLeftDown) == 0);
+    CHECK(next(kAny) == kLeftUp && next(kAny) == kKeyUp && next(kAny) == 0);
+}
 // Opened by the program, as Path of Exile does in -applicationDidFinishLaunching:.
 static void test_code_storyboard() {
     const auto name_of = [](void* o) { return std::string(o ? objc::object_class(o)->name : "nil"); };
@@ -1283,6 +1327,7 @@ int main(int argc, char** argv) {
     test_core_functions();
     test_storyboard();
     test_code_storyboard();
+    test_quick_clicks();
     test_view_frames();
     test_window_queries();
     test_wait_for_events();

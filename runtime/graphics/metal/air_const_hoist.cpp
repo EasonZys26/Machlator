@@ -355,8 +355,10 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
                v.data_words.empty();
     };
 
+    // The value a chain of extractvalue / insertvalue ends at, or UINT32_MAX where that is only a part of a value (a
+    // member of a loaded struct) and not a value of its own.
     auto resolve_agg = [&](auto& self, uint32_t vid, std::vector<uint32_t> path, int depth) -> uint32_t {
-        if (depth > 96 || vid >= nv || def[vid] < 0) return vid;
+        if (depth > 96 || vid >= nv || def[vid] < 0) return path.empty() ? vid : UINT32_MAX;
         const AirInst& ins = mod.insts[static_cast<size_t>(def[vid])];
         if (ins.rec_code == 26 /* EXTRACTVAL */ && !ins.args.empty()) {
             std::vector<uint32_t> np(ins.indices.begin(), ins.indices.end());
@@ -370,9 +372,12 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
                 if (rest.empty()) return ins.args[1];
                 return self(self, ins.args[1], std::move(rest), depth + 1);
             }
+            if (ins.indices.size() > path.size() && std::equal(path.begin(), path.end(), ins.indices.begin())) {
+                return UINT32_MAX;  // the insertion changes a part of what is asked for
+            }
             return self(self, ins.args[0], std::move(path), depth + 1);
         }
-        return vid;
+        return path.empty() ? vid : UINT32_MAX;
     };
 
     std::unordered_map<uint32_t, uint32_t> promote;  // alloca val_idx -> addrspace-2 Param val_idx

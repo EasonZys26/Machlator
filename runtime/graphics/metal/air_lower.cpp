@@ -604,6 +604,11 @@ void AirLowering::declare_globals() {
             }
         } else if (init_v.is_null) {
             spv_init = spv.const_null(spv_elem_ty);
+        } else if (global_used[gidx] && init_v.kind == AirValue::Const && init_v.ce_rec_code == 0 && init_v.elems.empty() &&
+                   !init_v.is_undef && init_v.type_id == gv.type_id && gv.type_id < mod.types.size() &&
+                   (mod.types[gv.type_id].kind == AirType::Int || mod.types[gv.type_id].kind == AirType::Float ||
+                    mod.types[gv.type_id].kind == AirType::Half)) {
+            spv_init = get_val(init_gv.init_id - 1);  // a single number
         } else if (!init_v.elems.empty() && !init_v.is_undef) {
             // CST_CODE_AGGREGATE initializer: SPIRV-Cross wraps MSL constant arrays in a struct (spvUnsafeArray<T, N>),
             // so a `constant spvUnsafeArray<float, 5> _w = {...}` table is a global { [5 x float] } whose initializer
@@ -974,6 +979,10 @@ bool AirLowering::finish() {
             spv.patch_function_word(pp.op_start + i * 2, val_spv);
             spv.patch_function_word(pp.op_start + i * 2 + 1, lbl_spv);
         }
+    }
+    if (!order_err.empty()) {
+        MLR_LOGW("AIR2SPV", "%s: a phi takes a value that is never computed on that way (%s): it reads zero there", fn.name.c_str(),
+                 order_err.c_str());
     }
     if (!block_terminated) spv.emit_op(253 /* OpReturn */, {});
     if (need_dummy_exit) {

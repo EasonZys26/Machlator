@@ -958,6 +958,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // (metal_runtime_icb.inl); without it they draw the whole buffer, the unused entries zero.
     en12.drawIndirectCount = vk12.drawIndirectCount;
     has_draw_indirect_count_ = vk12.drawIndirectCount == VK_TRUE;
+    has_buffer_atomic64_ = vk12.shaderBufferInt64Atomics == VK_TRUE && feat2.features.shaderInt64 == VK_TRUE;
+    en12.shaderBufferInt64Atomics = has_buffer_atomic64_ ? VK_TRUE : VK_FALSE;
+    MLR_LOGI(kTag, "64-bit buffer atomics: %s", has_buffer_atomic64_ ? "on" : "off (shaders that use them stay stubs)");
     en12.descriptorIndexing = vk12.descriptorIndexing;
     en12.timelineSemaphore = vk12.timelineSemaphore;
     en12.shaderFloat16 = vk12.shaderFloat16;
@@ -2460,7 +2463,9 @@ bool VkContext::save_pipeline_cache(const std::string& path) {
         MLR_LOGW("MLR_VK", "Pipeline cache: cannot write %s", tmp.c_str());
         return false;
     }
-    void* m = ::ftruncate(fd, static_cast<off_t>(sz)) == 0
+    // Only onto blocks the file system has given: writing to a page it finds no room for ends the process (SIGBUS). A file
+    // system that cannot promise them, or a full one, takes the way through write(), which can fail.
+    void* m = ::posix_fallocate(fd, 0, static_cast<off_t>(sz)) == 0
                   ? ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (m != MAP_FAILED) {
         written = sz;
@@ -2471,7 +2476,7 @@ bool VkContext::save_pipeline_cache(const std::string& path) {
         ok = ok && written <= sz && ::ftruncate(fd, static_cast<off_t>(written)) == 0;
     } else {
         std::vector<uint8_t> data(sz);
-        if (vkGetPipelineCacheData(device_, pipeline_cache_, &sz, data.data()) == VK_SUCCESS) {
+        if (::ftruncate(fd, 0) == 0 && vkGetPipelineCacheData(device_, pipeline_cache_, &sz, data.data()) == VK_SUCCESS) {
             written = sz;
             size_t off = 0;
             while (off < written) {
@@ -2801,6 +2806,11 @@ void* VkContext::map_lazily(VkAllocatedBuffer& buf) {
 
 void VkContext::trim_memory() {
     if (allocator_) allocator_->trim();
+#ifdef __ANDROID__
+    if (const uint64_t n = custom_driver_heap_trim(); n >= (1u << 20)) {
+        MLR_LOGI(kTag, "The driver's own heap gave back %llu MiB of free pages", static_cast<unsigned long long>(n >> 20));
+    }
+#endif
 }
 
 bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out) {

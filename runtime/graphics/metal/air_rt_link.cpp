@@ -48,11 +48,17 @@ struct RtCallable {
 };
 
 uint32_t rt_merge_type(AirModule& dst, const AirModule& src, uint32_t tid, std::vector<uint32_t>& map) {
+    constexpr uint32_t kInWork = UINT32_MAX - 1;
     if (tid >= src.types.size()) return 0;
     if (map[tid] != UINT32_MAX) return map[tid];
     AirType t = src.types[tid];
+    if (t.kind != AirType::Pointer) map[tid] = kInWork;
     for (uint32_t& e : t.elems) e = rt_merge_type(dst, src, e, map);
-    if (t.kind == AirType::Pointer && !t.is_opaque_ptr) t.pointee = rt_merge_type(dst, src, t.pointee, map);
+    if (t.kind == AirType::Pointer && !t.is_opaque_ptr) {
+        // A pointer to the struct it is a member of (a list's `Node* next`) has no end: it goes without its pointee.
+        if (t.pointee < map.size() && map[t.pointee] == kInWork) t.is_opaque_ptr = true;
+        else t.pointee = rt_merge_type(dst, src, t.pointee, map);
+    }
     // Struct names do not take part: the lowering never looks at them, and the same payload struct carries a
     // different name in the kernel's module and in a hit function's.
     for (uint32_t i = 0; i < dst.types.size(); ++i) {

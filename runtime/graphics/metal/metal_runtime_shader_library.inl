@@ -37,8 +37,10 @@ void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, v
     auto* lib = alloc_mtl_library();
     std::string err;
     if (!parse_metallib(bytes, size, lib->parsed, err)) {
-        // Also support raw SPIR-V or raw LLVM bitcode directly in test payloads
-        if (size >= 20) {
+        // Raw SPIR-V or LLVM bitcode (tests) is a library of one function; anything else is refused, as on a Mac.
+        uint32_t magic = 0;
+        if (size >= 20) std::memcpy(&magic, bytes, 4);
+        if (magic == 0x07230203u || magic == 0x0B17C0DEu || magic == 0xDEC04342u) {
             MetallibFunction fn;
             fn.name = "main";
             fn.stage = ShaderStage::Vertex;

@@ -443,6 +443,33 @@ class ControlsEngine(private val sink: ControlSink) {
             (it.el.bind == ControlElement.Bind.HIDE_CONTROLS && hidden) ||
             (it.el.bind == ControlElement.Bind.POINTER_MODE && pointerMouse)
 
+    /**
+     * All that [ControlsView] draws and that a touch, a tick or the game can change, as one number: the picture is made anew
+     * only when it differs. Whatever becomes a part of the picture belongs in here; what a layout, its size or the editor
+     * changes is drawn again by those.
+     */
+    fun look(): Long {
+        var h = 0L
+        fun add(v: Int) { h = (h xor v.toLong()) * -7046029254386353131L; h = h xor (h ushr 29) }
+        fun add(v: Float) = add(v.toRawBits())
+        fun flags(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean, f: Boolean, g: Boolean, i: Boolean) =
+            add((if (a) 1 else 0) or (if (b) 2 else 0) or (if (c) 4 else 0) or (if (d) 8 else 0) or
+                (if (e) 16 else 0) or (if (f) 32 else 0) or (if (g) 64 else 0) or (if (i) 128 else 0))
+        flags(enabled, hidden, menuMode, steering, rmbArmed, layerOn, mouseHeld, isKbm)
+        for (it in items) {
+            flags(it.pressed, it.latched, it.running, it.engaged, active(it), shown(it), it.pointer >= 0, it.edgeHeld != null)
+            add(it.sector)
+            add(it.nx)
+            add(it.ny)
+            add(it.ox)
+            add(it.oy)
+        }
+        add(cursorX)
+        add(cursorY)
+        add(cursorShownUntil.toInt())
+        return h
+    }
+
     // ---------------------------------------------------------------- output, counted
 
     // Two controls may hold the same key (a run button and a stick's edge): it goes up when the last one lets go.
@@ -451,7 +478,9 @@ class ControlsEngine(private val sink: ControlSink) {
     private val padRefs = HashMap<Int, Int>()
     private var hasPad = false
     private var padDirty = false
-    private var lastPad: FloatArray? = null
+    private var lastPad = FloatArray(7)  // what the sink was told last, and a spare to compare with it
+    private var nextPad = FloatArray(7)
+    private var padTold = false
 
     private fun ref(map: HashMap<Int, Int>, code: Int, down: Boolean): Boolean {
         val n = map[code] ?: 0
@@ -558,16 +587,21 @@ class ControlsEngine(private val sink: ControlSink) {
         }
         rx += gyroX
         ry += gyroY
-        fun unitLen(x: Float, y: Float): Pair<Float, Float> {
-            val len = hypot(x, y)
-            return if (len > 1f) (x / len) to (y / len) else x to y
-        }
-        val (flx, fly) = unitLen(lx, ly)
-        val (frx, fry) = unitLen(rx, ry)
-        val now = floatArrayOf(mask.toFloat(), flx, fly, frx, fry, lt, rt)
-        if (lastPad?.contentEquals(now) == true) return
+        val l = hypot(lx, ly).coerceAtLeast(1f)  // no longer than 1
+        val r = hypot(rx, ry).coerceAtLeast(1f)
+        val now = nextPad
+        now[0] = mask.toFloat()
+        now[1] = lx / l
+        now[2] = ly / l
+        now[3] = rx / r
+        now[4] = ry / r
+        now[5] = lt
+        now[6] = rt
+        if (padTold && lastPad.contentEquals(now)) return
+        nextPad = lastPad
         lastPad = now
-        sink.pad(mask, flx, fly, frx, fry, lt, rt)
+        padTold = true
+        sink.pad(mask, now[1], now[2], now[3], now[4], lt, rt)
     }
 
     // ---------------------------------------------------------------- camera from a finger

@@ -443,6 +443,7 @@ struct Known : Game {
 
 TEST(Late, TheScreenGoesFirst) {
     Known g("first", 1, 1);  // one thread: what it begins is what it was given
+    late::summary();  // it tells what came since the last time it was asked: not what the tests before this one did
     beside(g, 999, [&] {
         g.driver.hold(true);
         std::vector<VkPipeline> p(20);

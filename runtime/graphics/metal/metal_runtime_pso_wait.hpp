@@ -135,7 +135,7 @@ public:
         const BuildRank was = slot.rank.load(std::memory_order_relaxed);
         if (was >= rank) return true;
         if (!job->running) {
-            std::erase(queue(was), job);
+            remove(queue(was), job);
             queue(rank).push_back(job);
             note_sizes();
             if (was == BuildRank::kAside) from_aside();
@@ -170,6 +170,8 @@ public:
             done_cv_.wait(lock, [slot = slots[i]] { return !slot->pending(); });
         }
         stats.waiting.store(--waiting_, std::memory_order_relaxed);
+        // The thread that does those set aside does none while somebody waits here, and nobody else tells it of the end.
+        if (!waiting_ && !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
         stats.stood_ns.fetch_add(since(t0), std::memory_order_relaxed);
         if (waited) {
             stats.waits.fetch_add(1, std::memory_order_relaxed);
@@ -326,8 +328,18 @@ private:
             stats.max_queued.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
         }
     }
+    // Mostly the first (the next one built) or the last (the newest): thousands may be queued.
+    static void remove(std::deque<Job*>& q, Job* job) {
+        if (!q.empty() && q.front() == job) {
+            q.pop_front();
+        } else if (!q.empty() && q.back() == job) {
+            q.pop_back();
+        } else if (const auto it = std::find(q.begin(), q.end(), job); it != q.end()) {
+            q.erase(it);
+        }
+    }
     void take_out(Job* job) {
-        std::erase(queue(job->slot->rank.load(std::memory_order_relaxed)), job);
+        remove(queue(job->slot->rank.load(std::memory_order_relaxed)), job);
         note_sizes();
     }
     void begin(Job* job) {

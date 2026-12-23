@@ -27,6 +27,8 @@ struct DriverHeapStats {
     uint64_t thread_heaps;
 };
 bool custom_driver_heap_stats(DriverHeapStats* out);
+// Gives the memory of its free pages back to the system; the bytes, 0 without that heap.
+uint64_t custom_driver_heap_trim();
 
 // After a DEVICE_LOST on a custom driver (Turnip has no VK_EXT_device_fault): logs the page faults the kernel kept for
 // the driver's contexts and returns their addresses. Empty result with a log line when there is nothing to report.

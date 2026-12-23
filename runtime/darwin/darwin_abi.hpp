@@ -280,6 +280,7 @@ void report_fault_being_handled(const char* follow_up);
 
 int linux_errno_to_darwin(int linux_err);
 int darwin_errno_to_linux(int darwin_err);
+extern "C" const char* darwin_strerror(int darwin_err);  // the text of a Darwin errno value
 int* darwin_errno_ptr();
 void sync_darwin_errno_from_host();
 
@@ -311,8 +312,8 @@ int host_volume_stat(const std::string& host_path, struct ::statvfs* out);
 // reports). The runtime has no /System: remap_darwin_path serves this text as a file under the user data dir.
 const char* system_version_plist();
 // A shim is about to write or make this host path past the darwin_* file calls: the table of the game's folder
-// (darwin_errno_fs.cpp) must not answer for it from before.
-void note_host_path_changed(const std::string& host);
+// (darwin_errno_fs.cpp) must not answer for it from before. `names`: the path itself goes away or moves.
+void note_host_path_changed(const std::string& host, bool names = false);
 // open(2) of a game's path for a host library that opens files itself (SQLite): the path mapped, the bundle's table and
 // a network game's overlay kept right. Host flags, host errno.
 int open_game_file(const char* path, int host_flags, int mode);

@@ -1217,7 +1217,7 @@ void init_dynamic_topology() {
 }
 
 // The Vulkan topology of an MTLPrimitiveType. Points and lines are another topology class than the triangles the game's
-// pipelines are built for: PrimitiveClassScope (rec_cmd_buffer.inl) draws them with a variant of the pipeline.
+// pipelines are built for: class_pipeline (rec_cmd_buffer.inl) finds the variant that draws them.
 VkPrimitiveTopology primitive_topology(uint64_t prim) {
     switch (prim) {
         case 0: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;

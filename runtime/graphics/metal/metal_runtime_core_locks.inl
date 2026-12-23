@@ -128,19 +128,52 @@ constexpr int kThreadStatSlots = 48;
 std::array<ThreadStatSlot, kThreadStatSlots> g_thread_stats;
 ThreadStatSlot g_thread_stat_overflow{true};
 std::atomic<int> g_thread_stat_next{0};
+// Slots of threads that ended, one bit each: the next new thread takes one of them, its counters go on from where they
+// stood. Until 0.5.82 a slot stayed with its thread for good, and in a game that starts threads all the time everybody
+// after the 48th shared one cache line on every recording lock.
+std::atomic<uint64_t> g_thread_stat_free{0};
+static_assert(kThreadStatSlots <= 64);
+
+thread_local ThreadStatSlot* t_thread_stat = nullptr;
+
+// Gives the slot back when the thread ends.
+struct ThreadStatOwner {
+    ~ThreadStatOwner() {
+        ThreadStatSlot* const s = t_thread_stat;
+        if (!s || s->overflow) return;
+        // Ended inside a recording section: the count is still this thread's, and so is the slot.
+        if (s->readers.load(std::memory_order_seq_cst) != 0) return;
+        // A destructor that runs after this one and takes a lock counts in the shared slot.
+        t_thread_stat = &g_thread_stat_overflow;
+        const auto i = static_cast<uint32_t>(s - g_thread_stats.data());
+        g_thread_stat_free.fetch_or(uint64_t{1} << i, std::memory_order_release);
+    }
+};
+
+[[gnu::noinline, gnu::cold]] ThreadStatSlot* new_thread_stat() {
+    ThreadStatSlot* s = nullptr;
+    uint64_t free = g_thread_stat_free.load(std::memory_order_relaxed);
+    while (free != 0 && !g_thread_stat_free.compare_exchange_weak(free, free & (free - 1), std::memory_order_acquire,
+                                                                  std::memory_order_relaxed)) {
+    }
+    if (free != 0) {
+        s = &g_thread_stats[static_cast<size_t>(__builtin_ctzll(free))];
+    } else if (g_thread_stat_next.load(std::memory_order_relaxed) < kThreadStatSlots) {
+        const int i = g_thread_stat_next.fetch_add(1, std::memory_order_relaxed);
+        if (i < kThreadStatSlots) s = &g_thread_stats[static_cast<size_t>(i)];
+    }
+    if (!s) return t_thread_stat = &g_thread_stat_overflow;
+    s->tid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
+    t_thread_stat = s;
+    static thread_local ThreadStatOwner t_owner;
+    (void)&t_owner;
+    return s;
+}
 
 // The calling thread's slot (never null).
-ThreadStatSlot* thread_stat() {
-    thread_local ThreadStatSlot* t_slot = nullptr;
-    if (__builtin_expect(t_slot != nullptr, 1)) return t_slot;
-    const int i = g_thread_stat_next.fetch_add(1, std::memory_order_relaxed);
-    if (i < kThreadStatSlots) {
-        t_slot = &g_thread_stats[static_cast<size_t>(i)];
-        t_slot->tid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
-    } else {
-        t_slot = &g_thread_stat_overflow;
-    }
-    return t_slot;
+inline ThreadStatSlot* thread_stat() {
+    ThreadStatSlot* const s = t_thread_stat;
+    return __builtin_expect(s != nullptr, 1) ? s : new_thread_stat();
 }
 int thread_stat_slots_used() { return std::min(g_thread_stat_next.load(std::memory_order_relaxed), kThreadStatSlots); }
 

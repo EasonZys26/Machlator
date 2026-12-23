@@ -1,7 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -228,6 +232,11 @@ bool cf_is_string(const void* obj);
 // Contents of a string object; "" for nil and for any other object (logged once per class).
 std::string cf_string_utf8(const void* s);
 std::u16string cf_string_utf16(const void* s);
+// cf_string_utf8 without the copy where the object holds the bytes itself; `made` keeps them where it does not (a UTF-16
+// literal). For a call that only looks: the bytes are the string's own.
+std::string_view cf_string_view(const void* s, std::string& made);
+// The unit at `i` of cf_string_utf16, 0 past the end.
+uint16_t cf_string_unit(const void* s, uint64_t i);
 // An NSDate (NSDateObj in the .cpp files: the object header, then one double) holds seconds since 2001-01-01 UTC. Until
 // 0.3.8 it held seconds from the moment it was made, and a date kept for a while meant another moment.
 inline constexpr double kReferenceDateUnix = 978307200.0;
@@ -281,7 +290,7 @@ public:
         return *this;
     }
     DictStore& operator=(const Map& m) {
-        replace(m.empty() ? nullptr : new Body{m, {}});
+        replace(m.empty() ? nullptr : new Body{m, {}, {}, 0});
         return *this;
     }
     iterator begin() { return seen().begin(); }
@@ -293,24 +302,62 @@ public:
     size_t count(const std::string& k) const { return seen().count(k); }
     size_t size() const { return body_ ? body_->map.size() : 0; }
     bool empty() const { return size() == 0; }
-    void*& operator[](const std::string& k) { return own().map[k]; }
+    void*& operator[](const std::string& k) {
+        Body& b = own();
+        ++b.edits;
+        return b.map[k];
+    }
     template <typename K>
-    auto emplace(K&& k, void* v) { return own().map.emplace(std::forward<K>(k), v); }
+    auto emplace(K&& k, void* v) {
+        Body& b = own();
+        ++b.edits;
+        return b.map.emplace(std::forward<K>(k), v);
+    }
     void erase(iterator it) {
-        void* key = nullptr;
-        if (const auto h = body_->held.find(it->first); h != body_->held.end()) {
-            key = h->second;
-            body_->held.erase(h);
-        }
+        void* const key = taken(body_->held, it->first);
+        void* const walked = taken(body_->walked, it->first);
+        ++body_->edits;
         body_->map.erase(it);
+        if (walked) dict_key_release(walked);
         if (key) dict_key_release(key);  // last: its -dealloc may look at the dictionary
     }
     void clear() {
         if (!body_) return;
-        Map held;
+        Map held, walked;
         held.swap(body_->held);
+        walked.swap(body_->walked);
+        ++body_->edits;
         body_->map.clear();
+        for (const auto& kv : walked) dict_key_release(kv.second);
         for (const auto& kv : held) dict_key_release(kv.second);
+    }
+    // The next keys of a for-in loop, at most `room`; `at` (three words, zero at first) is where the loop is.
+    // `key_of` gives the object of a stored key, *made: a new one, +1. Such a one stays with its entry, so every loop gets
+    // the same object, as in Foundation. Several threads may walk one dictionary at the same time.
+    size_t walk(uint64_t* at, void** out, size_t room, void* (*key_of)(const DictStore&, const std::string&, bool* made)) const {
+        if (!body_) return 0;
+        static std::mutex* const s_mtx = new std::mutex;
+        std::lock_guard<std::mutex> lock(*s_mtx);
+        static_assert(sizeof(iterator) == sizeof(at[1]) && std::is_trivially_copyable_v<iterator>);
+        Map& map = body_->map;
+        iterator it = map.begin();
+        if (at[0] != 0 && at[2] == body_->edits) std::memcpy(&it, &at[1], sizeof(it));
+        else std::advance(it, static_cast<ptrdiff_t>(std::min<size_t>(at[0], map.size())));
+        size_t n = 0;
+        for (; n < room && it != map.end(); ++it) {
+            const auto w = body_->walked.find(it->first);
+            void* key = w != body_->walked.end() ? w->second : nullptr;
+            if (!key) {
+                bool made = false;
+                key = key_of(*this, it->first, &made);
+                if (made) body_->walked.emplace(it->first, key);
+            }
+            out[n++] = key;
+        }
+        at[0] += n;
+        std::memcpy(&at[1], &it, sizeof(it));
+        at[2] = body_->edits;
+        return n;
     }
     // `key`, the object behind the stored key `k`, stays alive while `k` is in here. Nothing to do for strings, numbers
     // and data. The first one stays when a key is put again, as in Foundation.
@@ -328,8 +375,17 @@ public:
 private:
     struct Body {
         Map map;
-        Map held;  // stored key -> its object, +1
+        Map held;    // stored key -> its object, +1
+        Map walked;  // stored key -> the object made for a for-in loop (walk), +1
+        unsigned long edits = 0;  // counts the changes of `map`
     };
+    static void* taken(Map& from, const std::string& k) {
+        const auto it = from.find(k);
+        if (it == from.end()) return nullptr;
+        void* const key = it->second;
+        from.erase(it);
+        return key;
+    }
     // Nothing is ever put into this one: what adds goes through own().
     static Map& none() {
         static Map* const m = new Map;
@@ -343,10 +399,11 @@ private:
     static Body* copy_of(const Body* b) {
         if (!b || b->map.empty()) return nullptr;
         for (const auto& kv : b->held) dict_key_retain(kv.second);
-        return new Body(*b);
+        return new Body{b->map, b->held, {}, 0};
     }
     static void drop(Body* b) {
         if (!b) return;
+        for (const auto& kv : b->walked) dict_key_release(kv.second);
         for (const auto& kv : b->held) dict_key_release(kv.second);
         delete b;
     }

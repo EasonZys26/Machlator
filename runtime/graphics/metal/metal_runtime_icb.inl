@@ -56,6 +56,12 @@ struct Header {
     uint64_t miss_addr[2];
 };
 
+// A buffer over a piece of GPU memory (buffer_at).
+struct Slot {
+    VkBuffer buf = VK_NULL_HANDLE;
+    uint64_t base = 0, size = 0;
+};
+
 struct Icb : objc::ObjcObject {
     void* device = nullptr;
     void* label = nullptr;
@@ -63,8 +69,10 @@ struct Icb : objc::ObjcObject {
     bool inherit_buffers = false, inherit_pso = false;
     vk::VkAllocatedBuffer buf{};
     VkDeviceSize rec_off = 0, draw_off = 0, i16_off = 0, i32_off = 0, count_off = 0;
-    std::mutex mtx;               // slot_addr, prim
+    std::mutex mtx;               // slot_addr, slot, slot_gen, prim
     uint64_t slot_addr[2] = {0, 0};  // an address inside the index buffer bound for 16- / 32-bit indices (0 = none)
+    Slot slot[2];                    // what holds them, as of g_buf_range_gen == slot_gen
+    uint64_t slot_gen = 0;
     uint64_t prim = UINT64_MAX;      // MTLPrimitiveType of the first command seen (UINT64_MAX = none yet)
     ~Icb();
 };
@@ -173,18 +181,15 @@ VkPipeline unpack_pipeline(const RtSignature& sig) {
     return pipe;
 }
 
-// The MTLBuffer holding GPU address `addr`: its Vulkan buffer, start and size. False when no live buffer holds it.
-struct Slot {
-    VkBuffer buf = VK_NULL_HANDLE;
-    uint64_t base = 0, size = 0;
-};
+// The MTLBuffer holding GPU address `addr`: its Vulkan buffer, start and size. False when no live buffer holds it. Of
+// several the one that reaches furthest, i.e. the buffer over a whole placement heap: until 0.5.82 only the nearest start
+// below the address was asked, which missed an address between two buffers of the heap, and took the slot from one buffer
+// to the next where the heap's holds the indices of all commands.
 bool buffer_at(uint64_t addr, Slot& s) {
     if (addr == 0) return false;
     std::lock_guard lock(g_buf_range_mtx);
-    auto it = g_buf_ranges.upper_bound(addr);
-    if (it == g_buf_ranges.begin()) return false;
-    --it;
-    if (addr >= it->first + it->second.size || !it->second.vkb || it->second.vkb->buffer == VK_NULL_HANDLE) return false;
+    const auto it = mtl4::range_holding(g_buf_ranges, addr, UINT64_MAX);
+    if (it == g_buf_ranges.end() || !it->second.vkb || it->second.vkb->buffer == VK_NULL_HANDLE) return false;
     s = {it->second.vkb->buffer, it->first, it->second.size};
     return true;
 }
@@ -193,14 +198,25 @@ bool buffer_at(uint64_t addr, Slot& s) {
 void index_slots(Icb* icb, Slot (&slots)[2]) {
     auto* h = static_cast<volatile Header*>(icb->buf.mapped);
     std::lock_guard lock(icb->mtx);
+    const uint64_t gen = g_buf_range_gen.load(std::memory_order_acquire);
+    if (icb->slot_gen != gen) {
+        for (int t = 0; t < 2; ++t) {
+            if (!buffer_at(icb->slot_addr[t], icb->slot[t])) {
+                icb->slot[t] = {};
+                icb->slot_addr[t] = 0;
+            }
+        }
+        icb->slot_gen = gen;
+    }
     for (int t = 0; t < 2; ++t) {
         const uint32_t missed = h ? h->miss_n[t] : 0;
         const uint64_t addr = h ? h->miss_addr[t] : 0;
         if (missed != 0 && addr != 0) {
             g_misses.fetch_add(missed, std::memory_order_relaxed);
             h->miss_n[t] = 0;
-            Slot cur{}, now{};
-            const bool inside = buffer_at(icb->slot_addr[t], cur) && addr >= cur.base && addr - cur.base < cur.size;
+            const Slot& cur = icb->slot[t];
+            Slot now{};
+            const bool inside = cur.buf != VK_NULL_HANDLE && addr >= cur.base && addr - cur.base < cur.size;
             if (!inside && buffer_at(addr, now)) {
                 const uint64_t n = g_slot_changes.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (n <= 16 || (n & (n - 1)) == 0) {
@@ -211,6 +227,7 @@ void index_slots(Icb* icb, Slot (&slots)[2]) {
                              static_cast<unsigned long long>(n));
                 }
                 icb->slot_addr[t] = addr;
+                icb->slot[t] = now;
             } else if (!inside) {
                 static std::atomic<uint32_t> s_warn{0};
                 if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -220,10 +237,7 @@ void index_slots(Icb* icb, Slot (&slots)[2]) {
                 }
             }
         }
-        if (!buffer_at(icb->slot_addr[t], slots[t])) {
-            slots[t] = {};
-            icb->slot_addr[t] = 0;
-        }
+        slots[t] = icb->slot[t];
     }
 }
 
@@ -298,6 +312,8 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
     up.loc = static_cast<uint32_t>(std::min<uint64_t>(loc, UINT32_MAX));
     up.len = static_cast<uint32_t>(std::min<uint64_t>(len, UINT32_MAX));
     up.zero_tail = counted ? 0u : 1u;
+    VkPipeline by_class = VK_NULL_HANDLE;
+    if (!class_pipeline(enc, prim, no_raster, by_class)) return;
 
     RecGuard rg(enc->rec);
     MlrMTLCommandBuffer* rec = enc->rec;
@@ -310,7 +326,10 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
                          VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, unpack);
     vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(up), &up);
-    vkCmdDraw(cmd, static_cast<uint32_t>(icb->max), 1, 0, 0);
+    // One vertex a command (the first also writes the count). A range known here needs no more of them than it has
+    // commands, unless the rest of the output arrays has to be cleared (zero_tail).
+    const uint64_t unpacked = counted && !range_buf ? std::min(len, icb->max - loc) : icb->max;
+    vkCmdDraw(cmd, static_cast<uint32_t>(unpacked), 1, 0, 0);
     // The unpack's results -> the indirect draws (see the head of this part).
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
@@ -318,20 +337,14 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
                          nullptr, 0, nullptr);
     g_barriers.fetch_add(2, std::memory_order_relaxed);
     // Everything the unpack replaced is sent again: the encoder's pipeline and dynamic state (a changed raster owner
-    // resends them all, the buffer bindings included), push constants, topology. The raster state goes first, so a
-    // point / line variant PrimitiveClassScope binds stays bound for the draws.
+    // resends them all, the buffer bindings included), push constants, topology.
     rec->raster_owner = nullptr;
     rec->pc_known = 0;
     rec->cur_prim_topology = -1;
     rec->cur_prim_restart = -1;
-    if (enc->bound_pipeline == VK_NULL_HANDLE) {
-        const VkPipeline p = draw_fallback_pipeline(enc, enc->active_pso);
-        if (p != VK_NULL_HANDLE) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    }
     if (ready) bind_graphics_push_and_desc_locked(rec, pc, enc);
-    apply_raster_state_locked(enc);
-    PrimitiveClassScope prim_class(enc, prim, no_raster);
-    if (!prim_class.ok) return;
+    if (!cmd_set_primitive_type(rec, prim, no_raster)) return;
+    apply_raster_state_locked(enc, by_class);
     bind_vertex_buffers_locked(enc);
     const VkBuffer b = icb->buf.buffer;
     const uint32_t max = static_cast<uint32_t>(icb->max);
@@ -393,6 +406,7 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
 void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint64_t after, uint64_t before) {
     if (g_made.load(std::memory_order_relaxed) == 0) return;
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
+    record_postponed(enc);  // the draws put off so far are among those the barrier follows
     VkPipelineStageFlags src = 0, dst = 0;
     VkAccessFlags sa = VK_ACCESS_SHADER_WRITE_BIT, da = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     if (after & (1 | 8 | 16)) src |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;

@@ -519,6 +519,11 @@ bool apply_dyld_info_bind_region(
     std::unique_ptr<ImportUses> uses;
     if (!force_weak && !is_lazy) uses = std::make_unique<ImportUses>(img.parsed);
     const bool speaks_for_game = !force_weak && !names_controllers_for_itself(img.parsed.path);
+    // What the current symbol resolved to: a C++ image binds one symbol to thousands of slots in a row, and only the
+    // place changes between them. Every opcode that sets anything else drops it.
+    bool kept = false;
+    void* kept_value = nullptr;
+    bool kept_flat_missing = false;
 
     auto do_bind = [&]() {
         if (!ok) return;
@@ -527,20 +532,26 @@ bool apply_dyld_info_bind_region(
             ok = false;
             return;
         }
-        if (speaks_for_game) note_controller_api(sym_name);
-        std::string lib_name = lib_name_from_ordinal(img.parsed, lib_ord);
-        const ImportUse use = is_lazy ? ImportUse::kCall : (uses ? uses->use_of(sym_name) : ImportUse::kUnknown);
-        const bool flat = !force_weak && lib_ord == macho::kOrdinalFlatLookup;
-        void* resolved = flat ? resolver.find(lib_name, sym_name) : nullptr;
-        const bool flat_missing = flat && !resolved;
-        if (!resolved) resolved = resolver.resolve(lib_name, sym_name, weak_sym, use);
-        // A lazy-bind slot is only ever called through (__stubs), so a missing weak import there is a function. From a
-        // system library it gets a logging stub (see resolve_missing_weak_call); a library the game ships keeps the
-        // real weak meaning, null, since that library decides what exists.
-        if (resolved == nullptr && weak_sym && is_lazy && !force_weak &&
-            (lib_name.rfind("/System/", 0) == 0 || lib_name.rfind("/usr/lib/", 0) == 0)) {
-            resolved = resolver.resolve_missing_weak_call(lib_name, sym_name);
+        if (!kept) {
+            if (speaks_for_game) note_controller_api(sym_name);
+            std::string lib_name = lib_name_from_ordinal(img.parsed, lib_ord);
+            const ImportUse use = is_lazy ? ImportUse::kCall : (uses ? uses->use_of(sym_name) : ImportUse::kUnknown);
+            const bool flat = !force_weak && lib_ord == macho::kOrdinalFlatLookup;
+            void* found = flat ? resolver.find(lib_name, sym_name) : nullptr;
+            kept_flat_missing = flat && !found;
+            if (!found) found = resolver.resolve(lib_name, sym_name, weak_sym, use);
+            // A lazy-bind slot is only ever called through (__stubs), so a missing weak import there is a function. From
+            // a system library it gets a logging stub (see resolve_missing_weak_call); a library the game ships keeps
+            // the real weak meaning, null, since that library decides what exists.
+            if (found == nullptr && weak_sym && is_lazy && !force_weak &&
+                (lib_name.rfind("/System/", 0) == 0 || lib_name.rfind("/usr/lib/", 0) == 0)) {
+                found = resolver.resolve_missing_weak_call(lib_name, sym_name);
+            }
+            kept_value = found;
+            kept = true;
         }
+        void* const resolved = kept_value;
+        const bool flat_missing = kept_flat_missing;
         uint64_t vm = img.parsed.segments[seg_idx].vmaddr + seg_offset;
         if (void* ptr = img.vm_to_host(vm)) {
             uint64_t val = (resolved == nullptr)
@@ -562,6 +573,8 @@ bool apply_dyld_info_bind_region(
         uint8_t opcode = *p & macho::kBindOpcodeMask;
         uint8_t imm = *p & macho::kBindImmediateMask;
         ++p;
+        // Everything but the opcodes that move the place or bind: symbol and flags, ordinal, type, addend, end.
+        if (opcode < macho::kBindOpcodeSetSegmentAndOffsetUleb) kept = false;
 
         switch (opcode) {
             case macho::kBindOpcodeDone:

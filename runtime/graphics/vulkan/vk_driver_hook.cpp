@@ -321,16 +321,19 @@ void redirect_driver_heap(const DriverImage& im) {
         note(ANDROID_LOG_WARN, "driver heap: off, no address space for it");
         return;
     }
-    // The freeing side first: should a later slot fail, a block still finds its way back.
+    // The freeing side first: should a later slot fail, a block still finds its way back. realloc stands between the two: it
+    // takes blocks, and makes one when it is given none.
+    const auto pass_of = [](const char* name) {
+        return strcmp(name, "malloc") == 0 || strcmp(name, "calloc") == 0 ? 2 : strcmp(name, "realloc") == 0 ? 1 : 0;
+    };
     int done = 0;
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 3; ++pass) {
         for (const Import& i : kImports) {
-            const bool makes = strcmp(i.name, "malloc") == 0 || strcmp(i.name, "calloc") == 0;
-            if (makes != (pass == 1)) continue;
-            if (freeing < 0) continue;  // a slot of free() was not written: no block may come from the new heap
+            if (pass_of(i.name) != pass) continue;
+            if (freeing < 0) continue;  // a slot that takes blocks was not written: none may come from the new heap
             each_import_slot(im, i.name, [&](void** slot, uint32_t, int64_t) {
                 if (write_slot(im, slot, i.to)) ++done;
-                else if (pass == 0) freeing = -1;
+                else if (pass < 2) freeing = -1;
             });
         }
     }
@@ -448,12 +451,14 @@ __attribute__((visibility("default"))) const char* mlr_vkhook_status(int* hal_lo
 __attribute__((visibility("default"))) int mlr_vkhook_kgsl_contexts(VkHookKgslContext* out, int max) {
     int n = __atomic_load_n(&g_kgsl_ctx_count, __ATOMIC_ACQUIRE);
     if (n > kVkHookMaxKgslContexts) n = kVkHookMaxKgslContexts;
-    if (n > max) n = max;
-    for (int i = 0; i < n; ++i) {
-        out[i].id = __atomic_load_n(&g_kgsl_ctx[i].id, __ATOMIC_ACQUIRE);
-        out[i].fd = g_kgsl_ctx[i].fd;
+    int got = 0;
+    for (int i = 0; i < n && got < max; ++i) {
+        const unsigned int id = __atomic_load_n(&g_kgsl_ctx[i].id, __ATOMIC_ACQUIRE);
+        if (id == 0) continue;  // counted, its thread has not filled it in yet
+        out[got].id = id;
+        out[got++].fd = g_kgsl_ctx[i].fd;
     }
-    return n;
+    return got;
 }
 
 __attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats* out) {
@@ -462,6 +467,8 @@ __attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats
     *out = {s.pages_live * driver_heap::kUnit, s.pages_peak * driver_heap::kUnit, s.units_cut * driver_heap::kUnit, s.heaps};
     return 1;
 }
+
+__attribute__((visibility("default"))) uint64_t mlr_vkhook_heap_trim(void) { return driver_heap::trim(); }
 
 // libvndksupport: void* android_load_sphal_library(const char* name, int flag)
 __attribute__((visibility("default"))) void* android_load_sphal_library(const char* filename, int flags) {

@@ -1740,6 +1740,7 @@ void compat_cf_runloop_source_signal(void* src_raw) {
         loops = s->loops;
     }
     for (RunLoopObj* rl : loops) {
+        { std::lock_guard lock(rl->mtx); }  // a loop that has just looked at its sources is asleep by now, or looks again
         rl->cv.notify_all();  // CFRunLoopWakeUp is still the caller's job; a waiting loop re-checks its sources
         if (rl->is_main) wake_main_run_loop_now();
     }

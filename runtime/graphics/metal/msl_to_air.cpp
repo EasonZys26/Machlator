@@ -363,6 +363,13 @@ private:
     AirModule& m_;
     const std::vector<FunctionConstantValue>& fc_;  // function constant values (MslOptions::constants)
 
+public:
+    void reflect(const FunctionDecl& f, std::vector<AirParamMeta>& out);  // msl_reflection.inl
+
+private:
+    std::vector<AirParamMeta::StructMember> reflected_members(int st);
+    static std::string reflected_texture(const TypeRef& r);
+
     // ---- compiler types ----
     std::vector<MType> types_;
     std::map<std::string, int> type_keys_;
@@ -4687,5 +4694,7 @@ bool compile_msl_function_to_spirv(const MetallibFunction& fn, std::vector<uint3
     }
     return true;
 }
+
+#include "msl_reflection.inl"
 
 }  // namespace machlator::gfx::metal::msl

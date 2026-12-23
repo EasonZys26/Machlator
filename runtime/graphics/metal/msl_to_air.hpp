@@ -49,6 +49,11 @@ bool list_msl_entry_points(const std::string& source, const MslOptions& opts, st
 bool compile_msl_to_air(const std::string& source, const std::string& entry, const MslOptions& opts,
                         air::AirModule& out, MetallibFunction& out_fn, std::string& err);
 
+// The buffers, textures and samplers of a function of a library made from source (make_msl_function, specialised or not)
+// as pipeline reflection lists them: what air_function_params answers for a compiled library. False with `err` when the
+// source cannot be read.
+bool msl_function_params(const MetallibFunction& fn, std::vector<air::AirParamMeta>& out, std::string& err);
+
 // The whole pipeline: compile_msl_to_air + lower_air_module_to_spirv.
 bool compile_msl_to_spirv(const std::string& source, const std::string& entry, const MslOptions& opts,
                           std::vector<uint32_t>& out_spirv, MetallibFunction& out_fn, std::string& err);

@@ -29,12 +29,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "../core/logger.hpp"
+
+extern "C" uint64_t darwin_mach_absolute_time();
 
 namespace machlator::darwin {
 namespace {
@@ -262,7 +265,7 @@ extern "C" int darwin_pthread_mutex_init(DarwinPthreadMutex* m, const DarwinPthr
 extern "C" int darwin_pthread_mutex_destroy(DarwinPthreadMutex* m) {
     if (!m || m->sig != kReadySig) return 0;
     int r = pthread_mutex_destroy(reinterpret_cast<pthread_mutex_t*>(m->opaque));
-    m->sig = 0;
+    if (r == 0) m->sig = 0;  // EBUSY: it is held and stays the mutex it is
     return linux_errno_to_darwin(r);
 }
 
@@ -393,7 +396,7 @@ extern "C" int darwin_pthread_rwlock_init(DarwinPthreadRwlock* rw, const DarwinP
 extern "C" int darwin_pthread_rwlock_destroy(DarwinPthreadRwlock* rw) {
     if (!rw || rw->sig != kReadySig) return 0;
     int r = pthread_rwlock_destroy(reinterpret_cast<pthread_rwlock_t*>(rw->opaque));
-    rw->sig = 0;
+    if (r == 0) rw->sig = 0;
     return linux_errno_to_darwin(r);
 }
 
@@ -453,13 +456,14 @@ extern "C" int darwin_pthread_once(DarwinPthreadOnce* once, void (*init_routine)
 }
 
 // --- pthread attr & threads ---
+extern "C" void darwin_qos_forget_attr(const DarwinPthreadAttr* attr);
 extern "C" int darwin_pthread_attr_init(DarwinPthreadAttr* attr) {
+    darwin_qos_forget_attr(attr);  // of one that stood at this address and was never destroyed
     std::memset(attr, 0, sizeof(*attr));
     attr->sig = kReadySig;
     return linux_errno_to_darwin(pthread_attr_init(native_attr(attr)));
 }
 
-extern "C" void darwin_qos_forget_attr(const DarwinPthreadAttr* attr);
 extern "C" int darwin_pthread_attr_destroy(DarwinPthreadAttr* attr) {
     darwin_qos_forget_attr(attr);
     const int rc = pthread_attr_destroy(native_attr(attr));
@@ -929,6 +933,16 @@ std::mutex g_qos_attr_mtx;
 std::unordered_map<const void*, std::pair<int, int>> g_qos_by_attr;
 std::unordered_map<pid_t, std::pair<int, int>> g_qos_by_tid;
 pid_t g_qos_main_tid = 0;
+// The thread's entry goes with it: the kernel gives the tid to another thread later.
+struct QosByTid {
+    pid_t tid = 0;
+    ~QosByTid() {
+        if (!tid) return;
+        std::lock_guard lock(g_qos_attr_mtx);
+        g_qos_by_tid.erase(tid);
+    }
+};
+thread_local QosByTid t_qos_entry;
 
 bool known_qos_class(int qos) {
     return qos == 0x21 || qos == 0x19 || qos == 0x15 || qos == 0x11 || qos == 0x09 || qos == 0x00;
@@ -1038,6 +1052,7 @@ struct GuestThread {
     int state;                       // kRunning / kEnded / kGone (g_handle_mtx)
     bool created_here;               // by darwin_pthread_create (joinable unless detached)
     bool detached;
+    std::atomic<uint32_t> port;      // guest_set_port; 0 = not asked for yet, or the thread has ended
 };
 struct DarwinHandlerRec {  // struct __darwin_pthread_handler_rec
     void (*routine)(void*);
@@ -1112,6 +1127,7 @@ GuestThread* new_handle_locked() {
 void release_locked(GuestThread* h) {
     if (h->state == kGone) return;
     h->state = kGone;
+    h->port.store(0, std::memory_order_relaxed);
     const pthread_t host = h->host.exchange(0, std::memory_order_acq_rel);
     if (host) {
         auto it = g_handle_by_host->find(host);
@@ -1132,6 +1148,7 @@ struct ThreadEndGuard {
         if (h->state != kRunning) return;
         if (h->created_here && !h->detached) {
             h->state = kEnded;
+            h->port.store(0, std::memory_order_relaxed);
         } else {
             release_locked(h);
         }
@@ -1194,7 +1211,10 @@ pthread_t guest_pthread_self() {
 // MACH_PORT_NULL. Assassin's Creed Shadows (2026-12-18) checks a thread of its own with pthread_mach_thread_np while
 // that field still holds 0xffffffff, its "no thread yet", and expects 0 back.
 pthread_t guest_to_host(pthread_t t) {
-    if (GuestThread* h = as_handle(t)) return h->host.load(std::memory_order_acquire);
+    if (GuestThread* h = as_handle(t)) {
+        // The caller itself lives, also in its key destructors, after ThreadEndGuard took the host thread out.
+        return h == t_self ? pthread_self() : h->host.load(std::memory_order_acquire);
+    }
     if (t == 0 || pthread_equal(t, pthread_self())) return t;
     {
         std::lock_guard lock(g_handle_mtx);
@@ -1205,6 +1225,20 @@ pthread_t guest_to_host(pthread_t t) {
                  "(first 8 logged)", reinterpret_cast<void*>(t));
     }
     return 0;
+}
+
+namespace {
+GuestThread* handle_of(pthread_t t) { return pthread_equal(t, pthread_self()) ? t_self : as_handle(t); }
+}  // namespace
+uint32_t guest_port(pthread_t t) {
+    const GuestThread* h = handle_of(t);
+    return h ? h->port.load(std::memory_order_acquire) : 0;
+}
+void guest_set_port(pthread_t t, uint32_t port) {
+    GuestThread* h = handle_of(t);
+    if (!h) return;
+    std::lock_guard lock(g_handle_mtx);  // against the thread's end
+    if (h->state == kRunning) h->port.store(port, std::memory_order_release);
 }
 
 pthread_t guest_of_host(pthread_t host) {
@@ -1420,6 +1454,7 @@ extern "C" int darwin_pthread_set_qos_class_self_np(int qos_class, int relative_
         std::lock_guard lock(g_qos_attr_mtx);
         g_qos_by_tid[tid] = {qos_class, relative_priority};
     }
+    t_qos_entry.tid = tid;
     int rc = 0;
     int err = 0;
     if (known && !disabled) {
@@ -1533,8 +1568,43 @@ bool os_sync_args_valid(const void* addr, size_t size) {
 
 // Always a process-private futex, as before phase 1: the game shares no memory with another process, and a
 // private futex skips the shared-key page lookup. A SHARED flag is logged by log_os_sync_combo_once.
-long os_sync_futex(void* word, int op, uint32_t val) {
-    return syscall(SYS_futex, word, op | FUTEX_PRIVATE_FLAG, val, nullptr, nullptr, 0);
+long os_sync_futex(void* word, int op, uint32_t val, const timespec* timeout = nullptr) {
+    return syscall(SYS_futex, word, op | FUTEX_PRIVATE_FLAG, val, timeout, nullptr, 0);
+}
+
+// Blocks while the value at `addr` is `value`, for timeout_ns at most (negative: no limit). The threads still waiting
+// (>= 0) when woken or when the value already differs, or minus a Linux errno.
+int os_sync_wait(void* addr, uint64_t value, size_t size, int64_t timeout_ns) {
+    const timespec limit{static_cast<time_t>(timeout_ns / 1000000000LL), static_cast<long>(timeout_ns % 1000000000LL)};
+    const timespec* const timeout = timeout_ns < 0 ? nullptr : &limit;
+    OsSyncBucket& b = os_sync_bucket(addr);
+    long r = 0;
+    int err = 0;
+    uint32_t left = 0;
+    if (size == 4) {
+        b.waiters32.fetch_add(1, std::memory_order_relaxed);
+        r = os_sync_futex(addr, FUTEX_WAIT, static_cast<uint32_t>(value), timeout);
+        err = r < 0 ? errno : 0;
+        left = b.waiters32.fetch_sub(1, std::memory_order_relaxed) - 1;
+    } else {
+        b.waiters64.fetch_add(1, std::memory_order_seq_cst);
+        const uint32_t seq = b.seq.load(std::memory_order_seq_cst);
+        const uint64_t cur = reinterpret_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_seq_cst);
+        if (cur == value) {
+            r = os_sync_futex(&b.seq, FUTEX_WAIT, seq, timeout);
+            err = r < 0 ? errno : 0;
+        }
+        left = b.waiters64.fetch_sub(1, std::memory_order_relaxed) - 1;
+    }
+    // EAGAIN: the value (or the bucket's sequence) already differed.
+    return r == 0 || err == EAGAIN ? static_cast<int>(left) : -err;
+}
+
+int os_sync_wait_answer(int r) {
+    if (r >= 0) return r;
+    errno = -r;
+    sync_darwin_errno_from_host();  // EINTR / EFAULT / ETIMEDOUT
+    return -1;
 }
 
 }  // namespace
@@ -1545,30 +1615,31 @@ extern "C" int darwin_os_sync_wait_on_address(void* addr, uint64_t value, size_t
         *darwin_errno_ptr() = kDarwinEINVAL;
         return -1;
     }
-    OsSyncBucket& b = os_sync_bucket(addr);
-    long r = 0;
-    int err = 0;
-    if (size == 4) {
-        b.waiters32.fetch_add(1, std::memory_order_relaxed);
-        r = os_sync_futex(addr, FUTEX_WAIT, static_cast<uint32_t>(value));
-        err = r < 0 ? errno : 0;
-        const uint32_t left = b.waiters32.fetch_sub(1, std::memory_order_relaxed) - 1;
-        if (r == 0 || err == EAGAIN) return static_cast<int>(left);  // woken, or the value already differed
-    } else {
-        b.waiters64.fetch_add(1, std::memory_order_seq_cst);
-        const uint32_t seq = b.seq.load(std::memory_order_seq_cst);
-        const uint64_t cur = reinterpret_cast<std::atomic<uint64_t>*>(addr)->load(std::memory_order_seq_cst);
-        if (cur != value) {
-            return static_cast<int>(b.waiters64.fetch_sub(1, std::memory_order_relaxed) - 1);
-        }
-        r = os_sync_futex(&b.seq, FUTEX_WAIT, seq);
-        err = r < 0 ? errno : 0;
-        const uint32_t left = b.waiters64.fetch_sub(1, std::memory_order_relaxed) - 1;
-        if (r == 0 || err == EAGAIN) return static_cast<int>(left);  // woken, or the sequence moved on
+    return os_sync_wait_answer(os_sync_wait(addr, value, size, -1));
+}
+
+// The same with an end: -1 / ETIMEDOUT. The only clock is OS_CLOCK_MACH_ABSOLUTE_TIME (32), whose units are ns here; a
+// time of 0 is EINVAL, as the header says.
+extern "C" int darwin_os_sync_wait_on_address_with_timeout(void* addr, uint64_t value, size_t size, uint32_t flags,
+                                                           uint32_t clock, uint64_t timeout_ns) {
+    log_os_sync_combo_once(0, size, flags, addr, __builtin_return_address(0));
+    if (!os_sync_args_valid(addr, size) || clock != 32 || timeout_ns == 0) {
+        *darwin_errno_ptr() = kDarwinEINVAL;
+        return -1;
     }
-    errno = err;
-    sync_darwin_errno_from_host();  // EINTR / EFAULT
-    return -1;
+    return os_sync_wait_answer(
+        os_sync_wait(addr, value, size, static_cast<int64_t>(std::min<uint64_t>(timeout_ns, INT64_MAX))));
+}
+extern "C" int darwin_os_sync_wait_on_address_with_deadline(void* addr, uint64_t value, size_t size, uint32_t flags,
+                                                            uint32_t clock, uint64_t deadline) {
+    log_os_sync_combo_once(0, size, flags, addr, __builtin_return_address(0));
+    if (!os_sync_args_valid(addr, size) || clock != 32 || deadline == 0) {
+        *darwin_errno_ptr() = kDarwinEINVAL;
+        return -1;
+    }
+    const uint64_t now = darwin_mach_absolute_time();
+    const uint64_t left = deadline > now ? deadline - now : 0;
+    return os_sync_wait_answer(os_sync_wait(addr, value, size, static_cast<int64_t>(std::min<uint64_t>(left, INT64_MAX))));
 }
 
 namespace {
@@ -1619,6 +1690,45 @@ extern "C" int darwin_os_sync_wake_by_address_any(void* addr, size_t size, uint3
 
 extern "C" int darwin_os_sync_wake_by_address_all(void* addr, size_t size, uint32_t flags) {
     return os_sync_wake(2, addr, size, flags, __builtin_return_address(0));
+}
+
+// __ulock_wait / __ulock_wait2 / __ulock_wake: what the calls above are made of, and what a libc++ linked into a game
+// waits with (std::atomic::wait, std::barrier). The low byte is the kind of wait; ULF_NO_ERRNO: the error is returned
+// negated instead of through errno. ULF_WAKE_THREAD names one waiter: all are woken, and look again.
+namespace {
+constexpr uint32_t kUlfWakeAll = 0x100, kUlfWakeThread = 0x200, kUlfNoErrno = 0x01000000;
+size_t ulock_size(uint32_t operation) {
+    switch (operation & 0xFF) {
+        case 1: case 2: case 3: return 4;  // UL_COMPARE_AND_WAIT, UL_UNFAIR_LOCK, UL_COMPARE_AND_WAIT_SHARED
+        case 5: case 6: return 8;          // UL_COMPARE_AND_WAIT64, UL_COMPARE_AND_WAIT64_SHARED
+        default: return 0;
+    }
+}
+int ulock_error(uint32_t operation, int darwin_errno) {
+    if (operation & kUlfNoErrno) return -darwin_errno;
+    *darwin_errno_ptr() = darwin_errno;
+    return -1;
+}
+}  // namespace
+extern "C" int darwin_ulock_wait2(uint32_t operation, void* addr, uint64_t value, uint64_t timeout_ns, uint64_t) {
+    const size_t size = ulock_size(operation);
+    if (!os_sync_args_valid(addr, size)) return ulock_error(operation, kDarwinEINVAL);
+    const int64_t limit = timeout_ns == 0 ? -1 : static_cast<int64_t>(std::min<uint64_t>(timeout_ns, INT64_MAX));
+    const int r = os_sync_wait(addr, value, size, limit);
+    return r >= 0 ? r : ulock_error(operation, linux_errno_to_darwin(-r));
+}
+extern "C" int darwin_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout_us) {
+    return darwin_ulock_wait2(operation, addr, value, uint64_t{timeout_us} * 1000, 0);
+}
+extern "C" int darwin_ulock_wake(uint32_t operation, void* addr, uint64_t) {
+    const size_t size = ulock_size(operation);
+    if (!os_sync_args_valid(addr, size)) return ulock_error(operation, kDarwinEINVAL);
+    const int32_t before = *darwin_errno_ptr();
+    const bool all = (operation & (kUlfWakeAll | kUlfWakeThread)) != 0;
+    if (os_sync_wake(all ? 2 : 1, addr, size, 0, __builtin_return_address(0)) == 0) return 0;
+    const int32_t err = *darwin_errno_ptr();
+    *darwin_errno_ptr() = before;
+    return ulock_error(operation, err);
 }
 
 // --- sched_yield (runtime audit D2) -----------------------------------------------------------------------------------
@@ -2047,7 +2157,7 @@ struct SemChunk {
 std::atomic<SemChunk*> g_sem_chunks[kSemMaxChunks];
 std::mutex g_sem_table_mtx;        // create / destroy only
 uint32_t g_sem_next = 1;           // name 0 is MACH_PORT_NULL (guarded by g_sem_table_mtx)
-std::vector<uint32_t> g_sem_free_names;
+std::deque<uint32_t> g_sem_free_names;  // the longest free one is given out first: a late signal by an old name
 std::vector<MachSemaphore*> g_sem_free_objs;
 std::atomic<uint64_t> g_sem_signals{0}, g_sem_waits{0}, g_sem_created{0}, g_sem_bad{0};
 
@@ -2122,8 +2232,8 @@ extern "C" int darwin_mach_semaphore_create(uint32_t /*task*/, uint32_t* out_sem
     sem->legacy.store(legacy, std::memory_order_relaxed);
     uint32_t name = 0;
     if (!g_sem_free_names.empty()) {
-        name = g_sem_free_names.back();
-        g_sem_free_names.pop_back();
+        name = g_sem_free_names.front();
+        g_sem_free_names.pop_front();
     } else if ((g_sem_next >> kSemChunkBits) < kSemMaxChunks) {
         name = g_sem_next++;
     } else {

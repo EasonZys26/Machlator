@@ -235,10 +235,14 @@ std::shared_mutex g_commands_mtx;
 std::unordered_map<uint64_t, std::unique_ptr<Commands>> g_commands;
 
 Commands* commands(VkCommandBuffer cb, bool create) {
-    thread_local uint64_t t_cb = 0;
-    thread_local Commands* t_c = nullptr;
+    struct Last {
+        uint64_t cb = 0;
+        Commands* c = nullptr;
+    };
+    thread_local Last t_last;
+    Last& last = t_last;  // looked up once
     const uint64_t h = (uint64_t)cb;
-    if (t_cb == h && t_c) return t_c;
+    if (last.cb == h && last.c) return last.c;
     Commands* c = nullptr;
     {
         std::shared_lock lock(g_commands_mtx);
@@ -251,8 +255,7 @@ Commands* commands(VkCommandBuffer cb, bool create) {
         if (!slot) slot = std::make_unique<Commands>();
         c = slot.get();
     }
-    t_cb = h;
-    t_c = c;
+    last = {h, c};
     return c;
 }
 

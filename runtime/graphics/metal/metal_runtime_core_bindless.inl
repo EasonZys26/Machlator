@@ -267,6 +267,7 @@ bool ensure_bindless_infra() {
         const uint64_t st_now = stused + (g_texel_writes_on ? uint64_t{g_tbuf_slots} : 0u);
         g_r64_on = g_vk->image_atomic_int64() && !(quirks & 2048u) && stlim >= st_now + kMaxBindlessTextures;
         set_image_atomic64(g_r64_on);
+        set_buffer_atomic64(g_vk->buffer_atomic_int64());
         MLR_LOGI(kTag, "64-bit texture atomics (ulong textures, UE5 Nanite): %s (binding %u, %u slots; storage-image "
                  "limit %llu, used %llu)", g_r64_on ? "ON" : g_vk->image_atomic_int64() ? "off (limit / quirk 2048)"
                                                                                       : "off (the device has none)",
@@ -895,8 +896,10 @@ VkDescriptorSet fetch_set_for_fb(VkFramebuffer fb, const VkImageView* color_view
     VkDevice dev = g_vk->device();
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkDescriptorPool from = VK_NULL_HANDLE;
-    for (int attempt = 0; attempt < 2 && set == VK_NULL_HANDLE; ++attempt) {
-        if (attempt == 1 || g_fetch_pools.empty()) {
+    // The newest pool first, then the others: sets freed by framebuffers that went lie in any of them (until 0.5.82 only the
+    // newest was asked, and a game that keeps making framebuffers got one pool after another).
+    for (size_t attempt = 0, pools = g_fetch_pools.size(); attempt <= pools && set == VK_NULL_HANDLE; ++attempt) {
+        if (attempt == pools) {
             constexpr uint32_t kSets = 512;
             VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, kSets * kMaxColorAttachments};
             VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -910,7 +913,7 @@ VkDescriptorSet fetch_set_for_fb(VkFramebuffer fb, const VkImageView* color_view
             MLR_LOGI(kTag, "Framebuffer fetch: input attachment descriptor pool #%zu (%u sets)", g_fetch_pools.size(), kSets);
         }
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = g_fetch_pools.back();
+        ai.descriptorPool = attempt == pools ? g_fetch_pools.back() : g_fetch_pools[pools - 1 - attempt];
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &g_fetch_set_layout;
         if (vkAllocateDescriptorSets(dev, &ai, &set) == VK_SUCCESS) {

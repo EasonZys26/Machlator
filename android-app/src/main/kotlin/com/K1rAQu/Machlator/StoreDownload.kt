@@ -1174,6 +1174,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 // fetch again: a chunk with a digest of its own (Steam, GOG) against that, one without (Epic) against
                 // the CRC-32 of what was written.
                 sha.reset()
+                // A chunk with a digest of its own that is the whole file: one digest of the same bytes answers both.
+                val one = f.chunks.singleOrNull()?.let { it.id.isNotEmpty() && it.offset == 0L && it.size.toLong() == f.size } == true
+                var whole: ByteArray? = null
                 file.inputStream().use { input ->
                     for ((ci, c) in f.chunks.withIndex()) {
                         val own = c.id.isNotEmpty()
@@ -1183,14 +1186,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                             val n = input.read(buf, 0, minOf(buf.size, left))
                             if (n <= 0) break
                             sha.update(buf, 0, n)
-                            if (own) chunkSha.update(buf, 0, n) else crc.update(buf, 0, n)
+                            if (!own) crc.update(buf, 0, n) else if (!one) chunkSha.update(buf, 0, n)
                             left -= n
                         }
                         val k = key(fi, ci)
                         val was = journal.written[k]
                         val differs = when {
                             left != 0 -> true
-                            own -> !chunkSha.digest().contentEquals(c.id)
+                            own -> !(if (one) sha.digest().also { whole = it } else chunkSha.digest()).contentEquals(c.id)
                             was == null -> { unknown += ci; false }
                             else -> (was != crc.value.toInt()).also { if (it) firstRead[ci] = crc.value.toInt() }
                         }
@@ -1201,9 +1204,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                         }
                     }
                 }
-                val whole = sha.digest()
+                val digest = whole ?: sha.digest()
                 // An empty file, and a file the store lists without a hash, have nothing more to compare than the chunks.
-                ok = wrong.isEmpty() && (f.hash.isEmpty() || f.hash.all { it == 0.toByte() } || whole.contentEquals(f.hash))
+                ok = wrong.isEmpty() && (f.hash.isEmpty() || f.hash.all { it == 0.toByte() } || digest.contentEquals(f.hash))
             }
             if (ok) {
                 java.io.FileOutputStream(jf, true).use { it.write("v\t$fi\n".toByteArray()) }

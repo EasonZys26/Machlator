@@ -783,25 +783,44 @@ bool AirLowering::call_max_u(const AirInst& inst, const std::string& cname) {
     return true;
 }
 
+// A derivative of a float or half value. SPIR-V has them for 32-bit components only: a half goes through float.
+void AirLowering::lower_derivative(const AirInst& inst, uint16_t op) {
+    const uint32_t rt = map_type(inst.explicit_type);
+    uint32_t res = spv.alloc_id();
+    uint32_t v = get_val(inst.args[0]);
+    uint32_t elem = inst.explicit_type, lanes = 1;
+    if (elem < mod.types.size() && mod.types[elem].kind == AirType::Vector && !mod.types[elem].elems.empty()) {
+        lanes = std::max(2u, mod.types[elem].count);
+        elem = mod.types[elem].elems[0];
+    }
+    const bool half = elem < mod.types.size() && mod.types[elem].kind == AirType::Half;
+    const uint32_t ft = !half ? rt : lanes > 1 ? spv.type_vector(t_f32, lanes) : t_f32;
+    if (half) {
+        const uint32_t wide = spv.alloc_id();
+        spv.emit_op(115 /* OpFConvert */, {ft, wide, v});
+        v = wide;
+    }
+    spv.emit_op(op, {ft, res, v});
+    if (half) {
+        const uint32_t narrow = spv.alloc_id();
+        spv.emit_op(115 /* OpFConvert */, {rt, narrow, res});
+        res = narrow;
+    }
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
+}
+
 // air.dfdx
 bool AirLowering::call_dfdx(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.dfdx") != std::string::npos && !inst.args.empty())) return false;
-    uint32_t rt = map_type(inst.explicit_type);
-    uint32_t res = spv.alloc_id();
-    spv.emit_op(207 /* OpDPdx */, {rt, res, get_val(inst.args[0])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    lower_derivative(inst, 207 /* OpDPdx */);
     return true;
 }
 
 // air.dfdy
 bool AirLowering::call_dfdy(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.dfdy") != std::string::npos && !inst.args.empty())) return false;
-    uint32_t rt = map_type(inst.explicit_type);
-    uint32_t res = spv.alloc_id();
-    spv.emit_op(208 /* OpDPdy */, {rt, res, get_val(inst.args[0])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    lower_derivative(inst, 208 /* OpDPdy */);
     return true;
 }
 
@@ -835,11 +854,7 @@ bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname
 // air.fwidth (|dFdx| + |dFdy|): 48 Chunk0 SM5.3 fragment shaders (cache v58)
 bool AirLowering::call_fwidth(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fwidth") != std::string::npos && !inst.args.empty())) return false;
-    uint32_t rt = map_type(inst.explicit_type);
-    uint32_t res = spv.alloc_id();
-    spv.emit_op(209 /* OpFwidth */, {rt, res, get_val(inst.args[0])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    lower_derivative(inst, 209 /* OpFwidth */);
     return true;
 }
 
@@ -889,9 +904,9 @@ bool AirLowering::call_fast_rsqrt(const AirInst& inst, const std::string& cname)
     return true;
 }
 
-// air.fast_sin
+// air.fast_sin (not fast_sinh, fast_sinpi, fast_sincos: call_generic_math)
 bool AirLowering::call_fast_sin(const AirInst& inst, const std::string& cname) {
-    if (!(cname.find("air.fast_sin") != std::string::npos)) return false;
+    if (!is_builtin_name(cname, "air.fast_sin")) return false;
     if (!inst.args.empty()) {
         mod.values[inst.val_idx].spv_id = glsl1(inst, 13 /* Sin */, get_val(inst.args[0]));
         mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
@@ -899,9 +914,9 @@ bool AirLowering::call_fast_sin(const AirInst& inst, const std::string& cname) {
     return true;
 }
 
-// air.fast_cos
+// air.fast_cos (not fast_cosh, fast_cospi: call_generic_math)
 bool AirLowering::call_fast_cos(const AirInst& inst, const std::string& cname) {
-    if (!(cname.find("air.fast_cos") != std::string::npos)) return false;
+    if (!is_builtin_name(cname, "air.fast_cos")) return false;
     if (!inst.args.empty()) {
         mod.values[inst.val_idx].spv_id = glsl1(inst, 14 /* Cos */, get_val(inst.args[0]));
         mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
@@ -1180,15 +1195,13 @@ bool AirLowering::call_llvm_memset(const AirInst& inst, const std::string& cname
             if (at.bits == 16) return spv.const_u16(static_cast<uint16_t>(rep));
             if (at.bits == 32) return spv.const_u32(static_cast<uint32_t>(rep));
             if (at.bits == 64) return spv.const_u64(rep);
+        } else if (at.kind == AirType::Half) {
+            return spv.const_f16_bits(static_cast<uint16_t>(rep));
         } else if (at.kind == AirType::Float) {
-            const uint64_t bs = air_type_byte_size(mod, t);
-            if (bs == 2) return spv.const_f16_bits(static_cast<uint16_t>(rep));
-            if (bs == 4) {
-                float f;
-                const uint32_t w = static_cast<uint32_t>(rep);
-                std::memcpy(&f, &w, 4);
-                return spv.const_f32(f);
-            }
+            float f;
+            const uint32_t w = static_cast<uint32_t>(rep);
+            std::memcpy(&f, &w, 4);
+            return spv.const_f32(f);
         } else if ((at.kind == AirType::Vector || at.kind == AirType::Array) && !at.elems.empty() && at.count > 0 &&
                    at.count <= 4096) {
             const uint32_t e = fill_const(at.elems[0], depth + 1);
@@ -1880,6 +1893,25 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
         if (base == "abs" && !inst.args.empty()) {
             return finish(is_signed ? ext(5 /* SAbs */, {get_val(inst.args[0])}) : get_val(inst.args[0]));
         }
+        if ((base == "min3" || base == "max3" || base == "median3") && inst.args.size() >= 3) {
+            const uint32_t mn = is_signed ? 39 /* SMin */ : 38 /* UMin */, mx = is_signed ? 42 /* SMax */ : 41 /* UMax */;
+            const uint32_t a = get_val(inst.args[0]), b = get_val(inst.args[1]), c = get_val(inst.args[2]);
+            if (base != "median3") {
+                const uint32_t op = base == "min3" ? mn : mx;
+                const uint32_t ab = ext(op, {a, b});
+                return finish(ext(op, {ab, c}));
+            }
+            const uint32_t lo = ext(mn, {a, b}), hi = ext(mx, {a, b});
+            const uint32_t hc = ext(mn, {hi, c});
+            return finish(ext(mx, {lo, hc}));
+        }
+        if (base == "mul_hi" && inst.args.size() >= 2 && atomic_int_bits(inst.explicit_type) == 32) {
+            const uint32_t both = spv.alloc_id(), hi = spv.alloc_id();
+            spv.emit_op(is_signed ? 152 /* OpSMulExtended */ : 151 /* OpUMulExtended */,
+                        {spv.type_struct({rt, rt}), both, get_val(inst.args[0]), get_val(inst.args[1])});
+            spv.emit_op(81 /* OpCompositeExtract */, {rt, hi, both, 1});
+            return finish(hi);
+        }
         return false;
     }
     if (!is_llvm) {
@@ -2038,6 +2070,85 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
         const uint32_t ab = ext(glsl, {get_val(inst.args[0]), get_val(inst.args[1])});
         return finish(ext(glsl, {ab, get_val(inst.args[2])}));
     }
+    if (!is_llvm && inst.args.size() >= 3 && base == "fmedian3") {
+        const uint32_t a = get_val(inst.args[0]), b = get_val(inst.args[1]), c = get_val(inst.args[2]);
+        const uint32_t lo = ext(79 /* NMin */, {a, b}), hi = ext(80 /* NMax */, {a, b});
+        const uint32_t hc = ext(79 /* NMin */, {hi, c});
+        return finish(ext(80 /* NMax */, {lo, hc}));
+    }
+    if (!is_llvm && inst.args.size() >= 2 && base == "rotate" && atomic_int_bits(inst.explicit_type) == 32) {
+        // x << (n & 31) | x >> (-n & 31): a shift by 32 is undefined, so both counts are cut to 0..31.
+        const uint32_t x = get_val(inst.args[0]), n = get_val(inst.args[1]);
+        const AirType& air_t = mod.types[inst.explicit_type];
+        const uint32_t lanes = air_t.kind == AirType::Vector ? std::max(2u, air_t.count) : 1;
+        const uint32_t m31 = lanes > 1 ? spv.const_composite(rt, std::vector<uint32_t>(lanes, spv.const_u32(31))) : spv.const_u32(31);
+        const uint32_t left = op3(199 /* OpBitwiseAnd */, rt, {n, m31});
+        const uint32_t neg = op3(126 /* OpSNegate */, rt, {n});
+        const uint32_t right = op3(199 /* OpBitwiseAnd */, rt, {neg, m31});
+        const uint32_t hi = op3(196 /* OpShiftLeftLogical */, rt, {x, left});
+        const uint32_t lo = op3(194 /* OpShiftRightLogical */, rt, {x, right});
+        return finish(op3(197 /* OpBitwiseOr */, rt, {hi, lo}));
+    }
+    if (!is_llvm && inst.args.size() >= 2 && base == "fdim") {  // x - y, or 0 where x <= y; a NaN stays one
+        const uint32_t zero = float_splat(inst.explicit_type, 0.0f);
+        if (zero == 0) return false;
+        const uint32_t x = get_val(inst.args[0]), y = get_val(inst.args[1]);
+        const uint32_t le = op3(188 /* OpFOrdLessThanEqual */, bool_t, {x, y});
+        const uint32_t d = op3(131 /* OpFSub */, rt, {x, y});
+        return finish(op3(169 /* OpSelect */, rt, {le, zero, d}));
+    }
+    if (!is_llvm && !inst.args.empty() &&
+        (base == "sinpi" || base == "cospi" || base == "tanpi" || (base == "copysign" && inst.args.size() >= 2))) {
+        // In 32 bits, a half too: pi has only 11 bits in a half.
+        uint32_t elem = inst.explicit_type, lanes = 1;
+        if (elem < mod.types.size() && mod.types[elem].kind == AirType::Vector && !mod.types[elem].elems.empty()) {
+            lanes = std::max(2u, mod.types[elem].count);
+            elem = mod.types[elem].elems[0];
+        }
+        const AirType::Kind kind = elem < mod.types.size() ? mod.types[elem].kind : AirType::Void;
+        if (kind != AirType::Float && kind != AirType::Half) return false;
+        const bool half = kind == AirType::Half;
+        const uint32_t ft = lanes > 1 ? spv.type_vector(t_f32, lanes) : t_f32;
+        const auto splat = [&](uint32_t type, uint32_t c) {
+            return lanes > 1 ? spv.const_composite(type, std::vector<uint32_t>(lanes, c)) : c;
+        };
+        const auto wide = [&](uint32_t v) { return half ? op3(115 /* OpFConvert */, ft, {v}) : v; };
+        const auto done = [&](uint32_t v) { return finish(half ? op3(115 /* OpFConvert */, rt, {v}) : v); };
+        const uint32_t x = wide(get_val(inst.args[0]));
+        if (base == "copysign") {
+            const uint32_t ut = lanes > 1 ? spv.type_vector(t_u32, lanes) : t_u32;
+            const uint32_t y = wide(get_val(inst.args[1]));
+            const uint32_t xb = op3(124 /* OpBitcast */, ut, {x}), yb = op3(124 /* OpBitcast */, ut, {y});
+            const uint32_t mag = op3(199 /* OpBitwiseAnd */, ut, {xb, splat(ut, spv.const_u32(0x7FFFFFFFu))});
+            const uint32_t sgn = op3(199 /* OpBitwiseAnd */, ut, {yb, splat(ut, spv.const_u32(0x80000000u))});
+            const uint32_t bits = op3(197 /* OpBitwiseOr */, ut, {mag, sgn});
+            return done(op3(124 /* OpBitcast */, ft, {bits}));
+        }
+        const auto fext = [&](uint32_t op, uint32_t a) { return op3(12 /* OpExtInst */, ft, {glsl_ext, op, a}); };
+        // The whole periods come off before the multiplication by pi: exact, and a large x keeps its fraction.
+        const bool tan = base == "tanpi";
+        const uint32_t scaled = tan ? x : op3(133 /* OpFMul */, ft, {x, splat(ft, spv.const_f32(0.5f))});
+        const uint32_t whole = fext(2 /* RoundEven */, scaled);
+        const uint32_t periods = tan ? whole : op3(133 /* OpFMul */, ft, {whole, splat(ft, spv.const_f32(2.0f))});
+        const uint32_t rest = op3(131 /* OpFSub */, ft, {x, periods});
+        const uint32_t angle = op3(133 /* OpFMul */, ft, {rest, splat(ft, spv.const_f32(3.14159265358979f))});
+        return done(fext(tan ? 15 /* Tan */ : base == "sinpi" ? 13 /* Sin */ : 14 /* Cos */, angle));
+    }
+    if (!is_llvm && base == "sincos" && !inst.args.empty()) {  // returns the sine; the cosine goes to the pointer
+        const uint32_t x = get_val(inst.args[0]);
+        const uint32_t s = ext(13 /* Sin */, {x});
+        const auto to = inst.args.size() >= 2 ? local_ptrs.find(inst.args[1]) : local_ptrs.end();
+        if (to != local_ptrs.end() && to->second.elem_spv_type == rt && to->second.storage != kSpvStorageWorkgroup) {
+            spv.emit_op(62 /* OpStore */, {to->second.spv_ptr, ext(14 /* Cos */, {x})});
+        } else {
+            static std::atomic<bool> s_told{false};
+            if (!s_told.exchange(true)) {
+                MLR_LOGW("AIR2SPV", "%s: %s: the cosine's address is of a kind not handled, it is not written", fn.name.c_str(),
+                         cname.c_str());
+            }
+        }
+        return finish(s);
+    }
     const Op* table = is_llvm ? kLlvm : kAir;
     const size_t n = is_llvm ? std::size(kLlvm) : std::size(kAir);
     for (size_t i = 0; i < n; ++i) {
@@ -2173,6 +2284,42 @@ bool AirLowering::call_simd_is_helper_thread(const AirInst& inst, const std::str
     return true;
 }
 
+// Width of an integer type's component, 0 for any other type.
+uint32_t AirLowering::atomic_int_bits(uint32_t air_type) const {
+    if (air_type >= mod.types.size()) return 0;
+    const AirType* t = &mod.types[air_type];
+    if (t->kind == AirType::Vector && !t->elems.empty() && t->elems[0] < mod.types.size()) t = &mod.types[t->elems[0]];
+    return t->kind == AirType::Int ? t->bits : 0;
+}
+
+// Declares 64-bit atomics on device memory; false with fail_reason set where they cannot be had: in threadgroup memory
+// (Metal has none there), and on a device without them (buffer_atomic64(), metal_shaders.hpp).
+bool AirLowering::use_int64_atomics(bool threadgroup, const std::string& what) {
+    if (threadgroup || !buffer_atomic64()) {
+        fail_reason = "Unsupported " + what + (threadgroup ? " (64 bits in threadgroup memory)" : " (the device has no 64-bit atomics)");
+        return false;
+    }
+    spv.add_capability(12 /* Int64Atomics */);
+    return true;
+}
+
+// atomic_max_explicit / atomic_min_explicit of a device atomic_ulong, the only 64-bit atomics on memory that Metal has:
+// air.atomic.global.max.u.i64(ptr, value, order, scope, volatile) returns nothing. A thread outside the grid or a bad
+// address goes to the write sink, as for the other atomics (store_addr_of).
+bool AirLowering::atomic_minmax64(const AirInst& inst, const std::string& cname, const std::string& opn, bool is_signed) {
+    const uint32_t air_t = inst.args[1] < mod.values.size() ? mod.values[inst.args[1]].type_id : ~0u;
+    if ((opn != "min" && opn != "max") || air_t >= mod.types.size() || mod.types[air_t].kind != AirType::Int ||
+        mod.types[air_t].bits != 64) {
+        return false;
+    }
+    if (!use_int64_atomics(local_ptrs.count(inst.args[0]) != 0, "call " + cname)) return true;
+    const uint32_t rt = map_type(air_t), ptr = spv.alloc_id(), old = spv.alloc_id();
+    spv.emit_op(120 /* OpConvertUToPtr */, {spv.type_pointer(kSpvStoragePhysicalStorageBuffer, rt), ptr, store_addr_of(inst.args[0])});
+    const uint16_t op = opn == "min" ? (is_signed ? 236 : 237) : (is_signed ? 238 : 239);  // OpAtomicSMin / UMin / SMax / UMax
+    spv.emit_op(op, {rt, old, ptr, spv.const_u32(1 /* Device */), spv.const_u32(0 /* Relaxed */), get_val(inst.args[1])});
+    return true;
+}
+
 // air.atomic.global., air.atomic.local.
 bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cname) {
     if (!(cname.rfind("air.atomic.global.", 0) == 0 || cname.rfind("air.atomic.local.", 0) == 0) || inst.args.empty()) {
@@ -2185,7 +2332,15 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
     std::string opn = rest.substr(0, rest.find('.'));
     if (opn == "load" || opn == "store") return atomic_load_store(inst, cname, opn == "store");
     if (opn == "cmpxchg") return atomic_cmpxchg(inst, cname);
-    if (inst.args.size() < 2 || inst.val_idx == ~0u) return false;
+    if (inst.args.size() < 2) return false;
+    if (inst.val_idx == ~0u) return atomic_minmax64(inst, cname, opn, rest.find(".s.") != std::string::npos);
+    // Vulkan has atomics on 32 and 64 bits only.
+    if (const uint32_t bits = atomic_int_bits(inst.explicit_type); bits == 8 || bits == 16) {
+        fail_reason = "Unsupported call " + cname + " (no atomics on " + std::to_string(bits) + "-bit integers)";
+        return true;
+    } else if (bits == 64 && !use_int64_atomics(local_ptrs.count(inst.args[0]) != 0, "call " + cname)) {
+        return true;
+    }
     bool is_signed = rest.find(".s.") != std::string::npos;
     uint16_t op = 0;
     if (opn == "add") op = 234;
@@ -2229,8 +2384,7 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
 
 // air.atomic.<space>.load / .store of a 32-bit integer: OpAtomicLoad / OpAtomicStore, relaxed (Metal has no other order),
 // on the device address (store_addr_of: an inactive thread or a bad address goes to the write sink, as for the other
-// atomics) or on the threadgroup variable. 64-bit ones stay unsupported: the device is made without the int64 atomics
-// features (VK_KHR_shader_atomic_int64).
+// atomics) or on the threadgroup variable. Metal has no 64-bit ones.
 bool AirLowering::atomic_load_store(const AirInst& inst, const std::string& cname, bool store) {
     if (inst.args.size() < (store ? 2u : 1u) || (!store && inst.val_idx == ~0u)) return false;
     const uint32_t pvi = inst.args[0];
@@ -2435,8 +2589,11 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
         return false;
     }
     // Subgroup reductions (fragment/compute only; Adreno lacks subgroup ops in vertex).
-    bool is_f = cname.find(".f") != std::string::npos && cname.find(".u.") == std::string::npos &&
-                cname.find(".s.") == std::string::npos;
+    uint32_t red_t = inst.explicit_type;  // the component's type: a vector's name has no ".f" (.v4f32)
+    if (red_t < mod.types.size() && mod.types[red_t].kind == AirType::Vector && !mod.types[red_t].elems.empty()) {
+        red_t = mod.types[red_t].elems[0];
+    }
+    const bool is_f = red_t < mod.types.size() && (mod.types[red_t].kind == AirType::Float || mod.types[red_t].kind == AirType::Half);
     bool is_s = cname.find(".s.") != std::string::npos;
     uint16_t op = 0;
     if (cname.rfind("air.simd_or.", 0) == 0) op = 360;

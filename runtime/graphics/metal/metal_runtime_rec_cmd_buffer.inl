@@ -121,7 +121,7 @@ struct PsoVariant {
     RtSignature sig;
     bool debug_vs = false;  // built with the fullscreen debug vertex stub
     bool clamp = false;     // static depthClampEnable (g_static_depth_clamp)
-    VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;  // points / lines: PrimitiveClassScope
+    VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;  // points / lines: class_pipeline
     PsoPool::Slot slot{};
     PsoVariant* next = nullptr;
 };
@@ -313,6 +313,8 @@ void leave_out_draw(MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPipelineS
 // PSO (resolve_pso_pipeline refused it for this pass: no input attachments or no set), whose draws are dropped.
 // An encoder whose pipeline was still being built when it was set (pso_pending) asks again: ready now = it is bound by
 // this draw; not ready = this draw is left out, or put off (pso_slot, draw_pipeline).
+// What is returned is the encoder's pipeline from here on. Up to 0.5.82 the main pipeline was returned without being bound
+// by anyone but an indirect command buffer: the draw ran with the pipeline of the draw before it, or with none.
 VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
     if (!pso) return VK_NULL_HANDLE;
     if (enc->pso_pending) {
@@ -324,52 +326,45 @@ VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderP
         }
     }
     if (pso->fetch) return VK_NULL_HANDLE;
-    return render_pso_main_pipeline(enc, pso, DrawWait::kNoVariant);
+    // Made for other attachment formats than this pass has: not valid in it.
+    if (enc->active_render_pass != VK_NULL_HANDLE && !(enc->active_sig == pso->sig)) return VK_NULL_HANDLE;
+    const VkPipeline p = render_pso_main_pipeline(enc, pso, DrawWait::kNoVariant);
+    if (p != VK_NULL_HANDLE) {
+        enc->bound_pipeline = p;
+        enc->vb_pipe_rebound = true;
+        enc->pipe_pending = true;
+    }
+    return p;
 }
 
-// Sets the primitive type of one draw (cmd_set_primitive_type) and, for points and lines, binds the pipeline's variant of
-// that topology class; the encoder's own pipeline is bound again when the scope ends. Until 0.3.8 point and line draws
-// were dropped. Held under the recording lock, around the draw. A vertex shader that writes no [[point_size]] leaves
-// the size of its points to the driver.
-struct PrimitiveClassScope {
-    MlrMTLRenderCommandEncoder* enc;
-    bool ok = true, swapped = false;
-    PrimitiveClassScope(MlrMTLRenderCommandEncoder* e, uint64_t prim, bool no_raster) : enc(e) {
-        ok = cmd_set_primitive_type(enc->rec, prim, no_raster);
-        MlrMTLRenderPipelineState* pso = enc->active_pso;
-        if (!ok || no_raster || prim > 2 || !pso) return;
-        const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 &&
-                           g_depth_clamp_allowed.load(std::memory_order_relaxed);
-        t_gfx_pending = {};
-        const bool waits = std::exchange(enc->draws_wait, true);  // too late to put the draw off
-        const VkPipeline p = pso->tess ? VK_NULL_HANDLE : resolve_pso_variant(enc, pso, false, clamp, primitive_topology(prim));
-        enc->draws_wait = waits;
-        if (p == VK_NULL_HANDLE && t_gfx_pending.missing) {
-            leave_out_draw(enc, pso);
-            ok = false;
-            return;
-        }
-        if (p == VK_NULL_HANDLE) {
-            static std::atomic<uint64_t> s_failed{0};
-            const uint64_t n = s_failed.fetch_add(1, std::memory_order_relaxed) + 1;
-            if ((n & (n - 1)) == 0) {
-                MLR_LOGW(kTag, "draw with MTLPrimitiveType %llu skipped: its pipeline could not be made (%llu so far, vs=%s)",
-                         static_cast<unsigned long long>(prim), static_cast<unsigned long long>(n), fn_tag(pso->vertex_fn));
-            }
-            ok = false;
-            return;
-        }
-        vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        swapped = true;
+// Points and lines are drawn with a variant of the encoder's pipeline (Vulkan's dynamic topology stays inside the class a
+// pipeline was made for; until 0.3.8 such draws were dropped). `out`: that variant, for apply_raster_state_locked; null =
+// the draw takes the encoder's own pipeline. False = the draw is left out. Called before the recording lock is taken: a
+// variant that is not there yet is waited for or built here. A vertex shader that writes no [[point_size]] leaves the size
+// of its points to the driver.
+bool class_pipeline(MlrMTLRenderCommandEncoder* enc, uint64_t prim, bool no_raster, VkPipeline& out) {
+    out = VK_NULL_HANDLE;
+    MlrMTLRenderPipelineState* pso = enc->active_pso;
+    if (no_raster || prim > 2 || !pso) return true;
+    const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 &&
+                       g_depth_clamp_allowed.load(std::memory_order_relaxed);
+    t_gfx_pending = {};
+    const bool waits = std::exchange(enc->draws_wait, true);  // too late to put the draw off
+    if (!pso->tess) out = resolve_pso_variant(enc, pso, false, clamp, primitive_topology(prim));
+    enc->draws_wait = waits;
+    if (out != VK_NULL_HANDLE) return true;
+    if (t_gfx_pending.missing) {
+        leave_out_draw(enc, pso);
+        return false;
     }
-    ~PrimitiveClassScope() {
-        if (!swapped) return;
-        const VkPipeline p = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
-        if (p != VK_NULL_HANDLE) vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    static std::atomic<uint64_t> s_failed{0};
+    const uint64_t n = s_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+        MLR_LOGW(kTag, "draw with MTLPrimitiveType %llu skipped: its pipeline could not be made (%llu so far, vs=%s)",
+                 static_cast<unsigned long long>(prim), static_cast<unsigned long long>(n), fn_tag(pso->vertex_fn));
     }
-    PrimitiveClassScope(const PrimitiveClassScope&) = delete;
-    PrimitiveClassScope& operator=(const PrimitiveClassScope&) = delete;
-};
+    return false;
+}
 
 // MTLLoadAction (0 DontCare, 1 Load, 2 Clear) / MTLStoreAction (0 DontCare, else stored) for depth/stencil.
 VkAttachmentLoadOp ds_load_op(uint64_t la) {

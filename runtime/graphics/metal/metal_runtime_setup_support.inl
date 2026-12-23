@@ -31,6 +31,9 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
 #define MLR_FX_OBJ(cls, T, FT, getter, setter, field)                                                                \
     objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, FT* v) { if (d) d->field = v; })); \
     objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
+#define MLR_FX_TEX(cls, T, getter, setter, field)  /* a texture the object holds */                                    \
+    objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, MlrMTLTexture* v) { if (d) hold(d->field, v); })); \
+    objc::register_method(cls, getter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL) -> void* { return d ? d->field : nullptr; }))
 
     for (objc::ObjcClass* cls : {g_cls_fx_temporal_desc, g_cls_fx_spatial_desc}) {
         objc::register_method(cls, "init", default_init_imp<D>());
@@ -69,9 +72,9 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
             }));
     }
 
-    // A scaler holds its exposure texture and reactive mask (MetalFX's properties are strong): a game may set them once
-    // and drop its own reference, and FSR 3.1 reads them at every encode.
-    static auto hold = [](MlrMTLTexture*& slot, MlrMTLTexture* t) {
+    // A scaler and an interpolator hold their textures (MetalFX's properties are strong): a game may set one once and drop
+    // its own reference, and every encode reads them.
+    static auto hold = [](auto*& slot, std::remove_reference_t<decltype(slot)> t) {
         if (slot == t) return;
         if (t) objc::retain_object(t);
         if (slot) objc::release_object(slot);
@@ -90,10 +93,10 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         s->reset = true;
         objc::set_object_dtor(s, +[](objc::ObjcObject* o) {
             auto* sc = static_cast<S*>(o);
-            hold(sc->exposure, nullptr);
-            hold(sc->reactive, nullptr);
-            mtlfx::fsr3::retire_state(sc->fsr3);  // until 0.4.16 FSR 3.1's images stayed behind with every scaler released
-            sc->fsr3 = nullptr;
+            for (MlrMTLTexture** t : {&sc->color, &sc->depth, &sc->motion, &sc->output, &sc->exposure, &sc->reactive}) {
+                hold(*t, nullptr);
+            }
+            mtlfx::release_images(sc);
         });
         MLR_LOGI(kTag,
                  "MTLFX: new %s scaler in=%llux%llu out=%llux%llu fmt color=%llu depth=%llu motion=%llu out=%llu "
@@ -137,16 +140,12 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         reinterpret_cast<objc::IMP>(+[](D* d, objc::SEL, void*, void*) -> void* { return make_scaler(d, false); }));
 
     for (objc::ObjcClass* cls : {g_cls_fx_temporal, g_cls_fx_spatial}) {
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "colorTexture", "setColorTexture:", color);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "depthTexture", "setDepthTexture:", depth);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "motionTexture", "setMotionTexture:", motion);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "outputTexture", "setOutputTexture:", output);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "exposureTexture", "setExposureTexture:", exposure);
-        MLR_FX_OBJ(cls, S, MlrMTLTexture, "reactiveMaskTexture", "setReactiveMaskTexture:", reactive);
-        objc::register_method(cls, "setExposureTexture:",
-            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLTexture* t) { if (s) hold(s->exposure, t); }));
-        objc::register_method(cls, "setReactiveMaskTexture:",
-            reinterpret_cast<objc::IMP>(+[](S* s, objc::SEL, MlrMTLTexture* t) { if (s) hold(s->reactive, t); }));
+        MLR_FX_TEX(cls, S, "colorTexture", "setColorTexture:", color);
+        MLR_FX_TEX(cls, S, "depthTexture", "setDepthTexture:", depth);
+        MLR_FX_TEX(cls, S, "motionTexture", "setMotionTexture:", motion);
+        MLR_FX_TEX(cls, S, "outputTexture", "setOutputTexture:", output);
+        MLR_FX_TEX(cls, S, "exposureTexture", "setExposureTexture:", exposure);
+        MLR_FX_TEX(cls, S, "reactiveMaskTexture", "setReactiveMaskTexture:", reactive);
         MLR_FX_OBJ(cls, S, void, "fence", "setFence:", fence);
         MLR_FX_F32(cls, S, "preExposure", "setPreExposure:", pre_exposure);
         MLR_FX_F32(cls, S, "jitterOffsetX", "setJitterOffsetX:", jitter_x);
@@ -205,6 +204,13 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         const objc::ObjcObject hdr = *static_cast<objc::ObjcObject*>(&f->desc);
         f->desc = *d;
         *static_cast<objc::ObjcObject*>(&f->desc) = hdr;
+        // Its sizes are the scaler's at every encode: a game that makes a new scaler first may drop this one before that.
+        if (f->desc.scaler) objc::retain_object(f->desc.scaler);
+        objc::set_object_dtor(f, +[](objc::ObjcObject* o) {
+            auto* fi = static_cast<FI*>(o);
+            for (MlrMTLTexture** t : {&fi->color, &fi->prev_color, &fi->depth, &fi->motion, &fi->output, &fi->ui}) hold(*t, nullptr);
+            hold(fi->desc.scaler, nullptr);
+        });
         f->reset = true;
         f->id = g_stat_mtlfx_interp_created.fetch_add(1, std::memory_order_relaxed) + 1;
         mtlfx::fg_snap::note_created();
@@ -229,12 +235,12 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     objc::register_method(g_cls_fx_interp_desc, "newFrameInterpolatorWithDevice:compiler:",
         reinterpret_cast<objc::IMP>(+[](FD* d, objc::SEL, void*, void*) -> void* { return make_interpolator(d); }));
 
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "colorTexture", "setColorTexture:", color);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "prevColorTexture", "setPrevColorTexture:", prev_color);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "depthTexture", "setDepthTexture:", depth);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "motionTexture", "setMotionTexture:", motion);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "outputTexture", "setOutputTexture:", output);
-    MLR_FX_OBJ(g_cls_fx_interp, FI, MlrMTLTexture, "uiTexture", "setUITexture:", ui);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "colorTexture", "setColorTexture:", color);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "prevColorTexture", "setPrevColorTexture:", prev_color);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "depthTexture", "setDepthTexture:", depth);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "motionTexture", "setMotionTexture:", motion);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "outputTexture", "setOutputTexture:", output);
+    MLR_FX_TEX(g_cls_fx_interp, FI, "uiTexture", "setUITexture:", ui);
     MLR_FX_OBJ(g_cls_fx_interp, FI, void, "fence", "setFence:", fence);
     MLR_FX_F32(g_cls_fx_interp, FI, "deltaTime", "setDeltaTime:", delta_time);
     MLR_FX_F32(g_cls_fx_interp, FI, "nearPlane", "setNearPlane:", near_plane);
@@ -286,6 +292,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
 #undef MLR_FX_BOOL
 #undef MLR_FX_F32
 #undef MLR_FX_OBJ
+#undef MLR_FX_TEX
 }
 
 void storage_write_selftest() {
@@ -606,7 +613,7 @@ void key_pipeline_cache_by_driver() {
     }
 
     constexpr size_t kKeepOtherDrivers = 2;
-    std::vector<std::pair<fs::file_time_type, fs::path>> others;
+    std::vector<std::pair<fs::file_time_type, fs::path>> others;  // one entry a driver: its .bin and its list have one name
     std::error_code ec;
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         // A driver that keeps its pipelines itself has no .bin, only its list (psolib_list_path) and the particle kernels.
@@ -618,7 +625,13 @@ void key_pipeline_cache_by_driver() {
         const fs::path bin = ent.path().parent_path() / n;
         if (bin.extension() != ".bin" || n.rfind("vk_pipeline_cache", 0) != 0 || bin == fs::path(p)) continue;
         std::error_code tec;
-        others.emplace_back(fs::last_write_time(ent.path(), tec), bin);
+        const fs::file_time_type at = fs::last_write_time(ent.path(), tec);
+        const auto same = std::find_if(others.begin(), others.end(), [&](const auto& o) { return o.second == bin; });
+        if (same == others.end()) {
+            others.emplace_back(at, bin);
+        } else {
+            same->first = std::max(same->first, at);
+        }
     }
     std::sort(others.begin(), others.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     for (size_t i = kKeepOtherDrivers; i < others.size(); ++i) {

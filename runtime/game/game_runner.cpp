@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <csetjmp>
 #include <csignal>
 #include <cstdio>
@@ -89,7 +90,7 @@ extern "C" uint64_t darwin_reported_memory_override();       // darwin_sysctl_en
 
 extern "C" void darwin_set_qos_mapping_enabled(bool enabled);  // darwin_threads.cpp
 extern "C" void darwin_set_epic_exchange_code(const char* code);  // darwin_sysctl_env.cpp (eos_login)
-extern "C" void darwin_set_program_args(int argc, char** argv, char** envp);  // darwin_sysctl_env.cpp
+extern "C" void darwin_set_program_args(int argc, char** argv);  // darwin_sysctl_env.cpp
 
 // Calls fn(arg) with the stack pointer at stack_top (16-byte aligned) and returns on the caller's stack. An ordinary
 // out-of-line call for the compiler (every caller-saved register, v0-v31 included, is clobbered as by any call;
@@ -515,16 +516,6 @@ bool g_prev_saved[NSIG] = {};
 std::atomic<pid_t> g_crash_tid{0};      // thread writing the report; 0 = none yet
 std::atomic<bool> g_crash_report_done{false};
 
-// A finished report lets its thread write another one (report_fault, the trace path): a guest's own signals are not
-// crashes and can come one after the other on one thread - No Man's Sky's HttpClient probes with SIGILL, the game
-// then takes a SIGSEGV, each wants its own report. Nothing is released while a report is being written, so a report
-// that faults into itself still stops at the first line.
-void release_report_gate() {
-    if (!g_crash_report_done.load(std::memory_order_acquire)) return;
-    pid_t self = static_cast<pid_t>(gettid());
-    g_crash_tid.compare_exchange_strong(self, 0, std::memory_order_acq_rel);
-}
-
 bool is_real_handler(const struct sigaction& sa) {
     return (sa.sa_flags & SA_SIGINFO) ? sa.sa_sigaction != nullptr
                                       : (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN);
@@ -587,6 +578,7 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
         errno = saved_errno;
         return;
     }
+    g_crash_report_done.store(false, std::memory_order_release);
 #if defined(__aarch64__)
     uintptr_t pc = uc ? static_cast<uintptr_t>(uc->uc_mcontext.pc) : 0;
     uintptr_t lr = uc ? static_cast<uintptr_t>(uc->uc_mcontext.regs[30]) : 0;
@@ -690,6 +682,10 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
     int fd = get_log_file_fd();
     if (fd >= 0) ::fsync(fd);
     g_crash_report_done.store(true, std::memory_order_release);
+    // A guest's own signals are not crashes and can come one after the other, on any thread - No Man's Sky's HttpClient
+    // probes with SIGILL, the game then takes a SIGSEGV -, each wants its own report, and so does a crash after them.
+    // Released only here: a report that faults into itself still stops at the first line.
+    if (follow_up) g_crash_tid.store(0, std::memory_order_release);
     errno = saved_errno;
 }
 
@@ -785,9 +781,11 @@ constexpr int64_t kStallNs = 2'500'000'000LL;
 constexpr int kMaxStallDumps = 3;
 constexpr int kMaxSampleFrames = 24;
 
+constexpr pid_t kSampleDone = INT_MAX;
 struct ThreadSample {
-    std::atomic<int> state{0};  // 0 idle, 1 requested, 2 captured
-    std::atomic<pid_t> tid{0};
+    // 0 idle; a thread's id: asked; the same negative: its handler is writing; kSampleDone. In one word, so that a thread
+    // that answers after the wait has ended cannot write into the sample of the next one.
+    std::atomic<pid_t> state{0};
     int count = 0;
     uintptr_t frames[kMaxSampleFrames]{};
 };
@@ -805,8 +803,9 @@ bool probe_read16(uintptr_t addr, uintptr_t out[2]) {
 
 void sample_handler(int, siginfo_t*, void* uctx_raw) {
     const int saved_errno = errno;
-    if (g_sample.state.load(std::memory_order_acquire) == 1 &&
-        g_sample.tid.load(std::memory_order_acquire) == static_cast<pid_t>(syscall(SYS_gettid))) {
+    const pid_t me = static_cast<pid_t>(syscall(SYS_gettid));
+    pid_t asked = me;
+    if (g_sample.state.compare_exchange_strong(asked, -me, std::memory_order_acq_rel)) {
 #if defined(__aarch64__)
         auto* uc = static_cast<ucontext_t*>(uctx_raw);
         int n = 0;
@@ -828,7 +827,7 @@ void sample_handler(int, siginfo_t*, void* uctx_raw) {
         (void)uctx_raw;
         g_sample.count = 0;
 #endif
-        g_sample.state.store(2, std::memory_order_release);
+        g_sample.state.store(kSampleDone, std::memory_order_release);
     }
     errno = saved_errno;
 }
@@ -873,23 +872,21 @@ std::string thread_name(pid_t tid) {
 
 // Interrupts one thread and waits up to `wait_ms` for its call chain (g_sample).
 bool capture_thread(pid_t tid, int wait_ms) {
+    for (int i = 0; i < wait_ms && g_sample.state.load(std::memory_order_acquire) < 0; ++i) usleep(1000);
+    if (g_sample.state.load(std::memory_order_acquire) < 0) return false;  // a late handler still writes
     // Drain stale bytes a late handler might have left in the probe pipe.
     uintptr_t junk[2];
     while (::read(g_probe_pipe[0], junk, sizeof(junk)) > 0) {}
     g_sample.count = 0;
-    g_sample.tid.store(tid, std::memory_order_release);
-    g_sample.state.store(1, std::memory_order_release);
+    g_sample.state.store(tid, std::memory_order_release);
     if (syscall(SYS_tgkill, getpid(), tid, sample_signal()) != 0) {
         g_sample.state.store(0, std::memory_order_release);
         return false;
     }
-    bool captured = false;
-    for (int i = 0; i < wait_ms && !captured; ++i) {
-        captured = g_sample.state.load(std::memory_order_acquire) == 2;
-        if (!captured) usleep(1000);
-    }
-    g_sample.state.store(0, std::memory_order_release);
-    return captured;
+    for (int i = 0; i < wait_ms && g_sample.state.load(std::memory_order_acquire) != kSampleDone; ++i) usleep(1000);
+    pid_t asked = tid;
+    if (g_sample.state.compare_exchange_strong(asked, 0, std::memory_order_acq_rel)) return false;  // no answer: taken back
+    return asked == kSampleDone;
 }
 
 // What the kernel counts for a thread (/proc/self/task/<tid>/stat, schedstat, wchan).
@@ -1686,8 +1683,8 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
     const std::string file = std::string(g_crash_dump_dir) + "/machlator_relaunch";
     const std::string tmp = file + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
-    const bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    if (f) std::fclose(f);
+    bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (f && std::fclose(f) != 0) ok = false;  // a full disk shows here
     if (!ok || std::rename(tmp.c_str(), file.c_str()) != 0) {
         MLR_LOGE(kTag, "spawn('%s'): %s could not be written (errno %d)", target.c_str(), file.c_str(), errno);
         return darwin::kDarwinEIO;
@@ -2812,11 +2809,14 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     for (std::string& a : args) game_argv.push_back(a.data());
     game_argv.push_back(nullptr);
     const int game_argc = static_cast<int>(game_argv.size()) - 1;
-    char* envp[] = {nullptr};
+    // main()'s own list of the variables, as the kernel hands it over: a later setenv may move `environ`.
+    std::vector<char*> envp;
+    for (char** e = environ; e && *e; ++e) envp.push_back(*e);
+    envp.push_back(nullptr);
     char* apple[] = {exe_copy.data(), nullptr};
 
-    darwin_set_program_args(game_argc, game_argv.data(), envp);  // for _NSGetArgc / _NSGetArgv, read before main()
-    GameStart start{&dyld, &trampolines, entry, game_argc, game_argv.data(), envp, apple, -1};
+    darwin_set_program_args(game_argc, game_argv.data());  // for _NSGetArgc / _NSGetArgv, read before main()
+    GameStart start{&dyld, &trampolines, entry, game_argc, game_argv.data(), envp.data(), apple, -1};
     // The game asks for its stack's bounds (IL2CPP's Boehm GC scans the main thread from sp up to
     // pthread_get_stackaddr_np): they are this mapping's, not the thread's original stack.
     uint8_t* const stack_lo = static_cast<uint8_t*>(stack_mem) + stack_pg;
@@ -2866,7 +2866,6 @@ void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, Gam
 void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up) {
     // A signal a guest handler takes is not a crash, and one thread can take several of them (an app's own probes):
     // each gets its own report once the previous one finished.
-    if (follow_up) release_report_gate();
     write_fault_report(sig, info_raw, uctx_raw, follow_up);
 }
 

@@ -509,29 +509,22 @@ void* new_enumerator(CFArrayObj* arr, objc::ObjcClass* cls = nullptr, std::strin
     return objc::autorelease_object(e);
 }
 
-// for-in over a dictionary walks its keys: the key objects of the last walk of each dictionary, kept until its next one.
-std::mutex g_dict_walk_mtx;
-struct DictWalk {
-    std::vector<void*> keys;
-    std::vector<void*> made;  // those key_object made: +1 each
-};
-std::unordered_map<const void*, DictWalk> g_dict_walk_keys;
-size_t dict_fast_enum(CFDictObj* d, objc::SEL, FastEnumState* st, void**, size_t) {
-    if (!d || !st || st->state != 0 || d->kv.empty()) return 0;
-    DictWalk walk;
-    for (const auto& kv : d->kv) {
-        void* key = key_object(d->kv, kv.first);
-        walk.keys.push_back(key);
-        if (key_is_made(key)) walk.made.push_back(key);
-    }
-    std::lock_guard lock(g_dict_walk_mtx);
-    DictWalk& slot = g_dict_walk_keys[d];
-    std::swap(slot, walk);
-    for (void* k : walk.made) release_any(k);
+// for-in over a dictionary walks its keys, a caller's buffer at a time; the dictionary has the key objects (DictStore).
+// Until 0.5.82 the next loop over it freed the keys of the one before: a loop inside a loop over the same dictionary, or
+// two threads, read freed strings.
+size_t dict_fast_enum(CFDictObj* d, objc::SEL, FastEnumState* st, void** objects, size_t room) {
+    if (!d || !st || !objects) return 0;
+    if (st->state == 0) st->extra[0] = st->extra[1] = st->extra[2] = 0;
+    const size_t n = d->kv.walk(st->extra, objects, room, +[](const DictStore& kv, const std::string& k, bool* made) -> void* {
+        void* plain = nullptr;
+        if (cf_plain_key_value(k, &plain)) return plain;
+        *made = !cf_key_needs_object(k);
+        return key_object(kv, k);
+    });
     st->state = 1;
-    st->items = slot.keys.data();
+    st->items = objects;
     st->mutations = &g_no_mutations;
-    return slot.keys.size();
+    return n;
 }
 
 // =====================================================================================================================

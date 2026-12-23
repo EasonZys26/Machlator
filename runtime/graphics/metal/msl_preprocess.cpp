@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <string>
@@ -19,6 +20,7 @@ struct PpTok {
     Kind kind = Punct;
     std::string text;
     std::vector<std::string> hide;  // macros that must not expand this token again (the macro's own expansion)
+    bool apart = false;             // a macro's expansion begins or ended right before it: never one token with what precedes it
 };
 
 struct Macro {
@@ -30,6 +32,13 @@ struct Macro {
 
 bool is_ident_start(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; }
 bool is_ident_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+// Whether two tokens written without a space between them might be read as one.
+bool would_join(char a, char b) {
+    const auto word = [](char c) { return is_ident_char(c) || c == '.'; };
+    const auto sign = [](char c) { return std::strchr("+-*/%<>=!&|^:.#", c) != nullptr; };
+    return (word(a) && word(b)) || (sign(a) && sign(b));
+}
 
 // Splits a line (or a run of lines) into preprocessing tokens. Newlines are Space tokens of their own.
 std::vector<PpTok> pp_tokenize(const std::string& s) {
@@ -57,11 +66,11 @@ std::vector<PpTok> pp_tokenize(const std::string& s) {
             i = j;
         } else if (std::isdigit(static_cast<unsigned char>(c)) ||
                    (c == '.' && i + 1 < n && std::isdigit(static_cast<unsigned char>(s[i + 1])))) {
-            // pp-number: digits, letters, dots, and e+ / e- / p+ / p- exponent signs.
+            // pp-number: digits, letters, dots, and e+ / e- / p+ / p- exponent signs; 1'000 is written 1000 from here on.
             size_t j = i + 1;
             while (j < n) {
                 const char d = s[j];
-                if (is_ident_char(d) || d == '.') {
+                if (is_ident_char(d) || d == '.' || (d == '\'' && j + 1 < n && is_ident_char(s[j + 1]))) {
                     ++j;
                 } else if ((d == '+' || d == '-') && (s[j - 1] == 'e' || s[j - 1] == 'E' || s[j - 1] == 'p' ||
                                                      s[j - 1] == 'P')) {
@@ -72,6 +81,7 @@ std::vector<PpTok> pp_tokenize(const std::string& s) {
             }
             t.kind = PpTok::Number;
             t.text = s.substr(i, j - i);
+            std::erase(t.text, '\'');
             i = j;
         } else if (c == '"' || c == '\'') {
             size_t j = i + 1;
@@ -153,9 +163,13 @@ public:
                 size_t j = k + 1;
                 bool closed = false;
                 uint32_t newlines = 0;
+                for (size_t s = 0; s < k; ++s) newlines += q[s].text == "\n";
                 for (; j < q.size(); ++j) {
-                    const PpTok& a = q[j];
-                    if (a.text == "\n") ++newlines;
+                    PpTok& a = q[j];
+                    if (a.text == "\n") {
+                        ++newlines;
+                        a.text = " ";
+                    }
                     if (a.kind == PpTok::Punct && a.text == "(") {
                         ++depth;
                     } else if (a.kind == PpTok::Punct && a.text == ")") {
@@ -207,6 +221,8 @@ public:
             for (auto& r : repl) {
                 if (r.kind == PpTok::Ident) r.hide.insert(r.hide.end(), hide.begin(), hide.end());
             }
+            if (!repl.empty()) repl.front().apart = true;
+            if (!q.empty()) q.front().apart = true;
             q.insert(q.begin(), repl.begin(), repl.end());
         }
         return true;
@@ -267,6 +283,24 @@ public:
     bool eval_condition(const std::vector<PpTok>& toks, size_t i, uint32_t line, int64_t& value) {
         std::vector<PpTok> pre;
         for (; i < toks.size(); ++i) {
+            // __has_feature(x), __has_include(<x>), __has_attribute(x) ...: nothing beyond the language itself is promised.
+            if (toks[i].kind == PpTok::Ident && toks[i].text.rfind("__has_", 0) == 0 && !macros.count(toks[i].text)) {
+                size_t k = i + 1;
+                while (k < toks.size() && toks[k].kind == PpTok::Space) ++k;
+                if (k < toks.size() && toks[k].text == "(") {
+                    for (int depth = 0; k < toks.size(); ++k) {
+                        if (toks[k].text == "(") ++depth;
+                        if (toks[k].text == ")" && --depth == 0) break;
+                    }
+                    if (k >= toks.size()) return fail(line, 1, toks[i].text + "( without ')'");
+                    PpTok r;
+                    r.kind = PpTok::Number;
+                    r.text = "0";
+                    pre.push_back(r);
+                    i = k;
+                    continue;
+                }
+            }
             if (toks[i].kind == PpTok::Ident && toks[i].text == "defined") {
                 size_t k = i + 1;
                 while (k < toks.size() && toks[k].kind == PpTok::Space) ++k;
@@ -333,6 +367,7 @@ private:
                                       a.begin() + static_cast<std::ptrdiff_t>(e));
         };
         const auto& body = m.body;
+        bool apart = false;  // the next token of the body follows an argument or a pasted token
         auto next_non_space = [&](size_t k) {
             ++k;
             while (k < body.size() && body[k].kind == PpTok::Space) ++k;
@@ -376,6 +411,8 @@ private:
                     right.push_back(body[a]);
                 }
                 std::string joined = out.back().text;
+                const size_t at = out.size() - 1;
+                const bool was_apart = out.back().apart;
                 out.pop_back();
                 if (!right.empty()) {
                     joined += right.front().text;
@@ -383,6 +420,8 @@ private:
                 }
                 for (auto& r : pp_tokenize(joined)) out.push_back(std::move(r));
                 for (auto& r : right) out.push_back(std::move(r));
+                if (at < out.size()) out[at].apart = was_apart;
+                apart = true;
                 k = a;
                 continue;
             }
@@ -390,7 +429,9 @@ private:
             if (p >= 0) {
                 // Raw when the next token is '##', fully expanded otherwise.
                 const size_t a = next_non_space(k);
-                const std::vector<PpTok> raw = trimmed(args[static_cast<size_t>(p)]);
+                std::vector<PpTok> raw = trimmed(args[static_cast<size_t>(p)]);
+                if (!raw.empty()) raw.front().apart = true;
+                apart = true;
                 if (a < body.size() && body[a].text == "##") {
                     out.insert(out.end(), raw.begin(), raw.end());
                     // An empty argument before '##' is a placemarker (C11 6.10.3.3): the paste joins the right side
@@ -400,11 +441,13 @@ private:
                 } else {
                     std::vector<PpTok> ex;
                     if (!expand(raw, ex, line)) return false;
+                    if (!ex.empty()) ex.front().apart = true;
                     out.insert(out.end(), ex.begin(), ex.end());
                 }
                 continue;
             }
             out.push_back(t);
+            if (std::exchange(apart, false)) out.back().apart = true;
         }
         out.erase(std::remove_if(out.begin(), out.end(),
                                  [](const PpTok& x) { return x.kind == PpTok::Punct && x.text.empty(); }),
@@ -525,9 +568,9 @@ private:
             const bool mod = !mul && !div && accept("%");
             if (!mul && !div && !mod) return v;
             const int64_t r = unary();
-            if ((div || mod) && r == 0) {
-                fail(line_, 1, "division by zero in #if expression");
-                return 0;
+            if ((div || mod) && r == 0) {  // `N != 0 && 10 / N > 2`: most likely the side that does not count
+                v = 0;
+                continue;
             }
             v = mul ? v * r : div ? v / r : v % r;
         }
@@ -586,11 +629,14 @@ private:
 std::string strip_comments(const std::string& s) {
     std::string o;
     o.reserve(s.size());
-    size_t i = 0;
+    size_t i = s.rfind("\xEF\xBB\xBF", 0) == 0 ? 3 : 0;  // a byte order mark
     const size_t n = s.size();
     while (i < n) {
         const char c = s[i];
-        if (c == '"' || c == '\'') {
+        if (c == '\'' && i > 0 && std::isdigit(static_cast<unsigned char>(s[i - 1])) && i + 1 < n && is_ident_char(s[i + 1])) {
+            o += c;  // 1'000
+            ++i;
+        } else if (c == '"' || c == '\'') {
             size_t j = i + 1;
             while (j < n && s[j] != c && s[j] != '\n') {
                 if (s[j] == '\\' && j + 1 < n) ++j;
@@ -684,6 +730,8 @@ bool preprocess(const std::string& src, const std::vector<std::pair<std::string,
         if (!pp.expand(pp_tokenize(chunk), ex, chunk_first)) return false;
         uint32_t nl = 0;
         for (const auto& t : ex) {
+            // `x-LIMIT` with LIMIT defined as -1 is x - -1, not x--1.
+            if (t.apart && !out.empty() && !t.text.empty() && would_join(out.back(), t.text[0])) out += ' ';
             out += t.text;
             if (t.text == "\n") ++nl;
         }
