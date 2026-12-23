@@ -611,7 +611,7 @@ public:
         if (depth_starts) started = frame + 1;
         Seen& s = passes_[attachments];
         if (s.frames == 0 || frame - s.last > 3) {  // new, or back after a pause: counted anew
-            s = {frame, 1};
+            s = {frame, 1, 0};
         } else if (frame != s.last) {
             s.last = frame;
             if (s.frames < 3) ++s.frames;
@@ -645,6 +645,27 @@ public:
         return all && it != passes_.end() && (it->second.frames >= 3 || (view && view_seen_));
     }
 
+    // A pipeline such a pass can do without for a moment was not there in this frame, when it was set or drawn with.
+    void lacks(uint64_t frame, uint64_t attachments) {
+        std::lock_guard lock(mtx_);
+        if (const auto it = passes_.find(attachments); it != passes_.end()) it->second.lacked = frame + 1;
+    }
+    // How many passes lacked a draw when they were drawn for the last time, as far as kAgain frames tell: each is told once. A
+    // picture that is kept has a hole then. Too many, for the targets of a place the player has left count as well.
+    static constexpr uint64_t kAgain = 300;
+    size_t not_again(uint64_t frame) {
+        std::lock_guard lock(mtx_);
+        size_t n = 0;
+        for (auto& [id, s] : passes_) {
+            if (s.lacked == 0) continue;
+            const bool again = s.last >= s.lacked;
+            if (!again && frame < s.last + kAgain) continue;
+            n += again ? 0 : 1;
+            s.lacked = 0;
+        }
+        return n;
+    }
+
     // For the log: how many frames the pass was seen in (3 = at least that), and how many ago its depth buffer was started
     // anew (-1: never, as far as is known).
     struct Look {
@@ -668,6 +689,7 @@ private:
     struct Seen {
         uint64_t last = 0;
         uint32_t frames = 0;
+        uint64_t lacked = 0;  // the frame + 1 a draw was last left out in; 0 = none, or told
     };
     std::mutex mtx_;
     std::unordered_map<uint64_t, Seen> passes_;

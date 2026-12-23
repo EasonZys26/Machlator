@@ -238,6 +238,7 @@ VkPipeline gfx_slot_pipeline(PsoPool::Slot& slot, const MlrMTLRenderCommandEncod
     if (left_out || (can_be_put_off(why) && !enc->draws_wait)) {
         if (!g_pso_pool.missing(slot, left_out ? BuildRank::kWanted : BuildRank::kNeeded)) return slot.value;
         t_gfx_pending = {true, left_out ? nullptr : &slot, why};
+        if (left_out) g_pass_history.lacks(g_present_count.load(std::memory_order_relaxed), enc->att_hash);
         return VK_NULL_HANDLE;
     }
     const int64_t t0 = steady_now_ns();
@@ -307,6 +308,13 @@ void log_pso_pool_window(double secs) {
                  "%.0f ms at most", secs, static_cast<unsigned long long>(d.wanted),
                  static_cast<double>(d.wanted_ns) * 1e-6 / static_cast<double>(d.wanted),
                  static_cast<double>(g_pso_pool.stats.wanted_max_ns.exchange(0, std::memory_order_relaxed)) * 1e-6);
+    }
+    if (const size_t n = g_pass_history.not_again(g_present_count.load(std::memory_order_relaxed))) {
+        static uint64_t s_all = 0;
+        s_all += n;
+        MLR_LOGI(kTag, "Render passes that lacked a draw when they were last drawn, and not drawn again for %llu frames: %zu, %llu in "
+                 "this run (a hole in what they drew stays, if the game still uses it)",
+                 static_cast<unsigned long long>(PassHistory::kAgain), n, static_cast<unsigned long long>(s_all));
     }
     if (d.aside + d.aside_wanted + d.aside_built != 0) {
         MLR_LOGI(kTag, "Render pipelines set aside %.1fs: %llu more (not drawn with in earlier runs), a draw asked for %llu, %llu "
