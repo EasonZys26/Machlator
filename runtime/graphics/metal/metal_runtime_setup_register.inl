@@ -1980,12 +1980,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
 
     g_cls_vtx_attr_arr = objc::register_class("MTLVertexAttributeDescriptorArray", nsobj, sizeof(MlrMTLVertexAttributeArray));
     objc::register_method(g_cls_vtx_attr_arr, "objectAtIndexedSubscript:", reinterpret_cast<objc::IMP>(+[](MlrMTLVertexAttributeArray* a, objc::SEL, uint64_t i) -> void* {
-        if (a && i < kMtlMaxVertexSlots) return a->items[i];
+        if (a && i < kMtlMaxVertexSlots) return vtx_item(a->items[i], g_cls_vtx_attr);
         MLR_LOGW(kTag, "MTLVertexAttributeDescriptorArray[%llu]: index out of range", static_cast<unsigned long long>(i));
         return nullptr;
     }));
     objc::register_method(g_cls_vtx_attr_arr, "setObject:atIndexedSubscript:", reinterpret_cast<objc::IMP>(+[](MlrMTLVertexAttributeArray* a, objc::SEL, MlrMTLVertexAttributeDesc* v, uint64_t i) {
-        if (!a || i >= kMtlMaxVertexSlots || !a->items[i]) return;
+        if (!a || i >= kMtlMaxVertexSlots || !vtx_item(a->items[i], g_cls_vtx_attr)) return;
         construct_defaults(a->items[i]);
         if (v && v->isa == g_cls_vtx_attr) {  // copied, like Metal
             a->items[i]->format = v->format;
@@ -1995,12 +1995,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }));
     g_cls_vtx_layout_arr = objc::register_class("MTLVertexBufferLayoutDescriptorArray", nsobj, sizeof(MlrMTLVertexLayoutArray));
     objc::register_method(g_cls_vtx_layout_arr, "objectAtIndexedSubscript:", reinterpret_cast<objc::IMP>(+[](MlrMTLVertexLayoutArray* a, objc::SEL, uint64_t i) -> void* {
-        if (a && i < kMtlMaxVertexSlots) return a->items[i];
+        if (a && i < kMtlMaxVertexSlots) return vtx_item(a->items[i], g_cls_vtx_layout);
         MLR_LOGW(kTag, "MTLVertexBufferLayoutDescriptorArray[%llu]: index out of range", static_cast<unsigned long long>(i));
         return nullptr;
     }));
     objc::register_method(g_cls_vtx_layout_arr, "setObject:atIndexedSubscript:", reinterpret_cast<objc::IMP>(+[](MlrMTLVertexLayoutArray* a, objc::SEL, MlrMTLVertexBufferLayoutDesc* v, uint64_t i) {
-        if (!a || i >= kMtlMaxVertexSlots || !a->items[i]) return;
+        if (!a || i >= kMtlMaxVertexSlots || !vtx_item(a->items[i], g_cls_vtx_layout)) return;
         construct_defaults(a->items[i]);
         if (v && v->isa == g_cls_vtx_layout) {
             a->items[i]->stride = v->stride;

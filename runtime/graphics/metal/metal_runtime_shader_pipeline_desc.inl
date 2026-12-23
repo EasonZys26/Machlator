@@ -826,8 +826,10 @@ void psocolor_set_fmt(MlrMTLRenderPipelineColorAttachment* c, objc::SEL, uint64_
 
 // Fills a (calloc'd or reused) MTLVertexDescriptor with Metal defaults: every attribute Invalid/0/0, every
 // layout stride 0 / PerVertex / rate 1. Sub-objects are kept when present so pointers handed out stay valid.
-// A vertex descriptor owns its two arrays and their 31 + 31 items (they are handed out by -attributes / -layouts
-// and live as long as the descriptor, as in Metal).
+// A vertex descriptor owns its two arrays and their items (they are handed out by -attributes / -layouts and live as
+// long as the descriptor, as in Metal). Of the 31 + 31 items only those the game asked for, or that a copied descriptor
+// had set, exist (vtx_item): a missing one means Metal's defaults to every reader here. A game that keeps its pipeline
+// descriptors had all 62 for each of them (Path of Exile 2: 6239 descriptors, 386818 items).
 void vtxdesc_dtor(objc::ObjcObject* o) {
     auto* d = static_cast<MlrMTLVertexDescriptor*>(o);
     if (d->attrs) {
@@ -845,19 +847,24 @@ void vtxdesc_dtor(objc::ObjcObject* o) {
         d->layouts = nullptr;
     }
 }
+// The item in `slot` of a vertex descriptor's array, made with Metal's defaults when it is not there yet. Atomic: reading
+// one descriptor on several threads is allowed, and a read makes the item.
+template <typename T>
+T* vtx_item(T*& slot, objc::ObjcClass* cls) {
+    T* it = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+    if (it) return it;
+    T* made = alloc_with_defaults<T>(cls);
+    if (__atomic_compare_exchange_n(&slot, &it, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return made;
+    if (made) objc::release_object(made);
+    return it;
+}
 MlrMTLVertexDescriptor* vtxdesc_reset(MlrMTLVertexDescriptor* d) {
     if (!d) return nullptr;
     objc::set_object_dtor(d, &vtxdesc_dtor);
     if (!d->attrs) d->attrs = alloc_with_defaults<MlrMTLVertexAttributeArray>(g_cls_vtx_attr_arr);
     if (!d->layouts) d->layouts = alloc_with_defaults<MlrMTLVertexLayoutArray>(g_cls_vtx_layout_arr);
-    for (auto*& a : d->attrs->items) {
-        if (!a) a = alloc_with_defaults<MlrMTLVertexAttributeDesc>(g_cls_vtx_attr);
-        else construct_defaults(a);
-    }
-    for (auto*& l : d->layouts->items) {
-        if (!l) l = alloc_with_defaults<MlrMTLVertexBufferLayoutDesc>(g_cls_vtx_layout);
-        else construct_defaults(l);
-    }
+    for (auto* a : d->attrs->items) construct_defaults(a);  // nullptr: nothing to do
+    for (auto* l : d->layouts->items) construct_defaults(l);
     return d;
 }
 // Objects made by a plain +alloc without -init (calloc'd) get their sub-objects on first access.
@@ -873,16 +880,23 @@ void* vtxdesc_init(MlrMTLVertexDescriptor* self, objc::SEL) {
 void vtxdesc_copy_values(MlrMTLVertexDescriptor* dst, const MlrMTLVertexDescriptor* src) {
     vtxdesc_reset(dst);
     if (!src || src->isa != g_cls_vtx_desc) return;
+    // `dst` has the defaults now: an item of `src` that has them too needs none there.
     for (uint32_t i = 0; i < kMtlMaxVertexSlots; ++i) {
-        if (src->attrs && src->attrs->items[i]) {
-            dst->attrs->items[i]->format = src->attrs->items[i]->format;
-            dst->attrs->items[i]->offset = src->attrs->items[i]->offset;
-            dst->attrs->items[i]->buffer_index = src->attrs->items[i]->buffer_index;
+        const auto* a = src->attrs ? __atomic_load_n(&src->attrs->items[i], __ATOMIC_ACQUIRE) : nullptr;
+        if (a && (a->format != 0 || a->offset != 0 || a->buffer_index != 0)) {
+            if (auto* to = vtx_item(dst->attrs->items[i], g_cls_vtx_attr)) {
+                to->format = a->format;
+                to->offset = a->offset;
+                to->buffer_index = a->buffer_index;
+            }
         }
-        if (src->layouts && src->layouts->items[i]) {
-            dst->layouts->items[i]->stride = src->layouts->items[i]->stride;
-            dst->layouts->items[i]->step_function = src->layouts->items[i]->step_function;
-            dst->layouts->items[i]->step_rate = src->layouts->items[i]->step_rate;
+        const auto* l = src->layouts ? __atomic_load_n(&src->layouts->items[i], __ATOMIC_ACQUIRE) : nullptr;
+        if (l && (l->stride != 0 || l->step_function != 1 || l->step_rate != 1)) {
+            if (auto* to = vtx_item(dst->layouts->items[i], g_cls_vtx_layout)) {
+                to->stride = l->stride;
+                to->step_function = l->step_function;
+                to->step_rate = l->step_rate;
+            }
         }
     }
 }
