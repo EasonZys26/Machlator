@@ -447,6 +447,18 @@ bool ensure_bindless_infra() {
     set_ubo_cbuffers_exact(g_vk->ubo_cbuffers() && g_vk->ubo_cbuffers_exact());  // Mali: bound at the buffer's own address
     set_clip_distance_emulated(g_vk->clip_distance_emulated());  // Mali: no shaderClipDistance
     set_aligned_word_loads(g_vk->gpu().mali());  // Mali: vector loads need the alignment stated
+    if (g_vk->gpu().mali()) {
+        // PanVK spills what is loaded at the top of a shader (metal_shaders.hpp set_const_hoist). What Arm's own compiler
+        // does with it is not known: the loads stay as they were there, and the launcher has a switch to compare.
+        const bool panvk = g_vk->gpu().panvk();
+        const char* asked = std::getenv("MACHLATOR_MALI_CONST_HOIST");  // 0 / 1: whatever the driver
+        const bool chosen = asked != nullptr && *asked != '\0';
+        const bool hoist = chosen ? std::strcmp(asked, "0") != 0 : !panvk;
+        set_const_hoist(hoist);
+        MLR_LOGI(kTag, "Shader constants (Mali, %s): %s%s", panvk ? "PanVK" : "Arm's driver",
+                 hoist ? "read at the top of the shader" : "read where they are used",
+                 chosen ? " (MACHLATOR_MALI_CONST_HOIST)" : "");
+    }
     VkDescriptorSetLayout set_layouts[3] = {g_bindless_set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t n_set_layouts = 1;
     if (g_vk->ubo_cbuffers()) {
