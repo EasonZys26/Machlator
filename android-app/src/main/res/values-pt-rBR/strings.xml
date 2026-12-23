@@ -155,6 +155,7 @@
     <string name="switch_factory_objects">Jogos empacotados pelo nxnative: arquivos, textos e descrições de shaders lidos para o jogo são liberados após o uso. \"0\" = ficam na memória até o jogo terminar.</string>
     <string name="switch_metal4_scaler">Jogos empacotados pelo nxnative com MetalFX escolhido nas configurações: o MetalFX amplia a imagem. \"0\" = o jogo não o encontra e amplia a imagem do seu jeito.</string>
     <string name="switch_icb_unpack">Para comparar. Os lotes de desenhos que o próprio chip gráfico prepara (Assassin\'s Creed Shadows) passam por uma cópia do buffer de comandos do jogo, como até a 0.5.88, e não direto das tabelas do jogo.</string>
+    <string name="switch_pass_overlap">Teste de velocidade para Mali da Arm: o chip gráfico processa as formas de uma passagem enquanto ainda preenche os pixels da anterior, onde nada do que elas precisam pode vir dela. Compare o FPS no mesmo lugar com ele e sem ele e veja se há formas piscando ou faltando. Não tem efeito em outros chips gráficos.</string>
     <string name="switch_row_loads">Teste de velocidade. Os shaders leem as matrizes de ossos e os dados de instâncias em linhas inteiras, não número por número. Compare o FPS no mesmo lugar com ele e sem ele. A primeira inicialização com ele cria os shaders de novo.</string>
     <string name="blue">Azul</string>
     <string name="bottom_menu">Menu inferior</string>
