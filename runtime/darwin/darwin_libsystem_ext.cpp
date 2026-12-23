@@ -62,6 +62,7 @@
 #include "guest_pthread.hpp"
 #include "icmp_dgram.hpp"
 #include "darwin_libarchive.hpp"
+#include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
 
 namespace machlator::darwin {
@@ -3252,8 +3253,14 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (r != 0) set_err(linux_errno_to_darwin(errno));
         return r;
     });
-    reg(sys, "_thread_switch", +[](uint32_t, int, uint32_t) -> int {
-        sched_yield();
+    // thread_switch(thread, option, time): with SWITCH_OPTION_WAIT 2 and OSLOCK_WAIT 5 (milliseconds) or
+    // DISPATCH_CONTENTION 3 (microseconds) the thread sleeps that long, with the others it gives way, as sched_yield.
+    // Spin locks call it between their tries.
+    reg(sys, "_thread_switch", +[](uint32_t, int option, uint32_t time) -> int {
+        const uint64_t ns = option == 2 || option == 5 ? time * 1'000'000ull : option == 3 ? time * 1'000ull : 0;
+        if (ns == 0) return darwin_sched_yield();  // 0 = KERN_SUCCESS
+        const timespec ts{static_cast<time_t>(ns / 1'000'000'000), static_cast<long>(ns % 1'000'000'000)};
+        ::nanosleep(&ts, nullptr);
         return kKernSuccess;
     });
     reg(sys, "_mach_approximate_time", +[]() -> uint64_t {
