@@ -157,9 +157,6 @@ public:
     // waits for the threads that have the others.
     void wait_all(Slot* const* slots, size_t n) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto since = [](auto t) {
-            return static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - t).count());
-        };
         std::unique_lock lock(mtx_);
         stats.waiting.store(++waiting_, std::memory_order_relaxed);
         if (any_job()) work_cv_.notify_all();  // more threads may work now
@@ -179,10 +176,13 @@ public:
         stats.waiting.store(--waiting_, std::memory_order_relaxed);
         // The thread that does those set aside does none while somebody waits here, and nobody else tells it of the end.
         if (!waiting_ && !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
-        stats.stood_ns.fetch_add(since(t0), std::memory_order_relaxed);
+        // One end for both: a thread put aside between two readings of the clock had waited longer than it stood.
+        const auto end = std::chrono::steady_clock::now();
+        const auto until_end = [end](auto t) { return static_cast<uint64_t>(std::chrono::nanoseconds(end - t).count()); };
+        stats.stood_ns.fetch_add(until_end(t0), std::memory_order_relaxed);
         if (waited) {
             stats.waits.fetch_add(1, std::memory_order_relaxed);
-            stats.wait_ns.fetch_add(since(t1), std::memory_order_relaxed);
+            stats.wait_ns.fetch_add(until_end(t1), std::memory_order_relaxed);
         }
     }
 
