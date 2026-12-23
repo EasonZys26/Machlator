@@ -807,7 +807,7 @@ bool wait_gpu(uint64_t seq, int64_t max_ns) {
     if (g_completed_seq.load(std::memory_order_acquire) >= seq) return true;
     std::unique_lock lock(g_cq_mtx);
     return g_done_cv.wait_for(lock, std::chrono::nanoseconds(max_ns),
-                              [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
+                              [seq] { return seq_there(g_completed_seq, g_completed_wanted, seq); });
 }
 
 uint64_t g_shortened MLR_GUARDED_BY(g_mtx) = 0;

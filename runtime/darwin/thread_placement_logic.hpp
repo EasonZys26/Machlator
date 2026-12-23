@@ -187,7 +187,7 @@ inline constexpr double kFrameStayShare = 0.02;  // ... and stays one down to th
 inline bool background_name(std::string_view n) {
     static constexpr std::string_view kNames[] = {"Background", "AssetGarbageCol", "BatchDeleteObj", "mlr-sched-smp",
                                                   "mlr-adpf-scan", "mlr-unity-log", "mlr-aud-stats", "mlr-gpu-clock",
-                                                  "mlr-mali-hwcnt", "mlr-defaults"};
+                                                  "mlr-mali-hwcnt", "mlr-defaults", "mlr-log"};
     for (std::string_view p : kNames) {
         if (n.substr(0, p.size()) == p) return true;
     }

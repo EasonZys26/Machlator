@@ -1978,7 +1978,9 @@ void register_darwin_symbols(
         for (size_t i = 0; i < n; ++i) d = static_cast<uint8_t>(d | (x[i] ^ y[i]));
         return d != 0;
     });
-    reg("_pthread_yield_np", +[]() { ::sched_yield(); });
+    // sched_yield under another name, as on a Mac: a wait filled with it sleeps between its calls as well once it is long
+    // (up to 0.5.89 it went past that and kept a core busy to its end). The answer in x0 is not looked at.
+    reg("_pthread_yield_np", &darwin_sched_yield);
     reg("_sigemptyset", +[](uint32_t* set) -> int { *set = 0; return 0; });  // macOS sigset_t: 32 bits, signal n = bit n-1
     reg("_sigaddset", +[](uint32_t* set, int sig) -> int { *set |= 1u << (static_cast<unsigned>(sig - 1) & 31); return 0; });
     // compiler-rt's calls for atomics whose size the compiler does not handle inline: one lock for all of them.

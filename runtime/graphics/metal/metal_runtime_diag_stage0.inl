@@ -487,7 +487,7 @@ struct Window {
     uint64_t frames = 0;
 };
 std::mutex g_win_mtx;
-std::condition_variable g_win_cv;
+auto& g_win_cv = *new std::condition_variable;  // never destroyed: the sampler may wait on it while the process ends
 Window g_win;  // under g_win_mtx
 void log_sched(double secs);
 
@@ -514,14 +514,20 @@ void sampler_main() {
         clocks[i] = KeptFile(path);
     }
     auto next = std::chrono::steady_clock::now() + sample_period();
+    auto last_window = next;
     for (;;) {
         Window w;
         {
             std::unique_lock lk(g_win_mtx);
+            // The windows come with frames, every 10 s. None for longer (a load, the app in the background): the samples
+            // stop until the next one. Not with performance diagnostics: a long load is what they are switched on for.
+            const bool away = !g_perf_diag && next - last_window > std::chrono::seconds(20);
+            if (away) g_win_cv.wait(lk, [] { return g_win.secs != 0.0; });
             while (g_win.secs == 0.0 && g_win_cv.wait_until(lk, next) != std::cv_status::timeout) {}
             w = std::exchange(g_win, Window{});
         }
         if (w.secs > 0.0) {
+            last_window = std::chrono::steady_clock::now();
             log_cpu_threads_window(w.secs, w.frames);
             log_sched(w.secs);
             std::lock_guard lk(g_smp_mtx);

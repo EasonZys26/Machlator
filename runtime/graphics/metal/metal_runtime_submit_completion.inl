@@ -430,12 +430,29 @@ struct PendingCompletion {
 };
 std::mutex g_cq_mtx;
 std::condition_variable g_cq_cv;    // new work for the completion thread
-std::condition_variable g_done_cv;  // g_completed_seq advanced
+std::condition_variable g_done_cv;  // g_completed_seq or g_handled_seq reached one that is waited for
 std::deque<PendingCompletion> g_cq;
 std::atomic<uint64_t> g_completed_seq{0};
 // ... and its signals and completed handlers have run: what -waitUntilCompleted waits for (Metal returns from it after
 // the handlers).
 std::atomic<uint64_t> g_handled_seq{0};
+// The lowest submission a thread at g_done_cv waits for, for each of the two (g_cq_mtx); ~0 = none. The completion thread
+// signals only when it is reached: up to 0.5.89 every command buffer woke every waiter twice, so the present thread, which
+// waits for the last one of a frame, ran for each of the frame's.
+uint64_t g_completed_wanted = ~0ull, g_handled_wanted = ~0ull;
+// The condition of such a wait. It runs before each time the thread sleeps, with g_cq_mtx held.
+bool seq_there(const std::atomic<uint64_t>& at, uint64_t& wanted, uint64_t seq) {
+    if (at.load(std::memory_order_acquire) >= seq) return true;
+    wanted = std::min(wanted, seq);
+    return false;
+}
+// g_cq_mtx held. True: somebody waits for this one, all are to be woken; who waits for a later one says so again.
+bool seq_reached(std::atomic<uint64_t>& at, uint64_t& wanted, uint64_t seq) {
+    at.store(seq, std::memory_order_release);
+    if (seq < wanted) return false;
+    wanted = ~0ull;
+    return true;
+}
 thread_local bool t_completion_thread = false;
 // The item the completion thread works on (used by that thread only): it is no longer in g_cq.
 uint64_t g_cq_now_seq = 0;
@@ -1029,14 +1046,15 @@ void completion_thread_main() {
             dt.seq.store(pc.seq, std::memory_order_release);
         }
         std::vector<LateSignal> late_signals;
+        bool wanted = false;
         {
             std::lock_guard lock(g_cq_mtx);
-            g_completed_seq.store(pc.seq, std::memory_order_release);
+            wanted = seq_reached(g_completed_seq, g_completed_wanted, pc.seq);
             for (; !g_late_signals.empty() && g_late_signals.front().seq <= pc.seq; g_late_signals.pop_front()) {
                 late_signals.push_back(g_late_signals.front());
             }
         }
-        g_done_cv.notify_all();
+        if (wanted) g_done_cv.notify_all();
 
         for (const auto& s : pc.sync.signals) {
             // MTLSharedEvent values only move forward.
@@ -1073,9 +1091,9 @@ void completion_thread_main() {
         }
         {
             std::lock_guard lock(g_cq_mtx);
-            g_handled_seq.store(pc.seq, std::memory_order_release);
+            wanted = seq_reached(g_handled_seq, g_handled_wanted, pc.seq);
         }
-        g_done_cv.notify_all();
+        if (wanted) g_done_cv.notify_all();
         for (MlrCAMetalDrawable* d : pc.sync.presented) {
             d->presented_time = static_cast<double>(done_ns) * 1e-9;
             std::vector<void*> hs;
@@ -1395,7 +1413,7 @@ bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
     scheduled_dispatch::HandlerWaits waits;
     std::unique_lock lock(g_cq_mtx);
     return g_done_cv.wait_for(lock, std::chrono::nanoseconds(max_ns),
-                              [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
+                              [seq] { return seq_there(g_completed_seq, g_completed_wanted, seq); });
 }
 
 // -waitUntilCompleted from a handler that runs on the completion thread, for a buffer this thread has yet to complete:
@@ -1455,11 +1473,11 @@ void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     } else {
         scheduled_dispatch::HandlerWaits waits;
         std::unique_lock lock(g_cq_mtx);
-        g_done_cv.wait(lock, [cb] { return g_completed_seq.load(std::memory_order_acquire) >= cb->submit_seq; });
+        g_done_cv.wait(lock, [cb] { return seq_there(g_completed_seq, g_completed_wanted, cb->submit_seq); });
         // From inside a handler: the handlers cannot be waited for. Elsewhere at most two seconds, so a handler that
         // itself waits for this thread is a hitch and a log line, not a hang.
         if (!scheduled_dispatch::t_handler_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
-                return g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq;
+                return seq_there(g_handled_seq, g_handled_wanted, cb->submit_seq);
             })) {
             static std::atomic<uint32_t> s_log{0};
             if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {

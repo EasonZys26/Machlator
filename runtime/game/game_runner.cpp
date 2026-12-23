@@ -1103,8 +1103,14 @@ void stall_sampler_main(bool short_pauses) {
     const int64_t started = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
+    // While frames come, the next look is due when the last one of them would be a stall, or at the end of the slow
+    // stretch's window: a wake-up every 2.5 s, where it was four a second until 0.5.89, and a stall is seen the moment it is one.
+    constexpr int64_t kPollNs = 250'000'000, kAwayPollNs = 1'000'000'000, kLeastNs = 1'000'000;
+    int64_t sleep_ns = kPollNs;
     while (dumps < kMaxStallDumps || in_stall || slow_dumps < 3) {
-        usleep(pauses && pauses->active() ? PauseWatch::kPollUs : 250 * 1000);
+        if (pauses && pauses->active()) sleep_ns = PauseWatch::kPollUs * int64_t{1000};
+        std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+        sleep_ns = kPollNs;
         gfx::metal::MetalPerfStats ps;
         gfx::metal::get_perf_stats(ps);
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1157,6 +1163,10 @@ void stall_sampler_main(bool short_pauses) {
                      static_cast<double>(ps.last_present_ns - stall_from) * 1e-9,
                      static_cast<unsigned long long>(ps.total_frames - 1),
                      static_cast<unsigned long long>(ps.total_frames));
+        }
+        if (!in_stall || ps.surface_lost) {
+            const int64_t next = ps.surface_lost ? now + kAwayPollNs : ps.last_present_ns + kStallNs;
+            sleep_ns = std::max(kLeastNs, std::min(next, window_from + kSlowWindowNs) - now);  // both lie ahead here
         }
     }
     MLR_LOGI(kTag, "Frame-stall sampler finished (%d dumps)", dumps);
