@@ -522,9 +522,11 @@ void psolib_record_compute(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t 
 }
 
 // PSO library graphics state, line format "R" (0.1.23+; MRT + depth/stencil):
-//   R <vs> <fs> <raster> <ds_fmt> <n> {<fmt> <blendEnable> <srcC> <dstC> <opC> <srcA> <dstA> <opA> <mask>} x n [DC] [V2:...]
+//   R <vs> <fs> <raster> <ds_fmt> <n> {<fmt> <blendEnable> <srcC> <dstC> <opC> <srcA> <dstA> <opA> <mask>} x n [DC] [AC]
+//     [MS<samples>] [V2:...]
 // DC (0.1.234+): the static depth-clamp variant (g_static_depth_clamp); older builds reject such a line.
 // AC (Machlator 0.1.93+): alphaToCoverage on (BlendStates::alpha_to_coverage); likewise rejected by older builds.
+// MS2, MS4 (0.5.96+): the samples a pixel of a multisampled pass; likewise.
 // Older "G" lines (single color attachment, no depth) are still read by the warm-up.
 std::string psolib_graphics_line(uint64_t kv, uint64_t kf, bool raster, const RtSignature& sig, const BlendStates& blend,
                                  const VertexInputState* vin, bool depth_clamp) {
@@ -543,6 +545,7 @@ std::string psolib_graphics_line(uint64_t kv, uint64_t kf, bool raster, const Rt
     }
     if (depth_clamp) state += " DC";
     if (blend.alpha_to_coverage) state += " AC";
+    if (sig.samples > 1) state += " MS" + std::to_string(sig.samples);
     if (vin) state += " " + vin->key;
     return state;
 }
@@ -636,7 +639,7 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
         if (sig.color[i] == VK_FORMAT_UNDEFINED) continue;
         VkAttachmentDescription a{};
         a.format = sig.color[i];
-        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.samples = static_cast<VkSampleCountFlagBits>(sig.samples);
         a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -650,7 +653,7 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     if (sig.ds != VK_FORMAT_UNDEFINED) {
         VkAttachmentDescription a{};
         a.format = sig.ds;
-        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.samples = static_cast<VkSampleCountFlagBits>(sig.samples);
         a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -758,7 +761,7 @@ struct GfxFixedState {
         rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
         rs.lineWidth = 1.0f;
 
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(sig.samples);
         ms.alphaToCoverageEnable = (blend.alpha_to_coverage && rasterization_enabled) ? VK_TRUE : VK_FALSE;
 
         // One blend state per subpass color slot. Blending is dropped where the format cannot blend (integer
@@ -1405,6 +1408,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     // Attachment signature and per-slot blend state from the descriptor (Metal: a slot whose pixelFormat is
     // Invalid is unused; the PSO must match the render pass formats it is used with).
     RtSignature sig;
+    sig.samples = ms_samples(desc->sample_count);
     BlendStates blend{};
     static std::atomic<uint32_t> s_odd_pso_logs{0};
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
@@ -1478,6 +1482,14 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     bool fetch = false;
     if (desc->fragment_fn && desc->fragment_fn->isa == g_cls_function && desc->fragment_fn->fb_fetch_mask &&
         desc->rasterization_enabled) {
+        if (sig.samples > 1) {
+            // Its input attachments are declared for one sample a pixel: which one it gets is the driver's choice.
+            static std::atomic<uint32_t> s_warn{0};
+            if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGW(kTag, "Render PSO reading its colour attachments in a pass of %u samples a pixel (fs=%s): one sample is read",
+                         sig.samples, fn_name_or(desc->fragment_fn, "none"));
+            }
+        }
         if (g_fetch_pipeline_layout == VK_NULL_HANDLE) {
             MLR_LOGW(kTag, "Render PSO fs=%s reads colour attachments (mask 0x%x) but the fetch pipeline layout is "
                      "missing: pipeline not created", fn_name_or(desc->fragment_fn, "none"),
@@ -2219,6 +2231,11 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
         if (p[0] == 'A' && p[1] == 'C' && (p[2] == ' ' || p[2] == '\0')) {  // alphaToCoverage (0.1.93+)
             s.blend.alpha_to_coverage = g_debug_opts.alpha_to_coverage;
             p += 2;
+        }
+        while (*p == ' ') ++p;
+        if (p[0] == 'M' && p[1] == 'S' && p[2] >= '2' && p[2] <= '8' && (p[3] == ' ' || p[3] == '\0')) {
+            s.sig.samples = ms_samples(static_cast<uint64_t>(p[2] - '0'));
+            p += 3;
         }
         if (!parse_warm_vin(p, s)) return false;
         s.fn0 = a;

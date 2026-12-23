@@ -600,7 +600,7 @@ Stage* stage_for(VkFormat fmt) {
 void record(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex, uint32_t mip, uint32_t layer, const std::string& what,
             bool changes_only = false, uint32_t slice = ~0u) MLR_REQUIRES(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !tex || tex->vk_img.image == VK_NULL_HANDLE || tex->is_swapchain_image ||
-        tex->tbuf_vk != VK_NULL_HANDLE ||
+        tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.samples > 1 ||
         (tex->vk_usage != 0 && !(tex->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) {
         return;
     }
@@ -1112,7 +1112,7 @@ Stage* rd_half_stage(VkFormat fmt, uint32_t w, uint32_t h) {
 void rd_capture(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex, uint32_t mip, uint32_t layer, uint32_t pass,
                 const std::string& what, bool compute) MLR_REQUIRES(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !tex || tex->vk_img.image == VK_NULL_HANDLE || tex->is_swapchain_image ||
-        tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.depth > 1 ||
+        tex->tbuf_vk != VK_NULL_HANDLE || tex->vk_img.depth > 1 || tex->vk_img.samples > 1 ||
         (tex->vk_usage != 0 && !(tex->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) {
         return;
     }
@@ -2366,6 +2366,8 @@ void after_pass(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_vk_cmd_mtx) {
             r.note = "swapchain image: not read";
         } else if (vk_format_is_depth(img.format)) {
             r.note = "depth / stencil: not read";
+        } else if (img.samples > 1) {
+            r.note = "multisampled: not read";
         } else if (t->vk_usage != 0 && !(t->vk_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
             r.note = "image has no TRANSFER_SRC usage: not read";
         } else if (cur == VK_IMAGE_LAYOUT_UNDEFINED) {

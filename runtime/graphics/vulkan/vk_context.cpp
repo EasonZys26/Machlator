@@ -3415,7 +3415,8 @@ bool VkContext::create_image(
     bool reinterpret_views,
     const MemoryPlacer* placer,
     bool force_3d,
-    VkFormat extra_view_format) {
+    VkFormat extra_view_format,
+    uint32_t samples) {
     const bool is_3d = depth > 1 || force_3d;
     if (is_3d) depth = std::max(1u, depth);
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -3425,7 +3426,7 @@ bool VkContext::create_image(
     ici.extent = {std::max(1u, width), std::max(1u, height), is_3d ? depth : 1u};
     ici.mipLevels = std::max(1u, mip_levels);
     ici.arrayLayers = is_3d ? 1u : std::max(1u, array_layers);
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.samples = static_cast<VkSampleCountFlagBits>(std::max(1u, samples));
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3521,9 +3522,9 @@ bool VkContext::create_image(
         r != VK_SUCCESS) {
         static int warn = 0;
         if (warn++ < 20) {
-            MLR_LOGW(kTag, "vkCreateImage failed (%d): fmt=%d %ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
+            MLR_LOGW(kTag, "vkCreateImage failed (%d): fmt=%d %ux%ux%u mips=%u layers=%u samples=%u usage=0x%x flags=0x%x",
                      static_cast<int>(r), static_cast<int>(format), ici.extent.width, ici.extent.height,
-                     ici.extent.depth, ici.mipLevels, ici.arrayLayers, usage, flags);
+                     ici.extent.depth, ici.mipLevels, ici.arrayLayers, static_cast<unsigned>(ici.samples), usage, flags);
         }
         out_img.image = VK_NULL_HANDLE;
         return false;
@@ -3663,6 +3664,7 @@ bool VkContext::create_image(
     out_img.depth = ici.extent.depth;
     out_img.mip_levels = ici.mipLevels;
     out_img.array_layers = ici.arrayLayers;
+    out_img.samples = static_cast<uint32_t>(ici.samples);
     out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }

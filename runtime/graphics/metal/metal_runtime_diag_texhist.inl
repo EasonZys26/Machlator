@@ -283,7 +283,7 @@ uint32_t g_snap_count = 0, g_snap_w = 0, g_snap_h = 0, g_snap_levels = 0;
 std::atomic<bool> g_snap_pending{false};
 // Caller holds the command buffer's recording lock; the image is in TRANSFER_SRC_OPTIMAL.
 void snap_record(VkCommandBuffer cmd, const MlrMTLTexture* src, const void* cb) {
-    if (!src || g_img.load(std::memory_order_relaxed) != reinterpret_cast<uint64_t>(src->vk_img.image)) return;
+    if (!src || src->vk_img.samples > 1 || g_img.load(std::memory_order_relaxed) != reinterpret_cast<uint64_t>(src->vk_img.image)) return;
     const uint64_t f = frame();
     std::lock_guard l(g_mtx);
     if (g_snap_failed || g_snap_cb || g_snap_count >= 40 || f < g_snap_next) return;

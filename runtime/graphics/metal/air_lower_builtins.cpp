@@ -77,7 +77,8 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.sample_texture_2d_array, air.sample_texture_2d, air.sample_texture_1d_array, air.sample_texture_1d", &AirLowering::call_sample_texture_2d},
     {"air.calculate_clamped_lod_, air.calculate_unclamped_lod_", &AirLowering::call_calculate_lod},
     {"air.read_texture_2d_array, air.read_texture_2d, air.read_texture_2d_ms, air.read_texture_1d", &AirLowering::call_read_texture_2d},
-    {"air.is_function_constant_defined, air.get_num_samples_texture_2d_ms", &AirLowering::call_const_query},
+    {"air.is_function_constant_defined, air.get_num_samples_texture_2d_ms, air.get_num_samples_depth_2d_ms",
+     &AirLowering::call_const_query},
     {"air.write_texture_2d, air.write_texture_3d, air.write_texture_1d", &AirLowering::call_write_texture},
     {"air.gather_texture_2d_array.v4f32, air.gather_texture_2d_array.u.v4i32, air.gather_texture_2d_array.s.v4i32, "
      "air.gather_texture_2d.v4f32, air.gather_texture_2d.u.v4i32, air.gather_texture_2d.s.v4i32", &AirLowering::call_gather_texture_2d},
@@ -833,10 +834,11 @@ bool AirLowering::call_dfdy(const AirInst& inst, const std::string& cname) {
 // - air.is_function_constant_defined(ptr @fc): whether the function was specialised with a value for that function
 //   constant (newFunctionWithName:constantValues:, AirModule::fc_defined; 0.1.105). Before, never (Global cs
 //   Main_000026bf: SPIRV-Cross's spvLinearTextureAlignmentOverride, whose static initialiser then keeps its default 4).
-// - air.get_num_samples_texture_2d_ms: multisampled textures are created single-sampled (Global fs Main_0000035a).
+// - air.get_num_samples_texture_2d_ms: 1 where multisampled textures are made single-sampled
+//   (kTranslatorAbSingleSample; Global fs Main_0000035a), else asked of the image.
 bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname) {
     const bool fc = cname.rfind("air.is_function_constant_defined", 0) == 0;
-    const bool ns = cname.rfind("air.get_num_samples_texture_2d_ms", 0) == 0;
+    const bool ns = cname.rfind("air.get_num_samples_", 0) == 0;
     if (!fc && !ns) return false;
     if (inst.val_idx == ~0u || inst.val_idx >= mod.values.size()) return true;
     if (fc) {
@@ -850,7 +852,14 @@ bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname
         mod.values[inst.val_idx].spv_id = spv.const_bool(defined);
         mod.values[inst.val_idx].spv_type = t_bool;
     } else {
-        mod.values[inst.val_idx].spv_id = spv.const_u32(1);
+        uint32_t n = spv.const_u32(1);
+        if (is_ms_call(cname) && !inst.args.empty()) {
+            spv.add_capability(50 /* ImageQuery */);
+            const uint32_t img = load_ms_image(inst.args[0], ms_view_for(cname));
+            n = spv.alloc_id();
+            spv.emit_op(107 /* OpImageQuerySamples */, {t_u32, n, img});
+        }
+        mod.values[inst.val_idx].spv_id = n;
         mod.values[inst.val_idx].spv_type = t_u32;
     }
     return true;
@@ -867,10 +876,11 @@ bool AirLowering::call_fwidth(const AirInst& inst, const std::string& cname) {
 // - SPIR-V's BuiltIn SamplePosition names the position of the sample being shaded, so it cannot represent a query
 //   of an arbitrary (possibly dynamic) sample index of the color attachment; there is no SPIR-V equivalent of the
 //   Metal intrinsic to lower to.
-// - The constant (0.5, 0.5) is still exactly correct here: this runtime creates multisampled targets
-//   single-sampled (MSAA is not implemented, air.get_num_samples_texture_2d_ms answers 1), and for a
-//   single-sampled attachment Metal defines the one sample position as the pixel center. Whatever the shader
-//   passes as sample_index / render_target_index is therefore immaterial, so the intrinsic constant-folds.
+// - Asked about the sample being shaded (the [[sample_id]] parameter itself, the usual call) it is that BuiltIn: the
+//   standard positions, which are Metal's too, and the pixel's centre in a single-sampled pass.
+// - Any other index is compared with the shaded sample's as the shader runs (it may be the same one, read back from a
+//   variable) and gives the centre (0.5, 0.5) when it differs: right for a single-sampled pass, an approximation in a
+//   multisampled one, whose sample count a shader cannot ask for in Vulkan.
 // The intrinsic is side-effect-free, so a call whose result is unused lowers to nothing.
 bool AirLowering::call_get_sample_position(const AirInst& inst, const std::string& cname) {
     if (cname.rfind("air.get_sample_position.", 0) != 0) return false;
@@ -884,7 +894,30 @@ bool AirLowering::call_get_sample_position(const AirInst& inst, const std::strin
     if (inst.val_idx == ~0u) return true;  // unused result of a pure intrinsic: nothing to emit
     const uint32_t rt = map_type(inst.explicit_type);
     const uint32_t half = spv.const_f32(0.5f);
-    mod.values[inst.val_idx].spv_id = spv.const_composite(rt, {half, half});
+    const uint32_t centre = spv.const_composite(rt, {half, half});
+    uint32_t result = centre;
+    if (in_sample_pos != 0) {
+        result = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {rt, result, in_sample_pos});
+        const AirValue& index = mod.values[inst.args[0]];
+        const bool shaded = index.kind == AirValue::Param &&
+                            std::any_of(mod.param_meta.begin(), mod.param_meta.end(), [&](const AirParamMeta& pm) {
+                                return pm.arg_idx == index.param_idx && pm.is_sample_id();
+                            });
+        if (!shaded) {
+            const uint32_t id = spv.alloc_id(), same = spv.alloc_id(), both = spv.alloc_id(), at = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, id, in_sample_id});
+            const uint32_t asked = get_val(inst.args[0]);
+            spv.emit_op(170 /* OpIEqual */, {t_bool, same, index_u32(asked, index.spv_type != 0 ? index.spv_type : map_type(index.type_id)), id});
+            const uint32_t t_v2b = spv.type_vector(t_bool, 2);
+            spv.emit_op(80 /* OpCompositeConstruct */, {t_v2b, both, same, same});
+            spv.emit_op(169 /* OpSelect */, {rt, at, both, result, centre});
+            result = at;
+        }
+    } else if (!(translator_ab() & kTranslatorAbSingleSample)) {
+        MLR_LOGW("AIR2SPV", "%s: position of a sample in a shader that has no [[sample_id]]: the pixel's centre", fn.name.c_str());
+    }
+    mod.values[inst.val_idx].spv_id = result;
     mod.values[inst.val_idx].spv_type = rt;
     return true;
 }

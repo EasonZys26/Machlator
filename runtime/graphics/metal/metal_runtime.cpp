@@ -634,7 +634,7 @@ void set_debug_options(const MetalDebugOptions& opts) {
     }
     g_linear_alias.store(opts.linear_alias, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);
-    set_translator_ab(opts.translator_ab);
+    set_translator_ab(opts.translator_ab | (msaa_on() ? 0u : kTranslatorAbSingleSample));
     MLR_LOGI(kTag, "Translator A/B (machlator_translator_ab): D3D-semantic varyings %s, [[sample_mask]] input %s, "
              "clearUavInt %s, unguarded address offsets %s, dynamic root loads %s, texture-buffer entries %s%s",
              (opts.translator_ab & kTranslatorAbLegacyVaryings) ? "LEGACY (per-stage fallback Locations)"

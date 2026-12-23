@@ -301,6 +301,10 @@ private:
         uint32_t img_t, var, texel_t;
         bool is_int;
     };
+    // Calls on a multisampled texture (texture2d_ms, depth2d_ms) with real multisampling: the view declared for them.
+    bool is_ms_call(const std::string& callee) const;
+    Tex2DView ms_view_for(const std::string& callee);
+    uint32_t load_ms_image(uint32_t texture_arg, const Tex2DView& view);
 
     // Level-of-detail / offset operands of an air.sample_texture_* call. AIR layouts (every signature in the
     // shadermetal + staticshadermetal corpora, collected with tools/air_call_sigs.py):
@@ -506,6 +510,7 @@ private:
     std::unordered_map<uint32_t, VertexInputVar> vertex_inputs{};  // arg_idx -> [[attribute(n)]] input
     uint32_t in_front_facing{};
     uint32_t in_sample_mask{};  // BuiltIn SampleMask input (uint[1]) for a [[sample_mask]] parameter
+    uint32_t in_sample_id{}, in_sample_pos{};  // BuiltIn SampleId / SamplePosition for a [[sample_id]] parameter
     // Post-tessellation vertex function ([[patch(triangle|quad, N)]], mod.patch_type != 0): lowered as a
     // TessellationEvaluation shader. One Input array per control-point field (Location from the
     // patch_control_point_input list, read by MTL_CONTROL_POINT_FN calls), TessCoord, PrimitiveId.
@@ -566,6 +571,8 @@ private:
     // texture through the float-typed image is undefined in Vulkan (format numeric type must match the
     // OpTypeImage Sampled Type), so .u./.s. reads and gathers use these aliases instead.
     uint32_t t_img2d_arr_u{}, var_tex_u{}, t_img2d_arr_s{}, var_tex_s{};
+    // Multisampled views of binding 0 (a multisampled texture's descriptor is in the same slot): [0] float, [1] uint, [2] int.
+    uint32_t t_img2d_ms[3]{}, var_tex_ms[3]{};
     // The same for 3D (binding 3) and cube (binding 4) textures: [0] uint, [1] int.
     uint32_t t_img3d_i[2]{}, var_tex3d_i[2]{}, t_imgcube_i[2]{}, var_texcube_i[2]{};
 

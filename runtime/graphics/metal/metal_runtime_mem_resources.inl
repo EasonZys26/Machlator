@@ -878,7 +878,7 @@ uint64_t dev_arg_buf_tier(MlrMTLDevice*, objc::SEL) { return 1; }  // Tier 2 = 1
 uint64_t dev_max_arg_samplers(MlrMTLDevice*, objc::SEL) { return 64; }
 uint64_t dev_rw_tex_tier(MlrMTLDevice*, objc::SEL) { return 1; }
 bool dev_supports_sample_count(MlrMTLDevice*, objc::SEL, uint64_t sc) {
-    return sc == 1 || sc == 2 || sc == 4;
+    return sc == 1 || ((sc == 2 || sc == 4) && (!msaa_on() || (ms_counts() & sc)));
 }
 // MTLFeatureSet answers like a Mac's own device: every set up to the highest one that exists - macOS GPU family 2,
 // version 1 (10005). MTLDevice.h numbers the macOS sets macOS_GPUFamily1_v1..v4 = 10000, 10001, 10003, 10004 with
@@ -1859,13 +1859,6 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
         }
         return tex;
     }
-    if (tex->sample_count > 1) {
-        static std::atomic<uint32_t> s_msaa{0};
-        if (s_msaa.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGW(kTag, "MSAA texture (%s, %llu samples) created single-sampled: multisampling not implemented",
-                     mtl_pixel_format_name(desc->pixel_format), static_cast<unsigned long long>(tex->sample_count));
-        }
-    }
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
         VkFormat vk_fmt = texture_image_format(desc);
         bool is_depth = vk_format_is_depth(vk_fmt);
@@ -2020,6 +2013,16 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                               (vk_fmt == VK_FORMAT_R32G32_UINT || vk_fmt == VK_FORMAT_R32G32_SINT);
         if (want_r64) img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         tex->vk_usage = u;
+        const uint32_t samples = ms_image_samples(vk_fmt, u, img_flags, tex->sample_count);
+        if (tex->sample_count > 1) {
+            static std::atomic<uint32_t> s_msaa{0};
+            if (s_msaa.fetch_add(1, std::memory_order_relaxed) < 12) {
+                MLR_LOGI(kTag, "Multisampled texture id=0x%llx %s %llux%llu usage=0x%llx: %llu samples asked, %u made",
+                         static_cast<unsigned long long>(tex->gpu_id), mtl_pixel_format_name(desc->pixel_format),
+                         static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                         static_cast<unsigned long long>(desc->usage), static_cast<unsigned long long>(tex->sample_count), samples);
+            }
+        }
         const VkImageUsageFlags own_view_usage = view_usage_for(tex, vk_fmt);
         // From -[MTLHeap newTexture...]: placed in the heap's memory (heapmem).
         const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap),
@@ -2111,7 +2114,8 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 reinterpret,
                 heapmem::t_heap ? &placer : pooled ? &pool : nullptr,
                 vol1,
-                want_r64 ? VK_FORMAT_R64_UINT : narrow_srgb);
+                want_r64 ? VK_FORMAT_R64_UINT : narrow_srgb,
+                samples);
         };
         const uint64_t about = tex->width * tex->height * std::max<uint64_t>(1, tex->depth) * layers * 4;
         // Formats the device cannot hold keep the object without an image, as before (logged by create_image).
@@ -2206,7 +2210,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 register_bindless_texture_id(tex->gpu_id, tex->array_view ? tex->array_view : tex->vk_img.view,
                                              home, tex->storage_view);
                 if (tex->r64_view) register_bindless_r64_view(tex->gpu_id, tex->r64_view);
-                if (tex->array_view) {
+                if (tex->array_view && samples == 1) {  // comparing samplers read no multisampled textures
                     register_bindless_depth_texture_id(tex->gpu_id, tex->array_view, vk_fmt, view_aspect, home);
                 }
                 if (tex->cube_view) register_bindless_texture_id(tex->gpu_id, tex->cube_view, home, VK_NULL_HANDLE, 4);
@@ -2650,7 +2654,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
                                                    base_layer, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_USAGE_STORAGE_BIT);
                 if (v->r64_view) register_bindless_r64_view(v->gpu_id, v->r64_view);
             }
-            if (new_arr) register_bindless_depth_texture_id(v->gpu_id, new_arr, vk_fmt, aspect, home);
+            if (new_arr && t->vk_img.samples == 1) register_bindless_depth_texture_id(v->gpu_id, new_arr, vk_fmt, aspect, home);
             const bool cube_type = v->texture_type == 5 || v->texture_type == 6;
             if (cube_type && t->cube_compat && layers >= 6 && (layers % 6) == 0) {
                 v->cube_view = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, layers, base_mip, base_layer,

@@ -80,6 +80,7 @@ struct VkAllocatedImage {
     uint32_t depth = 1;
     uint32_t mip_levels = 1;
     uint32_t array_layers = 1;
+    uint32_t samples = 1;  // a pixel (multisampling)
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDeviceSize alloc_bytes = 0;  // device memory behind it (VkContext's memory statistics)
 };
@@ -224,7 +225,8 @@ public:
         bool force_3d = false,
         // One more format for the views of a MUTABLE_FORMAT image, added to its format list (R64_UINT for the
         // atomic views of RG32Uint textures, the sRGB formats of R8 / R8G8); VK_FORMAT_UNDEFINED for none.
-        VkFormat extra_view_format = VK_FORMAT_UNDEFINED);
+        VkFormat extra_view_format = VK_FORMAT_UNDEFINED,
+        uint32_t samples = 1);  // a pixel; a count the device has for the format and usage
     void destroy_image(VkAllocatedImage& img);
     // A 2D image of one mip and one layer in LINEAR tiling, for another API on this GPU to draw into (graphics/gl: the
     // host's GL). `fd` is the caller's to close; `pitch` the bytes between rows. Created in VK_IMAGE_LAYOUT_UNDEFINED.

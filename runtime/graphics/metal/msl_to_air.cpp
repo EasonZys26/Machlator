@@ -325,7 +325,7 @@ ConstexprSampler parse_sampler_args(const Declarator& d) {
 // (common_type). Long / ULong: 64 bits (AIR i64), also what an address is computed in.
 enum class SK : uint8_t { Bool, Int, UInt, Half, Float, Short, UShort, Char, UChar, Long, ULong };
 enum class TexKind : uint8_t { T1D, T2D, T2DArray, T3D, Cube, CubeArray, Depth2D, Depth2DArray, DepthCube, T2DMS, T2DMSArray,
-                               DepthCubeArray, TexBuffer };
+                               Depth2DMS, DepthCubeArray, TexBuffer };
 
 struct MType {
     // PatchCP: patch_control_point<T> (elem = T, a struct), the control points of a post-tessellation vertex
@@ -625,6 +625,7 @@ private:
             {"depth2d", TexKind::Depth2D},          {"depth2d_array", TexKind::Depth2DArray},
             {"depthcube", TexKind::DepthCube},      {"depthcube_array", TexKind::DepthCubeArray},
             {"texture2d_ms", TexKind::T2DMS},       {"texture2d_ms_array", TexKind::T2DMSArray},
+            {"depth2d_ms", TexKind::Depth2DMS},
             {"texture_buffer", TexKind::TexBuffer}};
         for (const auto& [nm, k] : kTex) {
             if (n == nm) {
@@ -3157,11 +3158,16 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         if (sk(a.t) == SK::Char || sk(a.t) == SK::Long) fail(l, "abs of " + type_str(a.t) + " is not supported");
         return {i_call("air.abs.s." + suffix(a.t), air_t(a.t), {a.v}), a.t};
     }
-    // get_num_samples(): the render target's sample count. Render targets are single-sampled here (as
-    // air.get_num_samples_texture_2d_ms, air_lower_builtins.cpp), so 1 (ANGLE's alpha-to-coverage emulation).
+    // get_num_samples(): the render target's sample count, which a shader cannot ask for in Vulkan: 1 (ANGLE's
+    // alpha-to-coverage emulation).
     if (name == "get_num_samples") {
         need(0);
         return {c_i32(1), t_scalar(SK::UInt)};
+    }
+    if (name == "get_sample_position") {  // (sample) -> float2, 0 .. 1 in the pixel
+        need(1);
+        const int f2 = t_vec(SK::Float, 2);
+        return {i_call("air.get_sample_position.v2f32", air_t(f2), {convert(arg(0), t_scalar(SK::UInt), l).v, c_i32(0)}), f2};
     }
     // unpack_snorm4x8_to_float / unpack_unorm4x8_to_float (ANGLE reads its flipXY uniform with the first): the four
     // bytes of a uint, lowest first, as normalized floats.
@@ -3744,6 +3750,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     }
     const bool depth_cube = tt.tex == TexKind::DepthCube || tt.tex == TexKind::DepthCubeArray;
     const bool depth = tt.tex == TexKind::Depth2D || tt.tex == TexKind::Depth2DArray || depth_cube;
+    const bool multisampled = tt.tex == TexKind::T2DMS || tt.tex == TexKind::T2DMSArray || tt.tex == TexKind::Depth2DMS;
     const bool cube = tt.tex == TexKind::Cube || tt.tex == TexKind::CubeArray || depth_cube;
     const bool arrayed = tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2DArray || tt.tex == TexKind::CubeArray ||
                          tt.tex == TexKind::DepthCubeArray;
@@ -3973,7 +3980,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     }
     if (method == "read") {
         if (lod != Lod::Implicit || component != nullptr) fail(l, "read() takes no options");
-        if (tt.tex == TexKind::T2DMS || tt.tex == TexKind::T2DMSArray) {
+        if (multisampled) {
             // (tex, uint2, [uint layer,] uint sample, i32 access)
             const bool ms_arr = tt.tex == TexKind::T2DMSArray;
             if (plain.size() != (ms_arr ? 3u : 2u)) fail(l, "read() of a multisampled texture takes the coordinate, [layer,] the sample");
@@ -3982,9 +3989,10 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             if (ms_arr) av.push_back(convert(rv(*plain[1]), u1, plain[1]->loc).v);
             av.push_back(convert(rv(*plain[ms_arr ? 2 : 1]), u1, plain[ms_arr ? 2 : 1]->loc).v);
             av.push_back(c_i32(0));
-            return {i_call(std::string(ms_arr ? "air.read_texture_2d_ms_array." : "air.read_texture_2d_ms.") + elem_sfx,
-                           air_t(ret4), av),
-                    ret4};
+            const uint32_t texel = i_call(std::string(ms_arr ? "air.read_texture_2d_ms_array." : "air.read_texture_2d_ms.") + elem_sfx,
+                                          air_t(ret4), av);
+            if (tt.tex == TexKind::Depth2DMS) return {i_extract(texel, c_i32(0), a_scalar(tt.s)), t_scalar(tt.s)};
+            return {texel, ret4};
         }
         if (!flat && tt.tex != TexKind::T3D) {
             fail(l, "read() on this texture type is not supported");
@@ -4021,6 +4029,11 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         const char* fn = tt.tex == TexKind::T3D ? "air.write_texture_3d." : arrayed ? "air.write_texture_2d_array." : "air.write_texture_2d.";
         i_call(fn + elem_sfx, a_void(), av);
         return {~0u, t_void()};
+    }
+    if (multisampled &&
+        (method == "get_num_samples" || method == "get_width" || method == "get_height")) {
+        if (!plain.empty() || lod != Lod::Implicit || component != nullptr || has_offset) fail(l, method + "() takes no arguments");
+        return {i_call("air." + method + "_texture_2d_ms" + (tt.tex == TexKind::T2DMSArray ? "_array" : ""), air_t(u1), {tex.v}), u1};
     }
     // Size queries (Civilization VI 1.4.6's mip generation: `U0_u0.get_width(0)`, `get_num_mip_levels()`):
     // get_width / get_height [/ get_depth] (uint lod = 0), get_array_size(), get_num_mip_levels() -> uint.

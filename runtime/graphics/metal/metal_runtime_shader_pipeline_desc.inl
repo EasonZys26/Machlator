@@ -753,6 +753,7 @@ void rpatt_copy_values(MlrMTLRenderPassColorAttachment* dst, const MlrMTLRenderP
     dst->depth_plane = src->depth_plane;
     dst->resolve_level = src->resolve_level;
     dst->resolve_slice = src->resolve_slice;
+    dst->depth_resolve_filter = src->depth_resolve_filter;
     dst->clear_color = src->clear_color;
     dst->clear_depth = src->clear_depth;
     dst->clear_stencil = src->clear_stencil;

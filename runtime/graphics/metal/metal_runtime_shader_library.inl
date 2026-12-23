@@ -936,9 +936,7 @@ MTLSizeAndAlign heap_tex_size_and_align(const MlrMTLTextureDescriptor* d, bool c
     if (cube) layers *= 6;
     const uint32_t skip = texture_mip_skip(d);  // levels the image goes without (the texture size limit)
     const uint32_t mips = static_cast<uint32_t>(std::clamp<uint64_t>(d->mipmap_level_count - skip, 1, 16));
-    const uint64_t s = std::max<uint64_t>(1, d->sample_count);
-    const VkSampleCountFlagBits samples = s >= 8 ? VK_SAMPLE_COUNT_8_BIT : s >= 4 ? VK_SAMPLE_COUNT_4_BIT
-                                        : s >= 2 ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT;
+    const auto samples = static_cast<VkSampleCountFlagBits>(ms_samples(d->sample_count));
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (d->usage & 0x4) {  // MTLTextureUsageRenderTarget
         usage |= vk_format_is_depth(fmt) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
