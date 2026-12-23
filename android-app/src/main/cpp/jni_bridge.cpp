@@ -290,6 +290,32 @@ bool file_panel_to_launcher(const machlator::frameworks::FilePanelRequest& r) {
     return ok;
 }
 
+// An NSAlert with a text field (frameworks::set_text_prompt_sink) -> MachlatorJni.textPrompt(...): a dialog (TextPrompts).
+// The texts in UTF-8, each ended by a zero byte: title, message, text, hint, then the buttons.
+jmethodID g_text_prompt = nullptr;
+bool text_prompt_to_launcher(const machlator::frameworks::TextPromptRequest& r) {
+    if (!g_vm || !g_jni_class || !g_text_prompt) return false;
+    std::string all;
+    for (const std::string* s : {&r.title, &r.message, &r.text, &r.hint}) all.append(s->c_str()).push_back('\0');
+    for (const std::string& s : r.buttons) all.append(s.c_str()).push_back('\0');
+    bool ok = false;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        if (jbyteArray texts = utf8_bytes(env, all)) {
+            ok = env->CallStaticBooleanMethod(g_jni_class, g_text_prompt, static_cast<jint>(r.id), static_cast<jboolean>(r.secure), texts) == JNI_TRUE;
+            if (!env->ExceptionCheck()) env->DeleteLocalRef(texts);
+        }
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_FW", "textPrompt: exception: %s", exc.c_str());
+            ok = false;
+        }
+    });
+    return ok;
+}
+
 // The game ended after asking for another app (game::set_relaunch_sink) -> MachlatorJni.relaunch(file): the launcher
 // starts that app. Called on the thread that ends the process, right before it ends.
 jmethodID g_relaunch = nullptr;
@@ -633,6 +659,27 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeFilePanelAnswer(JNIEnv* env, jclass
         if (end > at) list.push_back(bytes.substr(at, end - at));
     }
     machlator::frameworks::file_panel_answer(static_cast<int>(id), std::move(list), jstring_to_std(env, note));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetTextPromptSink(JNIEnv* env, jclass clazz, jboolean present) {
+    if (present != JNI_TRUE) {
+        machlator::frameworks::set_text_prompt_sink(nullptr);
+        return;
+    }
+    if (!g_vm) env->GetJavaVM(&g_vm);
+    if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    if (!g_text_prompt) g_text_prompt = env->GetStaticMethodID(g_jni_class, "textPrompt", "(IZ[B)Z");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    machlator::frameworks::set_text_prompt_sink(g_text_prompt ? &text_prompt_to_launcher : nullptr);
+}
+
+// The button the player chose in the dialog, and the text in UTF-8. The text is not logged: it may be a password.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeTextPromptAnswer(JNIEnv* env, jclass, jint id, jint button, jbyteArray text) {
+    std::string bytes(text ? static_cast<size_t>(env->GetArrayLength(text)) : 0, '\0');
+    if (!bytes.empty()) env->GetByteArrayRegion(text, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+    machlator::frameworks::text_prompt_answer(static_cast<int>(id), static_cast<int>(button), bytes);
 }
 
 extern "C" JNIEXPORT void JNICALL

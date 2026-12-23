@@ -650,6 +650,55 @@ static void test_open_panel() {
     fw::set_file_panel_sink(nullptr);
 }
 
+// NSAlert: one with a text field asks on the other side, any other answers its first button.
+static fw::TextPromptRequest g_prompt;
+static std::atomic<int> g_prompts{0};
+static void test_text_alert() {
+    const auto make = [](const char* initial) {
+        void* a = msg(cls("NSAlert"), "new");
+        msg<void>(a, "setMessageText:", str("Input"));
+        msg<void>(a, "setInformativeText:", str("First name"));
+        msg(a, "addButtonWithTitle:", str("OK"));
+        msg(a, "addButtonWithTitle:", str("Cancel"));
+        if (initial) {
+            void* f = msg(msg(cls("NSTextField"), "alloc"), "init");
+            msg<void>(f, "setStringValue:", str(initial));
+            msg<void>(f, "setPlaceholderString:", str("a name"));
+            msg<void>(a, "setAccessoryView:", f);
+        }
+        return a;
+    };
+    CHECK(msg<int64_t>(make("before"), "runModal") == 1000);  // nobody to ask
+    static bool s_shows = true;
+    fw::set_text_prompt_sink(+[](const fw::TextPromptRequest& r) {
+        g_prompt = r;
+        ++g_prompts;
+        return s_shows;
+    });
+    CHECK(msg<int64_t>(make(nullptr), "runModal") == 1000 && g_prompts == 0);  // no field in it
+    const auto run = [&](void* alert, int button, const char* typed) {
+        const int before = g_prompts;
+        std::thread player([=] {
+            while (g_prompts == before) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            fw::text_prompt_answer(g_prompt.id + 5, 0, "wrong");
+            fw::text_prompt_answer(g_prompt.id, button, typed);
+            fw::text_prompt_answer(g_prompt.id, 0, "late");
+        });
+        const int64_t said = msg<int64_t>(alert, "runModal");
+        player.join();
+        return said;
+    };
+    void* alert = make("before");
+    CHECK(run(alert, 0, "\u041a\u0456\u0440\u0430 \U0001f3ae") == 1000);
+    CHECK_TEXT(g_prompt.title + "|" + g_prompt.message + "|" + g_prompt.text + "|" + g_prompt.hint, "Input|First name|before|a name");
+    CHECK(g_prompt.buttons.size() == 2 && g_prompt.buttons[1] == "Cancel" && !g_prompt.secure);
+    CHECK_TEXT(text(msg(msg(alert, "accessoryView"), "stringValue")), "\u041a\u0456\u0440\u0430 \U0001f3ae");
+    CHECK(run(alert, 1, "") == 1001);  // the same alert again: Cancel
+    s_shows = false;
+    CHECK(msg<int64_t>(alert, "runModal") == 1000 && g_prompts == 3);
+    fw::set_text_prompt_sink(nullptr);
+}
+
 static void test_core_functions() {
     const auto create = sym<void* (*)(void*)>("CoreGraphics", "_CGColorSpaceCreateWithName");
     const auto name = sym<void* (*)(void*)>("CoreGraphics", "_CGColorSpaceGetName");
@@ -1387,6 +1436,7 @@ int main(int argc, char** argv) {
     test_sizes();
     test_tasks_and_pasteboard();
     test_open_panel();
+    test_text_alert();
     test_core_functions();
     test_storyboard();
     test_code_storyboard();

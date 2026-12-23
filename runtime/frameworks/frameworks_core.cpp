@@ -7744,6 +7744,8 @@ void set_main_run_loop_extra_tick(void (*fn)()) { g_main_loop_extra_tick = fn; }
 void set_nslog_observer(void (*fn)(const std::string&)) { g_nslog_observer.store(fn, std::memory_order_release); }
 void set_open_url_sink(OpenUrlSink sink) { g_open_url_sink.store(sink, std::memory_order_release); }
 void set_file_panel_sink(FilePanelSink sink) { g_file_panel_sink.store(sink, std::memory_order_release); }
+void set_text_prompt_sink(TextPromptSink sink) { g_text_prompt_sink.store(sink, std::memory_order_release); }
+void text_prompt_answer(int id, int button, const std::string& text) { answer_text_prompt(id, button, text); }
 void file_panel_answer(int id, std::vector<std::string> paths, const std::string& note) {
     answer_panel(id, std::move(paths), note);
 }

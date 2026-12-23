@@ -430,6 +430,7 @@ struct AlertInfo {
     std::string informative;
     std::vector<std::string> buttons;
     int64_t style = 0;
+    objc::ObjcObject* accessory = nullptr;  // retained
 };
 std::mutex g_alerts_mtx;
 std::unordered_map<void*, AlertInfo> g_alerts;
@@ -437,6 +438,82 @@ std::unordered_map<void*, AlertInfo> g_alerts;
 AlertInfo& alert_info(void* self) {
     std::lock_guard lock(g_alerts_mtx);
     return g_alerts[self];
+}
+
+// The alert with a text field on screen (set_text_prompt_sink). One at a time: -runModal keeps its thread.
+struct ShownPrompt {
+    int id = 0;  // 0: none is shown
+    bool answered = false;
+    int button = 0;
+    std::string text;
+};
+std::mutex g_prompt_mtx;
+ShownPrompt g_shown_prompt;
+std::atomic<TextPromptSink> g_text_prompt_sink{nullptr};
+
+void answer_text_prompt(int id, int button, const std::string& text) {
+    {
+        std::lock_guard lock(g_prompt_mtx);
+        if (!id || g_shown_prompt.id != id || g_shown_prompt.answered) return;  // answered already
+        g_shown_prompt.button = button;
+        g_shown_prompt.text = text;
+        g_shown_prompt.answered = true;
+    }
+    wake_main_run_loop_now();
+}
+
+// Asks for the text of the alert's field and puts it there. The index of the chosen button; -1: there is no field in it,
+// or nobody to ask. The main run loop goes on turning meanwhile, as inside -runModal.
+int ask_alert_text(const AlertInfo& a) {
+    const TextPromptSink sink = g_text_prompt_sink.load(std::memory_order_acquire);
+    objc::ObjcClass* const field = objc::lookup_class("NSTextField");
+    if (!sink || !a.accessory || !field || !fw_msg<bool>(a.accessory, "isKindOfClass:", field) ||
+        !fw_msg<bool>(a.accessory, "isEditable")) {
+        return -1;
+    }
+    TextPromptRequest r;
+    r.title = a.message;
+    r.message = a.informative;
+    r.text = cf_string_utf8(fw_msg<void*>(a.accessory, "stringValue"));
+    r.hint = cf_string_utf8(fw_msg<void*>(a.accessory, "placeholderString"));
+    objc::ObjcClass* const secure = objc::lookup_class("NSSecureTextField");
+    r.secure = secure && fw_msg<bool>(a.accessory, "isKindOfClass:", secure);
+    r.buttons = a.buttons;
+    if (r.buttons.empty()) r.buttons.push_back("OK");
+    {
+        std::lock_guard lock(g_prompt_mtx);
+        if (g_shown_prompt.id) return -1;
+        static int s_last_id = 0;
+        g_shown_prompt = ShownPrompt{};
+        g_shown_prompt.id = r.id = ++s_last_id;
+    }
+    MLR_LOGI(kTag, "NSAlert with a text field %d: '%s' | '%s': asked on the phone", r.id, r.title.c_str(), r.message.c_str());
+    if (!sink(r)) {
+        std::lock_guard lock(g_prompt_mtx);
+        g_shown_prompt = ShownPrompt{};
+        return -1;
+    }
+    const bool on_main = fw_msg<bool>(objc::lookup_class("NSThread"), "isMainThread");
+    ShownPrompt said;
+    for (;;) {
+        {
+            std::lock_guard lock(g_prompt_mtx);
+            if (g_shown_prompt.answered) {
+                std::swap(said, g_shown_prompt);
+                break;
+            }
+        }
+        if (on_main) {
+            main_run_loop_tick();
+            main_run_loop_wait(10);
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    const int button = std::clamp(said.button, 0, static_cast<int>(r.buttons.size()) - 1);
+    MLR_LOGI(kTag, "NSAlert with a text field %d: '%s', %zu bytes of text", r.id, r.buttons[button].c_str(), said.text.size());
+    fw_msg<void>(a.accessory, "setStringValue:", objc::autorelease_object(make_nsstring(said.text)));
+    return button;
 }
 
 void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
@@ -459,7 +536,8 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     // A game's own error box (SDL_ShowMessageBox -> SDLMessageBoxPresenter, Civilization VI 1.4.6 right before its
     // exit(0) in 0.2.71): up to 0.2.71 a placeholder class, so the text the game wanted to show was lost. The box is
     // not drawn on the phone; its texts and buttons go to the log, and -runModal answers the first button
-    // (NSAlertFirstButtonReturn = 1000), the default a player pressing Return would pick.
+    // (NSAlertFirstButtonReturn = 1000), the default a player pressing Return would pick. One with a text field as its
+    // accessory view asks for a text (nxnative's keyboard of a console game): that is shown, as a dialog of the phone.
     ObjcClass* alert = cls_or_new("NSAlert", sizeof(ObjcObject));
     M(alert, "setMessageText:", +[](void* self, SEL, void* s) { alert_info(self).message = cf_string_utf8(s); });
     M(alert, "setInformativeText:", +[](void* self, SEL, void* s) { alert_info(self).informative = cf_string_utf8(s); });
@@ -473,10 +551,18 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     });
     M(alert, "setShowsHelp:", +[](void*, SEL, bool) {});
     M(alert, "setIcon:", +[](void*, SEL, void*) {});
+    M(alert, "setAccessoryView:", +[](void* self, SEL, ObjcObject* view) {
+        AlertInfo& a = alert_info(self);
+        if (view) objc::retain_object(view);
+        if (a.accessory) objc::release_object(a.accessory);
+        a.accessory = view;
+    });
+    M(alert, "accessoryView", +[](void* self, SEL) -> void* { return alert_info(self).accessory; });
     M(alert, "layout", +[](void*, SEL) {});
     M(alert, "window", +[](void*, SEL) -> void* { return nullptr; });
     M(alert, "runModal", +[](void* self, SEL) -> int64_t {
         AlertInfo a = alert_info(self);
+        if (const int chosen = ask_alert_text(a); chosen >= 0) return 1000 + chosen;
         std::string buttons;
         for (const auto& b : a.buttons) buttons += (buttons.empty() ? "'" : ", '") + b + "'";
         MLR_LOGW(kTag, "NSAlert (style %lld, not shown on the phone): '%s' | '%s' | buttons: %s -> first button (1000)",
@@ -487,7 +573,9 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     // The texts live beside the object (keyed by its address, never erased: an alert or two per run); -init starts
     // them afresh, so a new alert at a reused address does not show an old one's texts.
     M(alert, "init", +[](void* self, SEL) -> void* {
-        alert_info(self) = AlertInfo{};
+        AlertInfo& a = alert_info(self);
+        if (a.accessory) objc::release_object(a.accessory);
+        a = AlertInfo{};
         return self;
     });
 
