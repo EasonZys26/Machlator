@@ -100,6 +100,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/metal/air_lower_cfg.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_lower_ops.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_lower_textures.cpp"
+    "${RUNTIME_DIR}/graphics/metal/air_lower_matrix.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_lower_builtins.cpp"
     "${RUNTIME_DIR}/graphics/metal/spirv_relaxed.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_cfg_struct.cpp"

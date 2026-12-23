@@ -1928,7 +1928,7 @@ void precompute_told_variant(MlrMTLComputePipelineState* pso) {
     if (bytes_contain(code->bitcode.data(), code->bitcode.size(), "air.max_work_group_size")) {
         air::AirModule mod;
         std::string err;
-        if (air::decode_air_module(*code, mod, err)) c = group_class_of(mod);
+        if (air::decode_air_declarations(*code, mod, err)) c = group_class_of(mod);
     }
     g_group_sizes.note_answer(c != 0);
     const bool said = c != 0;

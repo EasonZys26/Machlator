@@ -17,15 +17,20 @@
 
 #include "msl_to_air.hpp"
 
+#include <pthread.h>
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -86,6 +91,26 @@ struct CompileError {
 [[noreturn]] void fail(SrcLoc l, const std::string& m) { throw CompileError{l, m}; }
 
 std::string loc_str(SrcLoc l) { return std::to_string(l.line) + ":" + std::to_string(l.col); }
+
+// Runs f on a thread with a stack of its own and waits for it. The parser and the compiler call themselves once or twice for every
+// level of a source, 2 to 5 KiB each: a sum of 450 terms filled the 1 MiB stack of a game's thread. Only the pages used take memory.
+constexpr size_t kDeepStack = 64u << 20;
+constexpr unsigned kMaxCompileNesting = 3 * kMaxNesting;  // a chain within a chain; about half of that stack
+void on_deep_stack(const std::function<void()>& f) {
+    pthread_attr_t attr;
+    pthread_t thread;
+    bool own = pthread_attr_init(&attr) == 0;
+    if (own) {
+        own = pthread_attr_setstacksize(&attr, kDeepStack) == 0 &&
+              pthread_create(&thread, &attr, [](void* p) -> void* {
+                  (*static_cast<const std::function<void()>*>(p))();
+                  return nullptr;
+              }, const_cast<std::function<void()>*>(&f)) == 0;
+        pthread_attr_destroy(&attr);
+    }
+    if (own) pthread_join(thread, nullptr);
+    else f();  // no memory for a thread: as deep as this one goes
+}
 
 // Whether the identifier `name` appears in an expression / statement (a parameter the body never names).
 bool expr_names(const Expr& e, const std::string& name) {
@@ -267,9 +292,11 @@ ConstexprSampler parse_sampler_args(const Declarator& d) {
     return s;
 }
 
-// Short / UShort: 16-bit integers (AIR i16). In expressions they promote to int like in C++ (common_type).
-enum class SK : uint8_t { Bool, Int, UInt, Half, Float, Short, UShort };
-enum class TexKind : uint8_t { T1D, T2D, T2DArray, T3D, Cube, CubeArray, Depth2D, Depth2DArray, DepthCube, T2DMS, T2DMSArray };
+// Short / UShort / Char / UChar: 16- and 8-bit integers (AIR i16, i8). In expressions they promote to int like in C++
+// (common_type). Long / ULong: 64 bits (AIR i64), also what an address is computed in.
+enum class SK : uint8_t { Bool, Int, UInt, Half, Float, Short, UShort, Char, UChar, Long, ULong };
+enum class TexKind : uint8_t { T1D, T2D, T2DArray, T3D, Cube, CubeArray, Depth2D, Depth2DArray, DepthCube, T2DMS, T2DMSArray,
+                               DepthCubeArray, TexBuffer };
 
 struct MType {
     // PatchCP: patch_control_point<T> (elem = T, a struct), the control points of a post-tessellation vertex
@@ -277,7 +304,8 @@ struct MType {
     enum K : uint8_t { Void, Scalar, Vector, Array, Struct, Texture, Sampler, BufRef, BufPtr, PatchCP };
     K k = Void;
     SK s = SK::Float;  // Scalar / Vector element, Texture sample type
-    uint32_t n = 1;    // Vector width, Array count
+    uint32_t n = 1;    // Vector width, Array count; TexBuffer: the access operand of its reads (1 read, 3 read_write);
+                       // other textures: 3 when declared read_write
     int elem = -1;     // Array element, BufRef / BufPtr pointee
     int sid = -1;      // Struct
     TexKind tex = TexKind::T2D;
@@ -295,6 +323,7 @@ struct StructInfo {
     std::vector<Member> members;
     uint32_t air = ~0u;
     bool redefined = false;  // a built-in record whose definition the source gave itself (collect_structs)
+    std::string index_member;  // StructDecl::index_member: s[i] is s.index_member[i]
 };
 
 struct RVal {
@@ -302,9 +331,19 @@ struct RVal {
     int t = -1;
 };
 
+// Memory reached from a [[buffer(n)]] `constant T&` parameter by member names and constant indices only: the
+// parameter and the indices. A pointer, texture or sampler found there is loaded once, at the start of the function.
+struct Root {
+    uint32_t v = ~0u;  // the parameter (~0u: not such memory)
+    int t = -1;        // T
+    std::vector<uint32_t> path;
+};
+
 // What an expression denotes: a value, memory (a local, a buffer element), or a resource.
 struct LV {
-    enum K : uint8_t { RV, Mem, BufPtr, StageIn, Tex, Smp, ConstArr, VrrMap, PatchCP };
+    // Opt: an option of a texture function (`level(x)`, `bias(x)`, ...) handed to a helper's parameter pack.
+    // Part: 8 or 16 bits (type t) of the 32-bit threadgroup word (type base_t) at `v`, from the bit optv[0].
+    enum K : uint8_t { RV, Mem, BufPtr, StageIn, Tex, Smp, ConstArr, VrrMap, PatchCP, Opt, Part };
     K k = RV;
     int t = -1;           // type of the denoted value (after the swizzle)
     uint32_t v = ~0u;     // RV: value; Mem / BufPtr: pointer; Tex / Smp: handle; PatchCP: the parameter
@@ -313,12 +352,17 @@ struct LV {
     int base_t = -1;
     int idx = -1;         // StageIn: symbol; ConstArr: global constant
     int view_t = -1;      // BufPtr: a vector type the scalar memory at `v` (type t) is read as (a pointer cast)
+    int part_t = -1;      // BufPtr: an 8- or 16-bit type the threadgroup words at `v` (type t) are taken as
     int wrap = -1;        // Tex: the texture-wrapper struct template it was declared as (Program::wrappers)
+    Root root;            // Mem
+    std::string opt;      // Opt: the option's name and its arguments
+    std::vector<RVal> optv;
 };
 
 struct Sym {
     // VrrMap: a rasterization_rate_map_decoder (the identity map: no rasterization rate map can exist here).
-    enum K : uint8_t { Var, Value, Buffer, BufPtr, StageIn, Tex, Smp, GlobalConst, VrrMap };
+    // Pack: a function parameter pack of v arguments, each a symbol of its own named `<pack>#<k>`.
+    enum K : uint8_t { Var, Value, Buffer, BufPtr, StageIn, Tex, Smp, GlobalConst, VrrMap, Opt, Pack };
     K k = Var;
     int t = -1;
     uint32_t v = ~0u;
@@ -329,6 +373,9 @@ struct Sym {
     int view_t = -1;       // BufPtr: as LV::view_t
     int decl_t = -1;       // BufPtr local pointer: the declared element type (t / view_t follow the bound memory)
     int wrap = -1;         // Tex: as LV::wrap
+    Root root;             // Buffer: as LV::root
+    std::string opt;       // Opt: as LV::opt, LV::optv
+    std::vector<RVal> optv;
 };
 
 struct GlobalConst {
@@ -341,6 +388,7 @@ struct GlobalConst {
     bool fc = false;
     bool fc_defined = false;
     int fc_index = -1;
+    std::vector<int> fc_from;  // the function constants its initializer read (globals_ indices)
 };
 
 struct Block {
@@ -357,6 +405,14 @@ public:
     Compiler(const Program& p, AirModule& m, const std::vector<FunctionConstantValue>& fc) : prog_(p), m_(m), fc_(fc) {}
 
     void compile(const FunctionDecl& f, ShaderStage stage);
+    // The function constants the compiled code depends on, with or without a value.
+    std::vector<FunctionConstantName> function_constants_read() const {
+        std::vector<FunctionConstantName> out;
+        for (int i : fc_read_) out.push_back({static_cast<uint32_t>(globals_[static_cast<size_t>(i)].fc_index), globals_[static_cast<size_t>(i)].name});
+        return out;
+    }
+    // The argument buffer at [[buffer(index)]] of the entry point `f` (argument_buffer_meta); nothing is compiled.
+    bool argument_buffer(const FunctionDecl& f, uint32_t index, AirParamMeta& out);
 
 private:
     const Program& prog_;
@@ -370,6 +426,7 @@ private:
     std::map<std::string, int> struct_ids_;
     std::deque<StructMember> builtin_members_;  // members of the built-in structs (MTL*TessellationFactorsHalf, MTL*IndirectArguments)
     std::map<std::string, int> type_alias_;  // template type parameters while a template function is inlined
+    std::map<std::string, const StructDecl*> struct_templates_;  // `template <...> struct`, made where it is named
     std::map<std::string, int> value_alias_;  // template integer parameters (`template <int N>`) likewise
 
     int intern(const MType& t) {
@@ -438,9 +495,35 @@ private:
     uint32_t width(int t) const { return ty(t).k == MType::Vector ? ty(t).n : 1u; }
     SK sk(int t) const { return ty(t).s; }
     bool is_float_sk(SK s) const { return s == SK::Float || s == SK::Half; }
-    bool is_int_sk(SK s) const { return s == SK::Int || s == SK::UInt || s == SK::Short || s == SK::UShort; }
-    static bool is_short_sk(SK s) { return s == SK::Short || s == SK::UShort; }
-    static bool is_signed_sk(SK s) { return s == SK::Int || s == SK::Short; }
+    bool is_int_sk(SK s) const { return s != SK::Bool && !is_float_sk(s); }
+    static bool is_small_sk(SK s) { return s == SK::Short || s == SK::UShort || s == SK::Char || s == SK::UChar; }
+    static bool is_wide_sk(SK s) { return s == SK::Long || s == SK::ULong; }
+    static bool is_signed_sk(SK s) { return s == SK::Int || s == SK::Short || s == SK::Char || s == SK::Long; }
+    static uint32_t sk_bits(SK s) {
+        switch (s) {
+            case SK::Bool: return 1;
+            case SK::Char:
+            case SK::UChar: return 8;
+            case SK::Short:
+            case SK::UShort:
+            case SK::Half: return 16;
+            case SK::Long:
+            case SK::ULong: return 64;
+            default: return 32;
+        }
+    }
+    // A pointer, texture or sampler: 8 bytes in memory, a resource (not a value) in an expression.
+    bool is_handle(int t) const {
+        return t >= 0 && (ty(t).k == MType::BufPtr || ty(t).k == MType::Texture || ty(t).k == MType::Sampler);
+    }
+    bool is_ptr_t(int t) const { return t >= 0 && ty(t).k == MType::BufPtr; }
+    int t_ptr(int elem, uint32_t as) {
+        MType t;
+        t.k = MType::BufPtr;
+        t.elem = elem;
+        t.as = as;
+        return intern(t);
+    }
 
     static const char* sk_name(SK s) {
         switch (s) {
@@ -449,6 +532,10 @@ private:
             case SK::UInt: return "uint";
             case SK::Short: return "short";
             case SK::UShort: return "ushort";
+            case SK::Char: return "char";
+            case SK::UChar: return "uchar";
+            case SK::Long: return "long";
+            case SK::ULong: return "ulong";
             case SK::Half: return "half";
             default: return "float";
         }
@@ -476,7 +563,8 @@ private:
     bool numeric_type_from_name(const std::string& n, int& out) {
         static const std::pair<const char*, SK> kBases[] = {
             {"bool", SK::Bool},   {"int", SK::Int},      {"uint", SK::UInt},     {"half", SK::Half},
-            {"float", SK::Float}, {"short", SK::Short},  {"ushort", SK::UShort}};
+            {"float", SK::Float}, {"short", SK::Short},  {"ushort", SK::UShort},
+            {"char", SK::Char},   {"uchar", SK::UChar},  {"long", SK::Long},     {"ulong", SK::ULong}};
         for (const auto& [b, s] : kBases) {
             const size_t bl = std::strlen(b);
             if (n.compare(0, bl, b) != 0) continue;
@@ -486,6 +574,24 @@ private:
             }
             if (n.size() == bl + 1 && n[bl] >= '2' && n[bl] <= '4') {
                 out = t_vec(s, static_cast<uint32_t>(n[bl] - '0'));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool tex_kind_from_name(const std::string& n, TexKind& out) {
+        static const std::pair<const char*, TexKind> kTex[] = {
+            {"texture1d", TexKind::T1D},            {"texture2d", TexKind::T2D},
+            {"texture2d_array", TexKind::T2DArray}, {"texture3d", TexKind::T3D},
+            {"texturecube", TexKind::Cube},         {"texturecube_array", TexKind::CubeArray},
+            {"depth2d", TexKind::Depth2D},          {"depth2d_array", TexKind::Depth2DArray},
+            {"depthcube", TexKind::DepthCube},      {"depthcube_array", TexKind::DepthCubeArray},
+            {"texture2d_ms", TexKind::T2DMS},       {"texture2d_ms_array", TexKind::T2DMSArray},
+            {"texture_buffer", TexKind::TexBuffer}};
+        for (const auto& [nm, k] : kTex) {
+            if (n == nm) {
+                out = k;
                 return true;
             }
         }
@@ -528,6 +634,8 @@ private:
             base = t_scalar(r.name == "atomic_uint" ? SK::UInt : SK::Int);
         } else if (auto it = struct_ids_.find(r.name); it != struct_ids_.end()) {
             base = t_struct(it->second);
+        } else if (auto ts = struct_templates_.find(r.name); ts != struct_templates_.end()) {
+            base = instantiate_struct(*ts->second, r);
         } else if (r.name == "patch_control_point") {
             if (r.targs.size() != 1) fail(r.loc, "patch_control_point<T> takes one template argument");
             auto st = struct_ids_.find(r.targs[0]);
@@ -543,21 +651,7 @@ private:
         } else if (r.name.rfind("texture", 0) == 0 || r.name.rfind("depth", 0) == 0) {
             MType t;
             t.k = MType::Texture;
-            static const std::pair<const char*, TexKind> kTex[] = {
-                {"texture1d", TexKind::T1D},           {"texture2d", TexKind::T2D},
-                {"texture2d_array", TexKind::T2DArray}, {"texture3d", TexKind::T3D},
-                {"texturecube", TexKind::Cube},        {"texturecube_array", TexKind::CubeArray},
-                {"depth2d", TexKind::Depth2D},         {"depth2d_array", TexKind::Depth2DArray},
-                {"depthcube", TexKind::DepthCube},     {"texture2d_ms", TexKind::T2DMS},
-                {"texture2d_ms_array", TexKind::T2DMSArray}};
-            bool found = false;
-            for (const auto& [nm, k] : kTex) {
-                if (r.name == nm) {
-                    t.tex = k;
-                    found = true;
-                }
-            }
-            if (!found) fail(r.loc, "texture type '" + r.name + "' is not supported");
+            if (!tex_kind_from_name(r.name, t.tex)) fail(r.loc, "texture type '" + r.name + "' is not supported");
             t.s = SK::Float;
             if (!r.targs.empty()) {
                 const std::string& a = r.targs[0];
@@ -577,9 +671,10 @@ private:
                 }
             }
             if (r.targs.size() > 1 && r.targs[1] != "access::sample" && r.targs[1] != "access::read" &&
-                r.targs[1] != "access::write") {
+                r.targs[1] != "access::write" && r.targs[1] != "access::read_write") {
                 fail(r.loc, "texture access '" + r.targs[1] + "' is not supported");
             }
+            t.n = r.targs.size() > 1 && r.targs[1] == "access::read_write" ? 3 : 1;
             base = intern(t);
         } else if (matrix_type_from_name(r.name, base)) {
         } else {
@@ -669,6 +764,10 @@ private:
             case SK::UInt: return a_int(32);
             case SK::Short:
             case SK::UShort: return a_int(16);
+            case SK::Char:
+            case SK::UChar: return a_int(8);
+            case SK::Long:
+            case SK::ULong: return a_int(64);
             case SK::Half: return a_half();
             default: return a_float();
         }
@@ -708,6 +807,10 @@ private:
             case SK::UInt: s = "i32"; break;
             case SK::Short:
             case SK::UShort: s = "i16"; break;
+            case SK::Char:
+            case SK::UChar: s = "i8"; break;
+            case SK::Long:
+            case SK::ULong: s = "i64"; break;
             case SK::Half: s = "f16"; break;
             default: break;
         }
@@ -742,6 +845,14 @@ private:
         v.u_val = bits;
         v.i_val = static_cast<int16_t>(bits);
         return keyed_const("i16:" + std::to_string(bits), v);
+    }
+    uint32_t c_i8(uint32_t bits) {
+        bits &= 0xFFu;
+        AirValue v;
+        v.type_id = a_int(8);
+        v.u_val = bits;
+        v.i_val = static_cast<int8_t>(bits);
+        return keyed_const("i8:" + std::to_string(bits), v);
     }
     uint32_t c_bool(bool b) {
         AirValue v;
@@ -827,6 +938,15 @@ private:
         } else if (s == SK::UShort) {
             r.i = static_cast<uint16_t>(x.u_val);
             r.f = static_cast<double>(r.i);
+        } else if (s == SK::Char) {
+            r.i = static_cast<int8_t>(static_cast<uint8_t>(x.u_val));
+            r.f = static_cast<double>(r.i);
+        } else if (s == SK::UChar) {
+            r.i = static_cast<uint8_t>(x.u_val);
+            r.f = static_cast<double>(r.i);
+        } else if (is_wide_sk(s)) {  // i: the 64 bits, for a ulong too
+            r.i = static_cast<int64_t>(x.u_val);
+            r.f = s == SK::Long ? static_cast<double>(r.i) : static_cast<double>(x.u_val);
         } else {
             r.i = x.u_val != 0;
             r.f = static_cast<double>(r.i);
@@ -840,6 +960,10 @@ private:
             case SK::Bool: return c_bool(x.i != 0);
             case SK::Short:
             case SK::UShort: return c_i16(static_cast<uint32_t>(x.i));
+            case SK::Char:
+            case SK::UChar: return c_i8(static_cast<uint32_t>(x.i));
+            case SK::Long:
+            case SK::ULong: return c_i64(static_cast<uint64_t>(x.i));
             default: return c_i32(static_cast<uint32_t>(x.i));
         }
     }
@@ -965,6 +1089,41 @@ private:
         prologue_.push_back(std::move(i));
     }
 
+    // The pointer, texture or sampler at `r` (Root), loaded once per function in the entry block. An argument buffer
+    // (`constant spvDescriptorSetBuffer0&`) is read-only and bound for the whole call, so the load may come early.
+    std::vector<AirInst> prologue_loads_;  // after prologue_
+    std::map<std::string, uint32_t> root_loads_;
+    uint32_t root_load(const Root& r, int t) {
+        if (const_only_) fail(cur_loc_, "not a constant expression");
+        std::string key = std::to_string(r.v);
+        for (uint32_t i : r.path) key += "." + std::to_string(i);
+        if (auto it = root_loads_.find(key); it != root_loads_.end()) return it->second;
+        auto put = [&](AirInst i, uint32_t air) {
+            AirValue v;
+            v.kind = AirValue::Inst;
+            v.type_id = air;
+            i.val_idx = add_value(std::move(v));
+            prologue_loads_.push_back(i);
+            return i.val_idx;
+        };
+        uint32_t p = r.v;
+        if (!r.path.empty()) {
+            AirInst g;
+            g.rec_code = 43;
+            g.op_kind = 1;  // inbounds
+            g.explicit_type = air_t(r.t);
+            g.args.push_back(r.v);
+            g.args.push_back(c_i32(0));
+            for (uint32_t i : r.path) g.args.push_back(c_i32(i));
+            p = put(std::move(g), air_t(r.t));
+        }
+        AirInst i;
+        i.rec_code = 20;
+        i.explicit_type = air_t(t);
+        i.args = {p};
+        return root_loads_[key] = put(std::move(i), air_t(t));
+    }
+
     uint32_t i_load(uint32_t ptr, int t) {
         AirInst i;
         i.rec_code = 20;
@@ -1048,6 +1207,14 @@ private:
         i.indices = {index};
         return emit(std::move(i), elem_air);
     }
+    // Element k of an aggregate value: of a constant one, the constant.
+    uint32_t agg_elem(uint32_t agg, uint32_t k, uint32_t elem_air) {
+        if (is_const(agg)) {
+            if (m_.values[agg].is_null) return c_null(elem_air);
+            if (k < m_.values[agg].elems.size()) return m_.values[agg].elems[k];
+        }
+        return i_extractval(agg, k, elem_air);
+    }
     uint32_t i_insertval(uint32_t agg, uint32_t val, uint32_t index, uint32_t agg_air) {
         AirInst i;
         i.rec_code = 27;
@@ -1101,6 +1268,7 @@ private:
     std::vector<std::map<std::string, Sym>> scopes_;
     std::vector<GlobalConst> globals_;
     std::map<std::string, Sym> global_syms_;
+    std::set<int> fc_read_;                    // function constants the code depends on (globals_ indices)
     std::set<std::string> fc_undefined_read_;  // undefined function constants already logged as read
     struct LoopTargets {
         uint32_t brk = 0;
@@ -1111,6 +1279,7 @@ private:
         uint32_t result = ~0u;  // variable of the helper's return value (~0u: void)
         uint32_t exit = 0;      // block after the inlined body
         bool auto_ret = false;  // `auto f(...)`: the first return statement gives the type (and makes `result`)
+        LV res;                 // a returned pointer, texture or sampler (k RV: none yet)
     };
     std::vector<InlineFrame> inline_;  // helper functions being inlined (innermost last)
     int ret_t_ = -1;
@@ -1134,10 +1303,15 @@ private:
         }
         return nullptr;
     }
-    LV pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLoc l);
+    // part: whether the result may be an 8- or 16-bit view of threadgroup words (LV::part_t).
+    LV pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLoc l, bool part = false);
+    LV pointer_operand(const Expr& x, uint32_t as, SrcLoc l);
     // p + n for a pointer LV: n elements of what p points to (of view_t when p views scalar memory as vectors).
     uint32_t ptr_offset(const LV& p, const RVal& n0, bool minus, SrcLoc l) {
-        RVal n = convert(n0, t_scalar(SK::Int), l);
+        if (p.part_t >= 0) fail(l, "an offset of a pointer to bytes of threadgroup words is not supported");
+        if (!is_num(n0.t) || width(n0.t) != 1 || is_float_sk(sk(n0.t))) fail(l, "pointer offset of type " + type_str(n0.t));
+        const SK is = is_wide_sk(sk(n0.t)) && p.as != 3 ? SK::Long : SK::Int;
+        RVal n = convert(n0, t_scalar(is), l);
         if (p.view_t >= 0) n = arith("*", n, {c_i32(static_cast<int32_t>(width(p.view_t))), t_scalar(SK::Int)}, l);
         if (minus) n = arith("-", {c_i32(0), t_scalar(SK::Int)}, n, l);
         return i_gep(p.v, air_t(p.t), {n.v});
@@ -1159,6 +1333,9 @@ private:
 
     RVal convert(RVal x, int to, SrcLoc l) {
         if (x.t == to) return x;
+        if (is_ptr_t(to) && is_num(x.t) && width(x.t) == 1 && is_int_sk(sk(x.t)) && is_const(x.v) && cnum(x.v, sk(x.t)).i == 0) {
+            return {c_null(air_t(to)), to};  // nullptr
+        }
         if (!is_num(x.t) || !is_num(to)) {
             fail(l, "cannot convert " + type_str(x.t) + " to " + type_str(to));
         }
@@ -1167,7 +1344,7 @@ private:
         if (wf != wt) fail(l, "cannot convert " + type_str(x.t) + " to " + type_str(to));
         const SK a = sk(x.t), b = sk(to);
         if (a == b) return {x.v, to};
-        if (is_int_sk(a) && is_int_sk(b) && is_short_sk(a) == is_short_sk(b)) {
+        if (is_int_sk(a) && is_int_sk(b) && sk_bits(a) == sk_bits(b)) {
             return {x.v, to};  // int <-> uint, short <-> ushort: the same bits
         }
         if (is_const(x.v)) {
@@ -1175,21 +1352,24 @@ private:
             for (uint32_t c : const_comps(x.v, x.t)) {
                 CNum n = cnum(c, a);
                 if (is_float_sk(a) && is_int_sk(b)) {
+                    // Saturating, NaN gives 0.
                     const double t = std::trunc(n.f);
-                    double lo = 0.0, hi = 4294967295.0;
-                    if (b == SK::Int) {
-                        lo = -2147483648.0, hi = 2147483647.0;
-                    } else if (b == SK::Short) {
-                        lo = -32768.0, hi = 32767.0;
-                    } else if (b == SK::UShort) {
-                        hi = 65535.0;
+                    const uint32_t bits = sk_bits(b);
+                    if (std::isnan(t)) {
+                        n.i = 0;
+                    } else if (is_signed_sk(b)) {
+                        const double lim = std::ldexp(1.0, static_cast<int>(bits) - 1);
+                        const int64_t top = static_cast<int64_t>((1ull << (bits - 1)) - 1);
+                        n.i = t >= lim ? top : t < -lim ? -top - 1 : static_cast<int64_t>(t);
+                    } else {
+                        const uint64_t top = bits == 64 ? ~0ull : (1ull << bits) - 1;
+                        n.i = static_cast<int64_t>(t >= std::ldexp(1.0, static_cast<int>(bits)) ? top
+                                                   : t <= 0.0                                   ? 0ull
+                                                                                                : static_cast<uint64_t>(t));
                     }
-                    n.i = std::isnan(t) ? 0 : static_cast<int64_t>(std::clamp(t, lo, hi));
                 } else if (b == SK::Bool) {
                     n.i = is_float_sk(a) ? (n.f != 0.0) : (n.i != 0);
-                } else if (is_float_sk(b)) {
-                    n.f = is_float_sk(a) ? n.f : static_cast<double>(n.i);
-                }
+                }  // to a float: cnum gives an integer's value as n.f too
                 out.push_back(make_scalar_const(b, n));
             }
             return {make_vec_const(to, out), to};
@@ -1208,8 +1388,8 @@ private:
         } else if (a == SK::Bool) {
             op = is_float_sk(b) ? 5u /* uitofp: true -> 1.0 */ : 1u /* zext */;
         } else if (is_int_sk(b)) {
-            // 16 <-> 32 bits: truncate, or extend by the source's signedness.
-            op = is_short_sk(b) ? 0u /* trunc */ : is_signed_sk(a) ? 2u /* sext */ : 1u /* zext */;
+            // Another width: truncate, or extend by the source's signedness.
+            op = sk_bits(b) < sk_bits(a) ? 0u /* trunc */ : is_signed_sk(a) ? 2u /* sext */ : 1u /* zext */;
         } else {
             op = is_signed_sk(a) ? 6u /* sitofp */ : 5u /* uitofp */;
         }
@@ -1221,7 +1401,7 @@ private:
         if (!is_num(a) || !is_num(b)) fail(l, "operands of type " + type_str(a) + " and " + type_str(b));
         // Integer promotion: short / ushort operands compute in int (C++; Metal's ushort vectors keep 16 bits, the
         // difference shows only where a 16-bit result would wrap, and these values are stored back as 16 bits).
-        auto promote = [](SK s) { return is_short_sk(s) ? SK::Int : s; };
+        auto promote = [](SK s) { return is_small_sk(s) ? SK::Int : s; };
         const SK x = promote(sk(a)), y = promote(sk(b));
         SK r;
         if (x == SK::Float || y == SK::Float) {
@@ -1230,6 +1410,10 @@ private:
             r = SK::Half;
         } else if (keep_bool && x == SK::Bool && y == SK::Bool) {
             r = SK::Bool;
+        } else if (x == SK::ULong || y == SK::ULong) {
+            r = SK::ULong;
+        } else if (x == SK::Long || y == SK::Long) {
+            r = SK::Long;
         } else if (x == SK::UInt || y == SK::UInt) {
             r = SK::UInt;
         } else {
@@ -1242,11 +1426,15 @@ private:
         return t_vec(r, std::max(wa, wb));
     }
 
+    // An address as a ulong.
+    RVal address_of(RVal p) { return {i_cast(9 /* ptrtoint */, p.v, a_int(64)), t_scalar(SK::ULong)}; }
     RVal to_bool(RVal x, SrcLoc l) {
+        if (is_ptr_t(x.t)) x = address_of(x);
         if (!is_num(x.t)) fail(l, type_str(x.t) + " used as a condition");
         return convert(x, t_vec(SK::Bool, width(x.t)), l);
     }
     RVal to_scalar_bool(RVal x, SrcLoc l) {
+        if (is_ptr_t(x.t)) x = address_of(x);
         if (!is_num(x.t) || width(x.t) != 1) fail(l, "condition of type " + type_str(x.t) + " (a scalar is needed)");
         return convert(x, t_scalar(SK::Bool), l);
     }
@@ -1298,6 +1486,14 @@ private:
                 }
                 return {agg, x.t};
             }
+            case LV::BufPtr:
+                if (x.view_t < 0) return {x.v, t_ptr(x.t, x.as)};
+                break;
+            case LV::Part: {
+                const RVal word{i_load(x.v, x.base_t), x.base_t};
+                return convert(arith(">>", convert(word, t_scalar(SK::UInt), l), x.optv[0], l), x.t, l);
+            }
+            case LV::Opt: fail(l, x.opt + "() outside a texture function call");
             default: break;
         }
         fail(l, "a " + std::string(x.k == LV::Tex ? "texture" : x.k == LV::Smp ? "sampler" : "buffer / stage_in") +
@@ -1305,6 +1501,16 @@ private:
     }
 
     void write(const LV& x, RVal val, SrcLoc l) {
+        if (x.k == LV::Part) {
+            // The other bytes of the word may be written by other threads at the same time: clear these, then set them.
+            const int u = t_scalar(SK::UInt);
+            const RVal mask{c_i32((1u << sk_bits(sk(x.t))) - 1u), u};
+            const RVal bits = arith("<<", arith("&", convert(convert(val, x.t, l), u, l), mask, l), x.optv[0], l);
+            const RVal keep = arith("^", arith("<<", mask, x.optv[0], l), {c_i32(0xFFFFFFFFu), u}, l);
+            i_call("air.atomic.local.and.u.i32", air_t(u), {x.v, keep.v, c_i32(0), c_i32(2), c_bool(true)});
+            i_call("air.atomic.local.or.u.i32", air_t(u), {x.v, bits.v, c_i32(0), c_i32(2), c_bool(true)});
+            return;
+        }
         if (x.k != LV::Mem) fail(l, "expression is not assignable");
         // Device memory is writable in every stage (Unity's compute shaders write their output buffers, some of its
         // fragment shaders append to RWStructuredBuffers: fragmentStoresAndAtomics); the `const device` pointers
@@ -1383,10 +1589,13 @@ private:
                 if (b.k == LV::Mem) {
                     r.k = LV::Mem;
                     r.as = b.as;
+                    r.root = b.root;
+                    r.root.path.push_back(static_cast<uint32_t>(i));
+                    if (b.root.v != ~0u && is_handle(r.t)) return r;  // settle loads it from the root
                     r.v = i_gep(b.v, air_t(b.t), {c_i32(0), c_i32(static_cast<uint32_t>(i))});
                 } else {
                     r.k = LV::RV;
-                    r.v = i_extractval(b.v, static_cast<uint32_t>(i), air_t(r.t));
+                    r.v = agg_elem(b.v, static_cast<uint32_t>(i), air_t(r.t));
                 }
                 return r;
             }
@@ -1434,12 +1643,20 @@ private:
     }
 
     LV index(const LV& b, RVal i, SrcLoc l) {
+        if (b.t >= 0 && b.k != LV::StageIn && ty(b.t).k == MType::Struct && b.swz.empty()) {
+            const std::string im = structs_[static_cast<size_t>(ty(b.t).sid)].index_member;
+            if (!im.empty()) return index(member(b, im, l), i, l);
+        }
         if (!is_num(i.t) || width(i.t) != 1 || !is_int_sk(sk(i.t))) {
             if (is_num(i.t) && width(i.t) == 1 && sk(i.t) == SK::Bool) {
                 i = convert(i, t_scalar(SK::Int), l);
             } else {
                 fail(l, "array index of type " + type_str(i.t));
             }
+        }
+        // 8- and 16-bit indices are promoted; only a pointer takes a 64-bit one.
+        if (is_small_sk(sk(i.t)) || (is_wide_sk(sk(i.t)) && !(b.k == LV::BufPtr && b.as != 3 && b.view_t < 0))) {
+            i = convert(i, t_scalar(SK::Int), l);
         }
         LV r;
         if (b.k == LV::PatchCP) {
@@ -1471,6 +1688,18 @@ private:
             mem.v = materialize(b.idx);
             return index(mem, i, l);
         }
+        if (b.k == LV::BufPtr && b.part_t >= 0) {
+            const int u = t_scalar(SK::UInt);
+            const uint32_t bits = static_cast<uint32_t>(sk_bits(sk(b.part_t)));
+            const RVal k = convert(i, u, l);
+            r.k = LV::Part;
+            r.t = b.part_t;
+            r.base_t = b.t;
+            r.as = b.as;
+            r.v = i_gep(b.v, air_t(b.t), {arith(">>", k, {c_i32(bits == 8 ? 2 : 1), u}, l).v});
+            r.optv.push_back(arith("*", arith("&", k, {c_i32(32 / bits - 1), u}, l), {c_i32(bits), u}, l));
+            return r;
+        }
         if (b.k == LV::BufPtr && b.view_t >= 0) {
             // A vector view of scalar memory (pointer_value): load the lanes one by one. Read only.
             const uint32_t w = width(b.view_t);
@@ -1497,6 +1726,14 @@ private:
             r.k = LV::Mem;
             r.as = b.as;
             r.t = ty(b.t).k == MType::Array ? ty(b.t).elem : t_scalar(sk(b.t));
+            if (b.root.v != ~0u && ty(b.t).k == MType::Array && is_const(i.v)) {
+                const int64_t k = cnum(i.v, sk(i.t)).i;
+                if (k >= 0 && static_cast<uint64_t>(k) < ty(b.t).n) {
+                    r.root = b.root;
+                    r.root.path.push_back(static_cast<uint32_t>(k));
+                    if (is_handle(r.t)) return r;
+                }
+            }
             r.v = i_gep(b.v, air_t(b.t), {c_i32(0), i.v});
             return r;
         }
@@ -1513,19 +1750,69 @@ private:
             r.v = i_extract(v.v, i.v, a_scalar(sk(v.t)));
             return r;
         }
+        if (b.k == LV::RV && ty(b.t).k == MType::Array && !is_const(i.v)) {  // from memory: a constant one is put there once
+            LV mem;
+            mem.k = LV::Mem;
+            mem.t = b.t;
+            if (is_const(b.v)) {
+                auto [it, fresh] = const_mem_.emplace(b.v, ~0u);
+                if (fresh) {
+                    it->second = alloca_of(b.t);
+                    prologue_store(it->second, b.v);
+                }
+                mem.v = it->second;
+            } else {
+                mem.v = alloca_of(b.t);
+                i_store(mem.v, b.v);
+            }
+            return index(mem, i, l);
+        }
         if (b.k == LV::RV && ty(b.t).k == MType::Array && is_const(i.v)) {
             const int64_t k = cnum(i.v, sk(i.t)).i;
             if (k < 0 || static_cast<uint64_t>(k) >= ty(b.t).n) fail(l, "index out of range");
             r.k = LV::RV;
             r.t = ty(b.t).elem;
-            r.v = i_extractval(b.v, static_cast<uint32_t>(k), air_t(r.t));
+            r.v = agg_elem(b.v, static_cast<uint32_t>(k), air_t(r.t));
             return r;
         }
         fail(l, "indexing " + type_str(b.t) + " is not supported");
     }
 
+    const Stmt* fn_body_ = nullptr;  // of the function being compiled, a helper's while it is inlined
+    // p op n for the pointer variable or member at `x` (is_ptr_t memory): its new value.
+    LV step_pointer(const LV& x, RVal n, bool minus, SrcLoc l) {
+        if (x.as == 2) fail(l, "assignment to constant memory");
+        LV p = settle(x);
+        p.v = ptr_offset(p, n, minus, l);
+        i_store(x.v, p.v);
+        return p;
+    }
+    static bool is_ptr_place(const LV& x, bool ptr) { return ptr && x.k == LV::Mem && x.swz.empty(); }
+    std::map<uint32_t, uint32_t> const_mem_;  // constant array value -> its function-memory copy (index)
+
     // ---- expressions ----
-    LV eval(const Expr& e);
+    // eval_place: what the expression names, a pointer / texture / sampler variable or member included (the left side of
+    // an assignment). eval: with such a place read, so that it denotes the resource.
+    LV eval_place(const Expr& e);
+    unsigned nesting_ = 0;
+    struct Nested {  // one level of eval_place() or stmt()
+        Compiler& c;
+        Nested(Compiler& compiler, SrcLoc loc) : c(compiler) {
+            if (++c.nesting_ > kMaxCompileNesting) { --c.nesting_; fail(loc, "nested too deeply"); }
+        }
+        ~Nested() { --c.nesting_; }
+    };
+    LV eval(const Expr& e) { return settle(eval_place(e)); }
+    LV settle(LV x) {
+        if ((x.k != LV::Mem && x.k != LV::RV) || !x.swz.empty() || !is_handle(x.t)) return x;
+        const MType mt = ty(x.t);
+        LV r;
+        r.v = x.k == LV::RV ? x.v : x.root.v != ~0u ? root_load(x.root, x.t) : i_load(x.v, x.t);
+        r.k = mt.k == MType::BufPtr ? LV::BufPtr : mt.k == MType::Texture ? LV::Tex : LV::Smp;
+        r.t = mt.k == MType::BufPtr ? mt.elem : x.t;
+        r.as = mt.k == MType::BufPtr ? mt.as : 0;
+        return r;
+    }
 
     RVal rv(const Expr& e) { return read(eval(e), e.loc); }
 
@@ -1552,11 +1839,19 @@ private:
     RVal texture_call(const LV& tex, const std::string& method, const Expr& call, SrcLoc l);
     // args: the argument values; lvs: what each argument denotes (references, pointers, textures and samplers bind
     // to it; an args entry with v == ~0u is read from it when the parameter is a value).
-    RVal inline_call(const FunctionDecl& f, const Expr& call, const std::vector<RVal>& args, const std::vector<LV>& lvs);
-    RVal wrapper_call(const LV& self, const std::string& method, const Expr& call);
-    const FunctionDecl* pick_helper(const std::string& n, const std::vector<RVal>& args);
+    LV inline_call(const FunctionDecl& f, const Expr& call, const std::vector<RVal>& args, const std::vector<LV>& lvs);
+    // An argument inline_call binds, or reads itself when the parameter is a value.
+    bool lazy_arg(const LV& a) const {
+        return a.k == LV::Tex || a.k == LV::Smp || a.k == LV::BufPtr || a.k == LV::StageIn || a.k == LV::PatchCP ||
+               a.k == LV::VrrMap || a.k == LV::Opt || (a.k == LV::Mem && a.swz.empty() && !is_num(a.t) && a.as != 0);
+    }
+    static bool has_pack(const FunctionDecl& f) { return !f.params.empty() && f.params.back().is_pack; }
+    ExprP expand_packs(const Expr& call);
+    uint32_t mem_flags(const Expr& e, const std::string& fn);
+    LV wrapper_call(const LV& self, const std::string& method, const Expr& call);
+    const FunctionDecl* pick_helper(const std::string& n, const std::vector<RVal>& args, const TypeRef& named = {});
     bool deduce_template(const FunctionDecl& f, const std::vector<RVal>& args, std::map<std::string, int>& types,
-                         std::map<std::string, int>& values, std::string& why);
+                         std::map<std::string, int>& values, std::string& why, const TypeRef* named = nullptr);
     RVal math(const std::string& base, const std::vector<RVal>& args, int t);
 
     // ---- statements ----
@@ -1566,9 +1861,15 @@ private:
 
     // ---- entry ----
     void collect_structs();
+    int member_type(const StructMember& mb);
+    int instantiate_struct(const StructDecl& d, const TypeRef& r);
+    int template_int(const std::string& s, SrcLoc l);
+    uint32_t const_aggregate(int t, const Expr& e);
+    void argument_buffer_meta(AirParamMeta& meta, const Param& p, int st);
     void collect_globals();
     int const_int(const Expr& e, const char* what);
     void function_constant_decl(const Stmt& s, const Declarator& d, int base);
+    void note_read(int global);
     bool function_constant_defined(const Expr& arg);
     bool function_constant_present(const Attr& a, const char* of);
     void finish_blocks(SrcLoc end);
@@ -1643,6 +1944,10 @@ void Compiler::collect_structs() {
     }
     const size_t n_builtin = structs_.size();
     for (const auto& s : prog_.structs) {
+        if (!s.tmpl.empty()) {
+            if (!struct_templates_.emplace(s.name, &s).second) fail(s.loc, "redefinition of struct " + s.name);
+            continue;
+        }
         const auto known = struct_ids_.find(s.name);
         // A source that brings its own definition of a built-in record keeps it (its members replace ours): whether the
         // standard library of the Metal compiler a shader was written for has every one of these names is not known here.
@@ -1661,32 +1966,178 @@ void Compiler::collect_structs() {
         const int sid = own_builtin ? known->second : static_cast<int>(structs_.size() - 1);
         struct_ids_[s.name] = sid;
         for (const auto& mb : s.members) {
-            int t = -1;
-            if (mb.type.is_ptr && !mb.type.is_ref && (mb.type.addrspace == "constant" || mb.type.addrspace == "device")) {
-                // A pointer member (HLSLcc's Mtl_VrrData::vrrData: `constant rasterization_rate_map_decoder*`): its
-                // 8 bytes keep the layout of the struct; it reads as a uint2 (the pointer is never dereferenced).
-                t = t_vec(SK::UInt, 2);
-            } else {
-                if (mb.type.name.rfind("packed_", 0) == 0) {
-                    // A packed vector's alignment is its scalar's: in a struct, its offset is not a plain vector's.
-                    fail(mb.loc, "struct member of type " + mb.type.name + " is not supported");
-                }
-                t = resolve_type(mb.type);
-            }
-            const MType& mt = ty(t);
-            if (mt.k == MType::Void || mt.k == MType::Texture || mt.k == MType::Sampler || mt.k == MType::BufRef ||
-                mt.k == MType::BufPtr) {
-                fail(mb.loc, "struct member of type " + type_str(t) + " is not supported");
-            }
-            if (mb.is_array) {
-                if (!mb.array_size) fail(mb.loc, "struct member array without a size");
-                const int n = const_int(*mb.array_size, "array size");
-                if (n <= 0) fail(mb.loc, "array size must be positive");
-                t = t_array(t, static_cast<uint32_t>(n));
-            }
+            const int t = member_type(mb);
             structs_[static_cast<size_t>(sid)].members.push_back({mb.name, t, &mb});
         }
+        structs_[static_cast<size_t>(sid)].index_member = s.index_member;
     }
+}
+
+// The type of a struct member. Pointers, textures and samplers are the 8-byte handles of an argument buffer
+// (`constant T* p [[id(0)]]; texture2d<float> t [[id(1)]]; sampler s [[id(2)]];`, SPIRV-Cross's spvDescriptorSetBuffer0):
+// an address, a gpuResourceID; in memory in the order they are written, whatever their ids.
+int Compiler::member_type(const StructMember& mb) {
+    int t = -1;
+    const std::string& n = mb.type.name;
+    const bool ptr = mb.type.is_ptr && !mb.type.is_ref && (mb.type.addrspace == "constant" || mb.type.addrspace == "device");
+    int num = -1;
+    const bool known = n == "void" || struct_ids_.count(n) || struct_templates_.count(n) || type_alias_.count(n) ||
+                       n == "atomic_uint" || n == "atomic_int" || numeric_type_from_name(n, num) || matrix_type_from_name(n, num) ||
+                       (n.rfind("packed_", 0) == 0 && numeric_type_from_name(n.substr(7), num) && width(num) != 3);
+    if (ptr && !known) {
+        // A pointer to a type that is not known here (HLSLcc's Mtl_VrrData::vrrData: `constant
+        // rasterization_rate_map_decoder*`): its 8 bytes keep the layout of the struct; it reads as a uint2 (the pointer
+        // is never dereferenced).
+        t = t_vec(SK::UInt, 2);
+    } else {
+        if (!ptr && n.rfind("packed_", 0) == 0) {
+            // A packed vector's alignment is its scalar's: in a struct, its offset is not a plain vector's.
+            fail(mb.loc, "struct member of type " + n + " is not supported");
+        }
+        t = resolve_type(mb.type);
+    }
+    const MType mt = ty(t);
+    if (mt.k == MType::Void || mt.k == MType::BufRef || (mt.k == MType::BufPtr && mt.as == 3)) {
+        fail(mb.loc, "struct member of type " + type_str(t) + " is not supported");
+    }
+    if (mb.is_array) {
+        if (!mb.array_size) fail(mb.loc, "struct member array without a size");
+        const int k = const_int(*mb.array_size, "array size");
+        if (k <= 0) fail(mb.loc, "array size must be positive");
+        t = t_array(t, static_cast<uint32_t>(k));
+    }
+    return t;
+}
+
+// An integer template argument as written: a literal, a template parameter in scope or an integer constant.
+int Compiler::template_int(const std::string& s, SrcLoc l) {
+    if (auto va = value_alias_.find(s); va != value_alias_.end()) return va->second;
+    char* end = nullptr;
+    const long long n = std::strtoll(s.c_str(), &end, 0);
+    if (end != s.c_str()) {
+        while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L') ++end;
+        if (*end == '\0' && n >= INT32_MIN && n <= INT32_MAX) return static_cast<int>(n);
+    } else if (const Sym* sym = lookup(s); sym && sym->k == Sym::GlobalConst) {
+        note_read(sym->global);
+        const GlobalConst& g = globals_[static_cast<size_t>(sym->global)];
+        if (is_num(g.t) && width(g.t) == 1 && is_int_sk(sk(g.t))) return static_cast<int>(cnum(g.value, sk(g.t)).i);
+    }
+    fail(l, "template argument '" + s + "' is not an integer constant");
+}
+
+// A type among template arguments, which are text: `float4`, or again `S<float, 4>`.
+static TypeRef template_type(const std::string& text, SrcLoc l) {
+    TypeRef a;
+    a.loc = l;
+    a.name = text;
+    if (const size_t lt = a.name.find('<'); lt != std::string::npos && a.name.back() == '>') {
+        const std::string inner = a.name.substr(lt + 1, a.name.size() - lt - 2);
+        a.name.resize(lt);
+        int depth = 0;
+        std::string cur;
+        auto flush = [&] {
+            const size_t b = cur.find_first_not_of(' '), e = cur.find_last_not_of(' ');
+            a.targs.push_back(b == std::string::npos ? std::string() : cur.substr(b, e - b + 1));
+            cur.clear();
+        };
+        for (char c : inner) {
+            if (c == ',' && depth == 0) {
+                flush();
+                continue;
+            }
+            depth += c == '<' ? 1 : c == '>' ? -1 : 0;
+            cur += c;
+        }
+        flush();
+    }
+    while (!a.name.empty() && a.name.back() == ' ') a.name.pop_back();
+    return a;
+}
+
+// S<args> of a struct template, made at its first use.
+int Compiler::instantiate_struct(const StructDecl& d, const TypeRef& r) {
+    if (r.targs.size() != d.tmpl.size()) {
+        fail(r.loc, d.name + " takes " + std::to_string(d.tmpl.size()) + " template arguments");
+    }
+    std::map<std::string, int> types, values;
+    std::string name = d.name + "<";
+    for (size_t i = 0; i < d.tmpl.size(); ++i) {
+        if (i) name += ", ";
+        if (!d.tmpl[i].second) {
+            const int v = template_int(r.targs[i], r.loc);
+            values[d.tmpl[i].first] = v;
+            name += std::to_string(v);
+            continue;
+        }
+        const int t = resolve_type(template_type(r.targs[i], r.loc));
+        types[d.tmpl[i].first] = t;
+        name += type_str(t) + (is_num(t) || ty(t).k == MType::Struct ? "" : "#" + std::to_string(t));
+    }
+    name += ">";
+    if (auto it = struct_ids_.find(name); it != struct_ids_.end()) return t_struct(it->second);
+    const auto saved_types = std::exchange(type_alias_, types);
+    const auto saved_values = std::exchange(value_alias_, values);
+    scopes_.emplace_back();  // the integer parameters, for array sizes
+    for (const auto& [n, v] : values) {
+        Sym s;
+        s.k = Sym::Value;
+        s.t = t_scalar(SK::Int);
+        s.v = c_i32(static_cast<uint32_t>(v));
+        scopes_.back()[n] = s;
+    }
+    StructInfo si;
+    si.name = name;
+    si.index_member = d.index_member;
+    for (const auto& mb : d.members) si.members.push_back({mb.name, member_type(mb), &mb});
+    scopes_.pop_back();
+    type_alias_ = saved_types;
+    value_alias_ = saved_values;
+    structs_.push_back(std::move(si));
+    return t_struct(struct_ids_[name] = static_cast<int>(structs_.size() - 1));
+}
+
+// Whether `{ kids }` for the struct `si` leaves out the braces of its only member, an array (C++ brace elision:
+// `spvUnsafeArray<float, 3>({ 1.0, 2.0, 3.0 })`).
+static bool elided_braces(const Expr& list, bool one_array_member) {
+    return one_array_member && !list.kids.empty() &&
+           !(list.kids.size() == 1 && (list.kids[0]->kind == Expr::InitList || !list.kids[0]->designator.empty()));
+}
+
+// The value of a constant initializer of any type.
+uint32_t Compiler::const_aggregate(int t, const Expr& e) {
+    if (e.kind == Expr::Cast && e.kids[0]->kind == Expr::InitList && !e.cast_type.is_ptr && resolve_type(e.cast_type) == t) {
+        return const_aggregate(t, *e.kids[0]);
+    }
+    if (e.kind != Expr::InitList) {
+        const RVal v = rv(e);
+        return convert(v, t, e.loc).v;
+    }
+    const MType mt = ty(t);
+    if (is_num(t)) {
+        std::vector<RVal> args;
+        for (const auto& k : e.kids) args.push_back(rv(*k));
+        return construct(t, args, e.loc).v;
+    }
+    if (mt.k != MType::Array && mt.k != MType::Struct) fail(e.loc, "{ ... } initializer of " + type_str(t));
+    std::vector<int> elems;
+    if (mt.k == MType::Array) {
+        elems.assign(mt.n, mt.elem);
+    } else {
+        for (const auto& m : structs_[static_cast<size_t>(mt.sid)].members) elems.push_back(m.type);
+    }
+    AirValue agg;
+    agg.kind = AirValue::Const;
+    agg.type_id = air_t(t);
+    if (mt.k == MType::Struct && elided_braces(e, elems.size() == 1 && ty(elems[0]).k == MType::Array)) {
+        agg.elems.push_back(const_aggregate(elems[0], e));
+        return add_value(std::move(agg));
+    }
+    if (e.kids.size() > elems.size()) fail(e.loc, "too many initializers");
+    for (size_t k = 0; k < elems.size(); ++k) {
+        if (k < e.kids.size() && !e.kids[k]->designator.empty()) fail(e.kids[k]->loc, "designators in a constant");
+        agg.elems.push_back(k < e.kids.size() ? const_aggregate(elems[k], *e.kids[k]) : c_null(air_t(elems[k])));
+    }
+    return add_value(std::move(agg));
 }
 
 void Compiler::collect_globals() {
@@ -1702,46 +2153,69 @@ void Compiler::collect_globals() {
 // The result's t is the type of the memory it points into; a cast to a pointer to a vector of that scalar
 // (`(threadgroup packed_float4 *)(g0 + i)` over a float array) sets view_t: element k of the pointer is then the
 // width(view_t) scalars from k * width. AIR lowering keeps the memory's own type, so the scalars are loaded one by one.
-LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLoc l) {
+//
+// In device and constant memory, which is addressed by bytes, any pointer cast is a view of the bytes there, and a 64-bit
+// integer cast to a pointer is an address (`reinterpret_cast<device uint*>(base + offset)`). A pointer to a packed
+// vector always reads its scalars one by one: 3-lane ones have no type here, the others only their scalar's alignment.
+LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLoc l, bool part) {
     LV r;
     r.k = LV::BufPtr;
     if (x.kind == Expr::Cast && x.cast_type.is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) {
-        const int pt = resolve_type(x.cast_type);
-        r = pointer_value(*x.kids[0], -1, ty(pt).as, l);
-        const int to = ty(pt).elem;
-        const int from = r.view_t >= 0 ? r.view_t : r.t;
-        const auto word = [&](int t) { return is_num(t) && width(t) == 1 && (sk(t) == SK::Int || sk(t) == SK::UInt); };
-        if (to == r.t) {
-            r.view_t = -1;
-        } else if (r.view_t < 0 && word(to) && word(r.t)) {
-            // int <-> uint: the same 32 bits under the other name. HLSLcc keeps every structured buffer as uint
-            // words and writes `reinterpret_cast<device atomic_int *>(&buf[i].value[k])` for InterlockedAdd on an int.
-            r.t = to;
-        } else if (to != from) {
-            if (!(is_num(to) && is_num(r.t) && width(r.t) == 1 && width(to) > 1 && sk(to) == sk(r.t))) {
-                fail(l, "pointer cast from " + type_str(from) + "* to " + type_str(to) + "* is not supported");
+        const bool packed = x.cast_type.name.rfind("packed_", 0) == 0;
+        TypeRef ct = x.cast_type;
+        if (packed) ct.name = ct.name.substr(7);
+        const MType pt = ty(resolve_type(ct));
+        const int to = pt.elem;
+        const LV p = pointer_operand(*x.kids[0], pt.as, l);
+        if (p.k != LV::BufPtr) {
+            if (!is_num(p.t) || width(p.t) != 1 || !is_wide_sk(sk(p.t))) fail(l, "not a pointer: " + type_str(p.t));
+            if (pt.as == 3) fail(l, "an address in threadgroup memory is not supported");
+            r.v = i_cast(10 /* inttoptr */, p.v, a_ptr(pt.as));
+            r.as = pt.as;
+            r.t = packed ? t_scalar(sk(to)) : to;
+            r.view_t = packed ? to : -1;
+        } else {
+            r = p;
+            if (r.as != pt.as) fail(l, "pointer to another address space");
+            const int from = r.view_t >= 0 ? r.view_t : r.t;
+            const auto word = [&](int t) { return is_num(t) && width(t) == 1 && (sk(t) == SK::Int || sk(t) == SK::UInt); };
+            if (to == r.t) {
+                r.view_t = -1;
+            } else if (r.view_t < 0 && word(to) && word(r.t)) {
+                // int <-> uint: the same 32 bits under the other name. HLSLcc keeps every structured buffer as uint
+                // words and writes `reinterpret_cast<device atomic_int *>(&buf[i].value[k])` for InterlockedAdd on an int.
+                r.t = to;
+            } else if (to != from) {
+                if (is_num(to) && is_num(r.t) && width(r.t) == 1 && width(to) > 1 && sk(to) == sk(r.t)) {
+                    r.view_t = to;
+                } else if (pt.as != 3 && (is_num(to) ? sk(to) != SK::Bool : ty(to).k == MType::Struct || is_mat(to))) {
+                    r.t = packed ? t_scalar(sk(to)) : to;
+                    r.view_t = packed ? to : -1;
+                } else if (part && pt.as == 3 && word(r.t) && r.view_t < 0 && is_num(to) && width(to) == 1 && is_small_sk(sk(to))) {
+                    r.part_t = to;  // `((threadgroup uchar*)&words[0])[offset] = x`
+                } else {
+                    fail(l, "pointer cast from " + type_str(from) + "* to " + type_str(to) + "* is not supported");
+                }
             }
-            r.view_t = to;
         }
-    } else if (x.kind == Expr::Binary && (x.name == "+" || x.name == "-")) {
-        r = pointer_value(*x.kids[0], -1, want_as, l);
-        r.v = ptr_offset(r, rv(*x.kids[1]), x.name == "-", l);
     } else if (x.kind == Expr::Unary && x.name == "&") {
-        const LV m = eval(*x.kids[0]);
-        if (m.k != LV::Mem || !m.swz.empty()) fail(l, "& of something that is not a variable in memory");
+        const LV m = eval_place(*x.kids[0]);
+        if (m.k != LV::Mem || !m.swz.empty() || m.v == ~0u) fail(l, "& of something that is not a variable in memory");
         r.t = m.t;
         r.v = m.v;
         r.as = m.as;
     } else {
-        const LV p = eval(x);
-        if (p.k == LV::BufPtr) {
-            r = p;
-        } else if (p.k == LV::Mem && p.swz.empty() && ty(p.t).k == MType::Array) {
-            r.t = ty(p.t).elem;
-            r.v = i_gep(p.v, air_t(p.t), {c_i32(0), c_i32(0)});
-            r.as = p.as;
-        } else {
-            fail(l, "not a pointer: " + type_str(p.t));
+        r = pointer_operand(x, want_as, l);
+        if (r.k != LV::BufPtr) {
+            if (want_elem < 0 || !is_num(r.t) || !is_wide_sk(sk(r.t)) || !is_const(r.v) || cnum(r.v, sk(r.t)).i != 0) {
+                fail(l, "not a pointer: " + type_str(r.t));
+            }
+            LV null;  // nullptr
+            null.k = LV::BufPtr;
+            null.t = want_elem;
+            null.as = want_as;
+            null.v = c_null(a_ptr(want_as));
+            return null;
         }
     }
     if (r.as != want_as) fail(l, "pointer to another address space");
@@ -1751,6 +2225,42 @@ LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLo
     }
     return r;
 }
+
+// The operand of a pointer cast, or a pointer without one: a pointer (an array decays to its first element), or a
+// number that is an address.
+LV Compiler::pointer_operand(const Expr& x, uint32_t as, SrcLoc l) {
+    if ((x.kind == Expr::Cast && x.cast_type.is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) ||
+        (x.kind == Expr::Unary && x.name == "&")) {
+        return pointer_value(x, -1, as, l);
+    }
+    if (x.kind == Expr::Binary && (x.name == "+" || x.name == "-")) {
+        LV p = pointer_operand(*x.kids[0], as, l);
+        if (p.k == LV::BufPtr) {
+            p.v = ptr_offset(p, rv(*x.kids[1]), x.name == "-", l);
+            return p;
+        }
+        LV q = eval(*x.kids[1]);
+        if (q.k == LV::BufPtr && x.name == "+") {
+            q.v = ptr_offset(q, {p.v, p.t}, false, l);
+            return q;
+        }
+        return lv_of(arith(x.name, {p.v, p.t}, read(q, l), l));
+    }
+    const LV p = eval(x);
+    if (p.k == LV::BufPtr) return p;
+    if (p.k == LV::Mem && p.swz.empty() && ty(p.t).k == MType::Array) {
+        LV r;
+        r.k = LV::BufPtr;
+        r.t = ty(p.t).elem;
+        r.v = i_gep(p.v, air_t(p.t), {c_i32(0), c_i32(0)});
+        r.as = p.as;
+        return r;
+    }
+    if ((p.k == LV::Mem || p.k == LV::RV) && is_num(p.t)) return lv_of(read(p, l));
+    fail(l, "not a pointer: " + type_str(p.t));
+}
+
+static bool changed_in_branch(const Stmt& s, const std::string& name, bool inside);
 
 void Compiler::decl(const Stmt& s, bool global) {
     if (s.type.name == "rasterization_rate_map_decoder" && !global && !s.type.is_ptr && !s.type.is_ref) {
@@ -1802,6 +2312,7 @@ void Compiler::decl(const Stmt& s, bool global) {
             sym.t = x.t;
             sym.v = x.v;
             sym.as = x.as;
+            sym.root = x.root;
             declare(d.loc, d.name, sym);
         }
         return;
@@ -1844,13 +2355,24 @@ void Compiler::decl(const Stmt& s, bool global) {
         // `f4p = (threadgroup packed_float4 *)(g0 + i); r = float4(f4p[0]).x;`): a name bound to a pointer value
         // at each assignment, in program order. The pointer is not kept in memory: an assignment inside a branch
         // or a loop rebinds it for what follows in the source, which is what the generated code relies on (each
-        // use comes right after its assignment).
+        // use comes right after its assignment). A device or constant pointer that is changed inside a branch or a
+        // loop is an ordinary variable instead (an address in function memory).
         const MType pt = ty(base);
         if (pt.k != MType::BufPtr) fail(s.loc, "pointer of type " + type_str(base) + " is not supported");
         for (const auto& d : s.decls) {
             cur_loc_ = d.loc;
             if (d.is_array || d.has_ctor || !d.attrs.empty()) fail(d.loc, "pointer '" + d.name + "': only `T *p [= q];`");
             Sym sym;
+            if (pt.as != 3 && s.type.name.rfind("packed_", 0) != 0 && fn_body_ && changed_in_branch(*fn_body_, d.name, false)) {
+                sym.k = Sym::Var;
+                sym.t = base;
+                sym.v = alloca_of(base);
+                LV p;
+                if (d.init) p = pointer_value(*d.init, pt.elem, pt.as, d.loc);
+                i_store(sym.v, d.init ? p.v : c_null(air_t(base)));
+                declare(d.loc, d.name, sym);
+                continue;
+            }
             sym.k = Sym::BufPtr;
             sym.t = pt.elem;
             sym.decl_t = pt.elem;
@@ -1930,21 +2452,24 @@ void Compiler::decl(const Stmt& s, bool global) {
                 fail(d.loc, "file-scope variables must be constant (" + d.name + ")");
             }
             if (!d.init) fail(d.loc, "constant '" + d.name + "' without an initializer");
-            if (ty(t).k == MType::Struct) fail(d.loc, "struct constants are not supported");
+            // What the initializer reads counts for the function only when it reads this constant.
+            std::set<int> read_before;
+            read_before.swap(fc_read_);
             GlobalConst gc;
             gc.name = d.name;
             gc.loc = d.loc;
             gc.t = t;
             const bool saved = const_only_;
             const_only_ = true;
-            if (ty(t).k == MType::Array) {
+            if (ty(t).k == MType::Struct || (ty(t).k == MType::Array && !is_num(ty(t).elem))) {
+                gc.value = const_aggregate(t, *d.init);
+            } else if (ty(t).k == MType::Array) {
                 if (d.init->kind != Expr::InitList) fail(d.init->loc, "array constant needs { ... }");
                 if (d.init->kids.size() != ty(t).n) {
                     fail(d.init->loc, "initializer has " + std::to_string(d.init->kids.size()) + " elements, " +
                                           std::to_string(ty(t).n) + " declared");
                 }
                 const int et = ty(t).elem;
-                if (!is_num(et)) fail(d.loc, "arrays of " + type_str(et) + " constants are not supported");
                 AirValue agg;
                 agg.type_id = air_t(t);
                 for (const auto& k : d.init->kids) {
@@ -1958,6 +2483,10 @@ void Compiler::decl(const Stmt& s, bool global) {
                 gc.value = convert(rv(*d.init), t, d.init->loc).v;
             }
             const_only_ = saved;
+            gc.fc_from.assign(fc_read_.begin(), fc_read_.end());
+            fc_read_.swap(read_before);
+            // A struct laid out here first is kept for the function, with what its members took from constants.
+            if (!is_num(t)) fc_read_.insert(gc.fc_from.begin(), gc.fc_from.end());
             globals_.push_back(gc);
             Sym sym;
             sym.k = Sym::GlobalConst;
@@ -2064,12 +2593,20 @@ void Compiler::function_constant_decl(const Stmt& s, const Declarator& d, int ba
     global_syms_[d.name] = sym;
 }
 
+// The code depends on a file-scope constant: on the function constants it is made of.
+void Compiler::note_read(int global) {
+    const GlobalConst& g = globals_[static_cast<size_t>(global)];
+    if (g.fc) fc_read_.insert(global);
+    fc_read_.insert(g.fc_from.begin(), g.fc_from.end());
+}
+
 // is_function_constant_defined(name): whether the function was specialised with a value for that function constant.
 bool Compiler::function_constant_defined(const Expr& arg) {
     const Sym* s = arg.kind == Expr::Ident ? lookup(arg.name) : nullptr;
     if (!s || s->k != Sym::GlobalConst || !globals_[static_cast<size_t>(s->global)].fc) {
         fail(arg.loc, "is_function_constant_defined() takes the name of a function constant");
     }
+    note_read(s->global);
     return globals_[static_cast<size_t>(s->global)].fc_defined;
 }
 
@@ -2102,9 +2639,10 @@ void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
         write(dst, v, init.loc);
         return;
     }
-    const MType& mt = ty(t);
+    const MType mt = ty(t);
     if (mt.k == MType::Array) {
         if (init.kids.size() > mt.n) fail(init.loc, "too many initializers");
+        if (init.kids.size() < mt.n) i_store(ptr, c_null(air_t(t)));  // the elements left out are zero
         for (size_t k = 0; k < init.kids.size(); ++k) {
             const uint32_t p = i_gep(ptr, air_t(t), {c_i32(0), c_i32(static_cast<uint32_t>(k))});
             init_memory(p, mt.elem, *init.kids[k]);
@@ -2112,7 +2650,12 @@ void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
         return;
     }
     if (mt.k == MType::Struct) {
-        const StructInfo& si = structs_[static_cast<size_t>(mt.sid)];
+        const StructInfo si = structs_[static_cast<size_t>(mt.sid)];
+        if (elided_braces(init, si.members.size() == 1 && ty(si.members[0].type).k == MType::Array)) {
+            init_memory(i_gep(ptr, air_t(t), {c_i32(0), c_i32(0)}), si.members[0].type, init);
+            return;
+        }
+        if (init.kids.size() < si.members.size()) i_store(ptr, c_null(air_t(t)));  // the members left out are zero
         size_t m = 0;  // member the next element initializes (`.name =` moves it, as in C)
         for (size_t k = 0; k < init.kids.size(); ++k, ++m) {
             const Expr& kid = *init.kids[k];
@@ -2127,6 +2670,10 @@ void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
             const uint32_t p = i_gep(ptr, air_t(t), {c_i32(0), c_i32(static_cast<uint32_t>(m))});
             init_memory(p, si.members[m].type, kid);
         }
+        return;
+    }
+    if (is_ptr_t(t) && init.kids.empty()) {
+        i_store(ptr, c_null(air_t(t)));
         return;
     }
     if (is_num(t)) {
@@ -2150,15 +2697,23 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
         if (!is_num(a.t) || !is_num(b.t) || (!is_int_sk(sk(a.t)) && sk(a.t) != SK::Bool)) {
             fail(l, "operator " + op + " on " + type_str(a.t));
         }
-        if (sk(a.t) == SK::Bool || is_short_sk(sk(a.t))) a = convert(a, t_vec(SK::Int, width(a.t)), l);
+        if (sk(a.t) == SK::Bool || is_small_sk(sk(a.t))) a = convert(a, t_vec(SK::Int, width(a.t)), l);
         const int t = t_vec(sk(a.t), std::max(width(a.t), width(b.t)));
         a = convert(a, t, l);
         b = convert(b, t, l);
-        const uint32_t opk = op == "<<" ? 7u : (sk(t) == SK::Int ? 9u /* ashr */ : 8u /* lshr */);
+        const uint32_t opk = op == "<<" ? 7u : (is_signed_sk(sk(t)) ? 9u /* ashr */ : 8u /* lshr */);
         if (is_const(a.v) && is_const(b.v)) {  // derived function constants: `(mask >> 4) & 0xF`
             const std::vector<uint32_t> ca = const_comps(a.v, t), cb = const_comps(b.v, t);
             std::vector<uint32_t> out;
             for (size_t k = 0; k < ca.size(); ++k) {
+                if (is_wide_sk(sk(t))) {
+                    const uint64_t x = static_cast<uint64_t>(cnum(ca[k], sk(t)).i);
+                    const uint32_t y = static_cast<uint32_t>(cnum(cb[k], sk(t)).i) & 63u;
+                    CNum c;
+                    c.i = opk == 9 ? static_cast<int64_t>(x) >> y : static_cast<int64_t>(opk == 7 ? x << y : x >> y);
+                    out.push_back(make_scalar_const(sk(t), c));
+                    continue;
+                }
                 const uint32_t x = static_cast<uint32_t>(cnum(ca[k], sk(t)).i);
                 const uint32_t y = static_cast<uint32_t>(cnum(cb[k], sk(t)).i) & 31u;
                 const uint32_t r = opk == 7 ? x << y : opk == 9 ? static_cast<uint32_t>(static_cast<int32_t>(x) >> y) : x >> y;
@@ -2182,9 +2737,9 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
     } else if (op == "*") {
         opk = 2;
     } else if (op == "/") {
-        opk = s == SK::UInt ? 3u : 4u;  // udiv / sdiv (fdiv for floats)
+        opk = s == SK::UInt || s == SK::ULong ? 3u : 4u;  // udiv / sdiv (fdiv for floats)
     } else if (op == "%") {
-        opk = s == SK::UInt ? 5u : 6u;  // urem / srem (frem for floats)
+        opk = s == SK::UInt || s == SK::ULong ? 5u : 6u;  // urem / srem (frem for floats)
     } else if (bitwise) {
         if (is_float_sk(s)) fail(l, "operator " + op + " on " + type_str(t));
         opk = op == "&" ? 10u : op == "|" ? 11u : 12u;
@@ -2204,6 +2759,22 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
             if (is_float_sk(s)) {
                 const float xf = static_cast<float>(x.f), yf = static_cast<float>(y.f);
                 r.f = opk == 0 ? xf + yf : opk == 1 ? xf - yf : opk == 2 ? xf * yf : xf / yf;
+            } else if (is_wide_sk(s)) {
+                const uint64_t xu = static_cast<uint64_t>(x.i), yu = static_cast<uint64_t>(y.i);
+                uint64_t ru = 0;
+                switch (opk) {
+                    case 0: ru = xu + yu; break;
+                    case 1: ru = xu - yu; break;
+                    case 2: ru = xu * yu; break;
+                    case 3: folded = yu != 0; ru = folded ? xu / yu : 0; break;
+                    case 4: folded = y.i != 0 && !(x.i == INT64_MIN && y.i == -1); ru = folded ? static_cast<uint64_t>(x.i / y.i) : 0; break;
+                    case 5: folded = yu != 0; ru = folded ? xu % yu : 0; break;
+                    case 6: folded = y.i != 0 && !(x.i == INT64_MIN && y.i == -1); ru = folded ? static_cast<uint64_t>(x.i % y.i) : 0; break;
+                    case 10: ru = xu & yu; break;
+                    case 11: ru = xu | yu; break;
+                    default: ru = xu ^ yu; break;
+                }
+                r.i = static_cast<int64_t>(ru);
             } else {
                 const uint32_t xu = static_cast<uint32_t>(x.i), yu = static_cast<uint32_t>(y.i);
                 const int32_t xs = static_cast<int32_t>(xu), ys = static_cast<int32_t>(yu);
@@ -2233,6 +2804,8 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
 }
 
 RVal Compiler::compare(const std::string& op, RVal a, RVal b, SrcLoc l) {
+    if (is_ptr_t(a.t)) a = address_of(a);
+    if (is_ptr_t(b.t)) b = address_of(b);
     const int t = common_type(a.t, b.t, l, true);
     a = convert(a, t, l);
     b = convert(b, t, l);
@@ -2247,7 +2820,7 @@ RVal Compiler::compare(const std::string& op, RVal a, RVal b, SrcLoc l) {
             return compare(op, a, b, l);
         }
         pred = op == "==" ? 32u : 33u;
-    } else if (s == SK::Int) {
+    } else if (is_signed_sk(s)) {
         pred = op == "==" ? 32u : op == "!=" ? 33u : op == "<" ? 40u : op == "<=" ? 41u : op == ">" ? 38u : 39u;
     } else {
         pred = op == "==" ? 32u : op == "!=" ? 33u : op == "<" ? 36u : op == "<=" ? 37u : op == ">" ? 34u : 35u;
@@ -2264,8 +2837,9 @@ RVal Compiler::compare(const std::string& op, RVal a, RVal b, SrcLoc l) {
                 r = pred == 1 ? !uno && x.f == y.f : pred == 14 ? uno || x.f != y.f : pred == 4 ? !uno && x.f < y.f
                   : pred == 5 ? !uno && x.f <= y.f : pred == 2 ? !uno && x.f > y.f : !uno && x.f >= y.f;
             } else {
-                const uint32_t xu = static_cast<uint32_t>(x.i), yu = static_cast<uint32_t>(y.i);
-                const int32_t xs = static_cast<int32_t>(xu), ys = static_cast<int32_t>(yu);
+                // cnum: an int's value sign-extended, a uint's zero-extended, a ulong's 64 bits.
+                const uint64_t xu = static_cast<uint64_t>(x.i), yu = static_cast<uint64_t>(y.i);
+                const int64_t xs = x.i, ys = y.i;
                 switch (pred) {
                     case 32: r = xu == yu; break;
                     case 33: r = xu != yu; break;
@@ -2380,6 +2954,7 @@ RVal Compiler::construct(int to, const std::vector<RVal>& args, SrcLoc l) {
     if (args.size() == 1 && is_num(args[0].t) && (width(args[0].t) == 1 || width(args[0].t) == n)) {
         return convert(args[0], to, l);
     }
+    if (args.size() == 1 && is_ptr_t(args[0].t) && is_wide_sk(s) && n == 1) return convert(address_of(args[0]), to, l);
     if (n == 1) fail(l, "scalar constructor with " + std::to_string(args.size()) + " arguments");
     std::vector<RVal> comps;  // scalar components of the target kind
     for (const RVal& a : args) {
@@ -2413,6 +2988,19 @@ RVal Compiler::math(const std::string& base, const std::vector<RVal>& args, int 
     std::vector<uint32_t> vs;
     for (const RVal& a : args) vs.push_back(a.v);
     return {i_call("air." + base + "." + suffix(t), air_t(t), vs), t};
+}
+
+uint32_t Compiler::mem_flags(const Expr& e, const std::string& fn) {
+    if (e.kind == Expr::Binary && e.name == "|") return mem_flags(*e.kids[0], fn) | mem_flags(*e.kids[1], fn);
+    if (e.kind == Expr::Scoped) {
+        static const std::pair<const char*, uint32_t> kFlags[] = {
+            {"mem_flags::mem_none", 0}, {"mem_flags::mem_device", 1}, {"mem_flags::mem_threadgroup", 2},
+            {"mem_flags::mem_texture", 4}};
+        for (const auto& [n, v] : kFlags) {
+            if (e.name == n) return v;
+        }
+    }
+    fail(e.loc, fn + " takes mem_flags::mem_none / mem_device / mem_threadgroup / mem_texture");
 }
 
 // Standard library functions. `handled` false: not a built-in name.
@@ -2479,8 +3067,9 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         RVal a = arg(0);
         if (!is_num(a.t)) fail(l, "abs of " + type_str(a.t));
         if (is_float_sk(sk(a.t))) return math("fabs", {a}, a.t);
-        if (sk(a.t) == SK::UInt || sk(a.t) == SK::UShort) return a;  // ushort: until 2026-12-09 a signed abs (65535 -> 1)
+        if (is_int_sk(sk(a.t)) && !is_signed_sk(sk(a.t))) return a;  // ushort: until 2026-12-09 a signed abs (65535 -> 1)
         if (sk(a.t) == SK::Bool) fail(l, "abs of bool");
+        if (sk(a.t) == SK::Char || sk(a.t) == SK::Long) fail(l, "abs of " + type_str(a.t) + " is not supported");
         return {i_call("air.abs.s." + suffix(a.t), air_t(a.t), {a.v}), a.t};
     }
     // get_num_samples(): the render target's sample count. Render targets are single-sampled here (as
@@ -2511,6 +3100,116 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         }
         return construct(t_vec(SK::Float, 4), comps, l);
     }
+    // The other packed formats, as Apple's compiler calls them (air_lower_builtins.cpp, call_pack_unpack).
+    {
+        struct Pack {
+            const char* name;
+            const char* air;
+            uint32_t n;
+        };
+        static const Pack kPacks[] = {
+            {"unpack_unorm2x16_to_float", "air.unpack.unorm2x16.v2f32", 2},
+            {"unpack_snorm2x16_to_float", "air.unpack.snorm2x16.v2f32", 2},
+            {"unpack_unorm10a2_to_float", "air.unpack.unorm.rgb10a2.v4f32", 4},
+            {"pack_float_to_unorm4x8", "air.pack.unorm4x8.v4f32", 4},
+            {"pack_float_to_snorm4x8", "air.pack.snorm4x8.v4f32", 4},
+            {"pack_float_to_unorm2x16", "air.pack.unorm2x16.v2f32", 2},
+            {"pack_float_to_snorm2x16", "air.pack.snorm2x16.v2f32", 2},
+            {"pack_float_to_unorm10a2", "air.pack.unorm.rgb10a2.v4f32", 4}};
+        for (const Pack& p : kPacks) {
+            if (name != p.name) continue;
+            need(1);
+            const int u1 = t_scalar(SK::UInt), ft = t_vec(SK::Float, p.n);
+            const bool unpack = name[0] == 'u';
+            const RVal x = convert(arg(0), unpack ? u1 : ft, l);
+            const int rt = unpack ? ft : u1;
+            return {i_call(p.air, air_t(rt), {x.v}), rt};
+        }
+    }
+    // SIMD-group functions. simd_ballot() gives a simd_vote, spelt ulong by the parser: bit i is lane i's.
+    if (name == "simd_ballot") {
+        need(1);
+        const RVal x = to_scalar_bool(arg(0), l);
+        const int rt = t_scalar(SK::ULong);
+        return {i_call("air.simd_ballot.i64", air_t(rt), {x.v}), rt};
+    }
+    if (name == "simd_any" || name == "simd_all") {
+        need(1);
+        const RVal x = to_scalar_bool(arg(0), l);
+        return {i_call("air." + name, air_t(x.t), {x.v}), x.t};
+    }
+    static const std::map<std::string, const char*> kLaneOps = {
+        {"simd_shuffle", "simd_shuffle"}, {"simd_broadcast", "simd_shuffle"}, {"simd_shuffle_xor", "simd_shuffle_xor"},
+        {"simd_shuffle_up", "simd_shuffle_up"}, {"simd_shuffle_down", "simd_shuffle_down"},
+        {"quad_shuffle_xor", "quad_shuffle_xor"}, {"quad_broadcast", "quad_broadcast"}};
+    if (const auto it = kLaneOps.find(name); it != kLaneOps.end()) {
+        need(2);
+        const RVal x = arg(0), lane = convert(arg(1), t_scalar(SK::UShort), l);
+        if (!is_num(x.t) || sk(x.t) == SK::Bool || sk_bits(sk(x.t)) > 32) fail(l, name + " of " + type_str(x.t));
+        return {i_call(std::string("air.") + it->second + "." + suffix(x.t), air_t(x.t), {x.v, lane.v}), x.t};
+    }
+    if (name == "simd_broadcast_first") {
+        need(1);
+        const RVal x = arg(0);
+        if (!is_num(x.t) || sk(x.t) == SK::Bool || sk_bits(sk(x.t)) > 32) fail(l, name + " of " + type_str(x.t));
+        return {i_call("air.simd_broadcast_first." + suffix(x.t), air_t(x.t), {x.v}), x.t};
+    }
+    static const std::set<std::string> kReduce = {"simd_sum", "simd_min", "simd_max", "simd_and", "simd_or", "simd_xor", "simd_prefix_exclusive_sum", "simd_prefix_inclusive_sum"};
+    if (kReduce.count(name)) {
+        need(1);
+        const RVal x = arg(0);
+        const bool bits = name == "simd_and" || name == "simd_or" || name == "simd_xor";
+        if (!is_num(x.t) || sk_bits(sk(x.t)) != 32 || sk(x.t) == SK::Bool || (bits && is_float_sk(sk(x.t)))) fail(l, name + " of " + type_str(x.t));
+        const std::string sg = is_float_sk(sk(x.t)) ? "." : sk(x.t) == SK::UInt ? ".u." : ".s.";
+        const bool incl = name == "simd_prefix_inclusive_sum";
+        const RVal r{i_call("air." + (incl ? "simd_prefix_exclusive_sum" : name) + sg + suffix(x.t), air_t(x.t), {x.v}), x.t};
+        return incl ? arith("+", r, x, l) : r;
+    }
+    if (name == "divide") {
+        std::vector<RVal> a;
+        (void)float_args(2, a);
+        return arith("/", a[0], a[1], l);
+    }
+    if (name == "mulhi") {
+        need(2);
+        RVal a = arg(0), b = arg(1);
+        const int t = common_type(a.t, b.t, l, false);
+        if (!is_num(t) || (sk(t) != SK::Int && sk(t) != SK::UInt)) fail(l, name + " of " + type_str(t));
+        const int wide = t_scalar(sk(t) == SK::UInt ? SK::ULong : SK::Long), one = t_scalar(sk(t));
+        a = convert(a, t, l);
+        b = convert(b, t, l);
+        std::vector<RVal> hi;
+        for (uint8_t k = 0; k < width(t); ++k) {
+            const RVal p = arith("*", convert(swizzle_rv(a, {k}), wide, l), convert(swizzle_rv(b, {k}), wide, l), l);
+            hi.push_back(convert(arith(">>", p, {c_i32(32), t_scalar(SK::Int)}, l), one, l));
+        }
+        return hi.size() == 1 ? hi[0] : construct(t, hi, l);
+    }
+    if (name == "simd_active_threads_mask") {
+        need(0);
+        const int rt = t_scalar(SK::ULong);
+        return {i_call("air.simd_active_threads_mask.i64", air_t(rt), {}), rt};
+    }
+    if (name == "simd_is_helper_thread") {
+        need(0);
+        const int rt = t_scalar(SK::Bool);
+        return {i_call("air.simd_is_helper_thread", air_t(rt), {}), rt};
+    }
+    if (name == "quad_any" || name == "quad_all") {
+        need(1);
+        const RVal x = convert(to_scalar_bool(arg(0), l), t_scalar(SK::UInt), l);
+        RVal r = x;
+        for (int k = 0; k < 4; ++k) {
+            const RVal q{i_call("air.quad_broadcast.i32", air_t(x.t), {x.v, convert({c_i32(k), t_scalar(SK::Int)}, t_scalar(SK::UShort), l).v}), x.t};
+            r = k == 0 ? q : arith(name == "quad_any" ? "|" : "&", r, q, l);
+        }
+        return to_scalar_bool(r, l);
+    }
+    if (name == "simd_is_first") {
+        need(0);
+        const int rt = t_scalar(SK::Bool);
+        return {i_call("air.simd_is_first", air_t(rt), {}), rt};
+    }
     if (name == "min" || name == "max" || name == "clamp") {
         const size_t n = name == "clamp" ? 3 : 2;
         need(n);
@@ -2522,6 +3221,7 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         }
         for (auto& x : a) x = convert(x, t, l);
         if (is_float_sk(sk(t))) return math(name == "clamp" ? "clamp" : (name == "min" ? "fmin" : "fmax"), a, t);
+        if (sk_bits(sk(t)) != 32) fail(l, name + " of " + type_str(t) + " is not supported");
         const std::string sg = sk(t) == SK::UInt ? ".u." : ".s.";
         std::vector<uint32_t> vs;
         for (auto& x : a) vs.push_back(x.v);
@@ -2592,6 +3292,26 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         // air.atomic.global.<op>.<u|s>.i32(ptr, value, order, scope, volatile). Loads are an atomic OR of 0, stores an
         // exchange whose result is dropped. Every order is executed as relaxed with device scope (Unity uses relaxed).
         const std::string op = name.substr(7, name.size() - 16);
+        if (op == "compare_exchange_weak") {
+            // (p, thread T* expected, desired, order, order): whether *p was *expected; *expected gets what was there.
+            need(5);
+            const LV p = eval(*call.kids[1]);
+            if (p.k != LV::BufPtr || (p.as != 1 && p.as != 3) || p.view_t >= 0 || p.part_t >= 0 || !is_num(p.t) || width(p.t) != 1 ||
+                (sk(p.t) != SK::Int && sk(p.t) != SK::UInt)) {
+                fail(l, name + " needs a device / threadgroup pointer to an atomic_int / atomic_uint");
+            }
+            const Expr& ee = *call.kids[2];
+            const LV want = ee.kind == Expr::Unary && ee.name == "&" ? eval_place(*ee.kids[0]) : LV{};
+            if (want.k != LV::Mem || want.as != 0 || !want.swz.empty() || !is_num(want.t) || width(want.t) != 1 ||
+                (sk(want.t) != SK::Int && sk(want.t) != SK::UInt)) {
+                fail(l, name + " needs the address of a local int / uint");
+            }
+            const RVal expected{i_load(want.v, want.t), want.t};
+            const uint32_t desired = convert(arg(2), p.t, l).v;
+            const RVal was{i_call(std::string("air.atomic.") + (p.as == 3 ? "local" : "global") + ".cmpxchg.weak.i32", air_t(p.t),
+                                  {p.v, want.v, desired, c_i32(0), c_i32(0), c_i32(2 /* device */), c_bool(true)}), p.t};
+            return compare("==", convert(was, want.t, l), expected, l);
+        }
         std::string air_op;
         if (op == "fetch_add" || op == "fetch_sub" || op == "fetch_and" || op == "fetch_or" || op == "fetch_xor" ||
             op == "fetch_min" || op == "fetch_max") {
@@ -2605,7 +3325,7 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         }
         need(op == "load" ? 2 : 3);
         const LV p = eval(*call.kids[1]);
-        if (p.k != LV::BufPtr || (p.as != 1 && p.as != 3)) fail(l, name + " needs a device / threadgroup atomic pointer");
+        if (p.k != LV::BufPtr || (p.as != 1 && p.as != 3) || p.part_t >= 0) fail(l, name + " needs a device / threadgroup atomic pointer");
         if (!is_num(p.t) || width(p.t) != 1 || (sk(p.t) != SK::Int && sk(p.t) != SK::UInt)) {
             fail(l, name + " on " + type_str(p.t) + " (atomic_int / atomic_uint only)");
         }
@@ -2629,21 +3349,15 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         // emits it (mem_device 1, mem_threadgroup 2, mem_texture 4; air_lower_builtins.cpp call_barrier).
         if (stage_ != ShaderStage::Compute) fail(l, name + " outside a kernel function");
         need(1);
-        std::function<uint32_t(const Expr&)> flags = [&](const Expr& e) -> uint32_t {
-            if (e.kind == Expr::Binary && e.name == "|") return flags(*e.kids[0]) | flags(*e.kids[1]);
-            if (e.kind == Expr::Scoped) {
-                static const std::pair<const char*, uint32_t> kFlags[] = {
-                    {"mem_flags::mem_none", 0}, {"mem_flags::mem_device", 1}, {"mem_flags::mem_threadgroup", 2},
-                    {"mem_flags::mem_texture", 4}};
-                for (const auto& [n, v] : kFlags) {
-                    if (e.name == n) return v;
-                }
-            }
-            fail(e.loc, name + " takes mem_flags::mem_none / mem_device / mem_threadgroup / mem_texture");
-        };
-        const uint32_t fl = flags(*call.kids[1]);
+        const uint32_t fl = mem_flags(*call.kids[1], name);
         i_call(name == "threadgroup_barrier" ? "air.wg.barrier" : "air.simdgroup.barrier", a_void(),
                {c_i32(fl), c_i32(1)});
+        return {~0u, t_void()};
+    }
+    // atomic_thread_fence(mem_flags, memory_order [, thread_scope]): every order and scope is one full fence.
+    if (name == "atomic_thread_fence") {
+        if (argc < 1 || argc > 3) fail(l, name + " takes the memory flags, an order and a scope");
+        i_call("air.atomic.fence", a_void(), {c_i32(mem_flags(*call.kids[1], name)), c_i32(5 /* seq_cst */), c_i32(2 /* device */)});
         return {~0u, t_void()};
     }
     // extract_bits(x, uint offset, uint bits) / insert_bits(base, insert, uint offset, uint bits) on 32-bit integer
@@ -2708,6 +3422,17 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         const uint32_t n = width(t);
         const RVal mag = arith("&", bits_of(convert(a[0], lanes(SK::Float, n), l)), uconst_n(0x7FFFFFFFu, n), l);
         return compare(name == "isnan" ? ">" : name == "isinf" ? "==" : "<", mag, uconst_n(0x7F800000u, n), l);
+    }
+    if (name == "isordered" || name == "isunordered") {  // neither is NaN / one of them is
+        std::vector<RVal> a;
+        const uint32_t n = width(float_args(2, a));
+        RVal r[2];
+        for (size_t k = 0; k < 2; ++k) {
+            const RVal mag = arith("&", bits_of(convert(a[k], lanes(SK::Float, n), l)), uconst_n(0x7FFFFFFFu, n), l);
+            r[k] = compare(name == "isordered" ? "<=" : ">", mag, uconst_n(0x7F800000u, n), l);
+        }
+        const int bt = lanes(SK::Bool, n);
+        return {i_binop(name == "isordered" ? 10u : 11u, r[0].v, r[1].v, air_t(bt)), bt};
     }
     if (name == "frexp") {  // x = m * 2^e with 0.5 <= |m| < 1; 0, infinity and NaN come back as they are, with e = 0
         need(2);
@@ -2840,6 +3565,10 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
     return {};
 }
 
+static bool is_texture_option(const std::string& n) {
+    return n == "level" || n == "bias" || n == "gradient2d" || n == "gradient3d" || n == "gradientcube" || n == "min_lod_clamp";
+}
+
 // Texture member functions: sample / sample_compare / gather / gather_compare / read / write and the size queries.
 RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr& call, SrcLoc l) {
     const MType tt = ty(tex.t);
@@ -2852,25 +3581,31 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     const Expr* component = nullptr;
     std::vector<const Expr*> plain;
     for (const Expr* e : args) {
-        if (e->kind == Expr::Call && e->kids[0]->kind == Expr::Ident) {
-            const std::string& on = e->kids[0]->name;
-            if (on == "level" || on == "bias" || on == "min_lod_clamp") {
-                if (e->kids.size() != 2) fail(e->loc, on + "() takes one argument");
-                if (on == "min_lod_clamp") fail(e->loc, "min_lod_clamp is not supported");
-                if (lod != Lod::Implicit) fail(e->loc, "two level-of-detail options");
+        // An option: `level(x)`, or a parameter of a helper that names one (Sym::Opt).
+        std::string on;
+        std::vector<RVal> ov;
+        if (e->kind == Expr::Call && e->kids[0]->kind == Expr::Ident && is_texture_option(e->kids[0]->name)) {
+            on = e->kids[0]->name;
+            for (size_t k = 1; k < e->kids.size(); ++k) ov.push_back(rv(*e->kids[k]));
+        } else if (const Sym* os = e->kind == Expr::Ident ? lookup(e->name) : nullptr; os && os->k == Sym::Opt) {
+            on = os->opt;
+            ov = os->optv;
+        }
+        if (!on.empty()) {
+            if (on == "min_lod_clamp") fail(e->loc, "min_lod_clamp is not supported");
+            if (lod != Lod::Implicit) fail(e->loc, "two level-of-detail options");
+            if (on == "level" || on == "bias") {
+                if (ov.size() != 1) fail(e->loc, on + "() takes one argument");
                 lod = on == "level" ? Lod::Level : Lod::Bias;
-                lod_v = convert(rv(*e->kids[1]), t_scalar(SK::Float), e->loc);
+                lod_v = convert(ov[0], t_scalar(SK::Float), e->loc);
                 continue;
             }
-            if (on == "gradient2d" || on == "gradient3d" || on == "gradientcube") {
-                if (e->kids.size() != 3) fail(e->loc, on + "() takes two arguments");
-                if (lod != Lod::Implicit) fail(e->loc, "two level-of-detail options");
-                lod = Lod::Grad;
-                const int gt = t_vec(SK::Float, on == "gradient2d" ? 2 : 3);
-                grad_x = convert(rv(*e->kids[1]), gt, e->loc);
-                grad_y = convert(rv(*e->kids[2]), gt, e->loc);
-                continue;
-            }
+            if (ov.size() != 2) fail(e->loc, on + "() takes two arguments");
+            lod = Lod::Grad;
+            const int gt = t_vec(SK::Float, on == "gradient2d" ? 2 : 3);
+            grad_x = convert(ov[0], gt, e->loc);
+            grad_y = convert(ov[1], gt, e->loc);
+            continue;
         }
         if (e->kind == Expr::Scoped && e->name.rfind("component::", 0) == 0) {
             component = e;
@@ -2878,9 +3613,11 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         }
         plain.push_back(e);
     }
-    const bool depth = tt.tex == TexKind::Depth2D || tt.tex == TexKind::Depth2DArray || tt.tex == TexKind::DepthCube;
-    const bool cube = tt.tex == TexKind::Cube || tt.tex == TexKind::CubeArray || tt.tex == TexKind::DepthCube;
-    const bool arrayed = tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2DArray || tt.tex == TexKind::CubeArray;
+    const bool depth_cube = tt.tex == TexKind::DepthCube || tt.tex == TexKind::DepthCubeArray;
+    const bool depth = tt.tex == TexKind::Depth2D || tt.tex == TexKind::Depth2DArray || depth_cube;
+    const bool cube = tt.tex == TexKind::Cube || tt.tex == TexKind::CubeArray || depth_cube;
+    const bool arrayed = tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2DArray || tt.tex == TexKind::CubeArray ||
+                         tt.tex == TexKind::DepthCubeArray;
     // The 2D forms of a depth texture's sample / gather / read: the same call on the colour view of the texture (every
     // depth texture has one, with the depth in the red channel).
     const bool flat = tt.tex == TexKind::T2D || tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2D ||
@@ -2891,6 +3628,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             case TexKind::T3D:
             case TexKind::Cube:
             case TexKind::CubeArray:
+            case TexKind::DepthCubeArray:
             case TexKind::DepthCube: return t_vec(SK::Float, 3);
             default: return t_vec(SK::Float, 2);
         }
@@ -2898,7 +3636,8 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     const int off_t = t_vec(SK::Int, tt.tex == TexKind::T3D ? 3 : 2);
     // A trailing integer vector of the offset's width is the offset. read() and write() take no offset: their
     // trailing argument is the lod (until 2026-12-09 write(color, coord, lod) took it for an offset and failed).
-    if (!plain.empty() && method != "read" && method != "write") {
+    const bool atomic = method.rfind("atomic_", 0) == 0;
+    if (!plain.empty() && method != "read" && method != "write" && !atomic) {
         const Expr* last = plain.back();
         const size_t first_opt = method == "sample_compare" || method == "gather_compare" ? 3u + (arrayed ? 1u : 0u) : 2u + (arrayed ? 1u : 0u);
         if (plain.size() > first_opt) {
@@ -2915,6 +3654,65 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         if (s.k != LV::Smp) fail(e->loc, "expected a sampler");
         return s.v;
     };
+    if (atomic) {
+        // atomic_fetch_<op>(coord, [layer,] value), atomic_exchange, atomic_load(coord [, layer]),
+        // atomic_store(value, coord [, layer]) of a 32-bit integer texture: the old texel, its value in the first lane.
+        const bool buf = tt.tex == TexKind::TexBuffer, t3d = tt.tex == TexKind::T3D;
+        if ((tt.s != SK::Int && tt.s != SK::UInt) || (!buf && !t3d && tt.tex != TexKind::T2D && tt.tex != TexKind::T2DArray)) {
+            fail(l, method + "() on this texture type is not supported");
+        }
+        const bool load = method == "atomic_load", store = method == "atomic_store";
+        static const std::set<std::string> kOps = {"fetch_add", "fetch_sub", "fetch_and", "fetch_or", "fetch_xor", "fetch_min", "fetch_max", "exchange"};
+        const std::string op = load ? "fetch_or" : store ? "exchange" : method.substr(7);
+        if (!kOps.count(op)) fail(l, method + "() of a texture is not supported");
+        const size_t nc = arrayed ? 2 : 1;
+        if (lod != Lod::Implicit || component != nullptr || plain.size() != nc + (load ? 0 : 1)) fail(l, method + "() takes the coordinate, [layer,] the value");
+        const Expr& ce = *plain[store ? 1 : 0];
+        std::vector<uint32_t> av{tex.v, convert(rv(ce), buf ? u1 : t_vec(SK::UInt, t3d ? 3 : 2), ce.loc).v};
+        if (arrayed) av.push_back(convert(rv(*plain[store ? 2 : 1]), u1, l).v);
+        const Expr* ve = load ? nullptr : plain[store ? 0 : nc];
+        av.push_back(ve ? convert(rv(*ve), ret4, ve->loc).v : c_null(air_t(ret4)));
+        av.insert(av.end(), {c_i32(0 /* relaxed */), c_i32(2 /* device */)});
+        const uint32_t was = i_call("air.atomic_" + op + "_explicit_texture_" + (buf ? "buffer_1d." : t3d ? "3d." : arrayed ? "2d_array." : "2d.") + elem_sfx,
+                                    air_t(ret4), av);
+        if (store) return {~0u, t_void()};
+        return {was, ret4};
+    }
+    if (method == "fence") {  // the shader's own writes to the texture are seen by its later reads
+        const bool buf = tt.tex == TexKind::TexBuffer, t3d = tt.tex == TexKind::T3D;
+        if (depth || (!buf && !t3d && !flat && !cube)) fail(l, "fence() on this texture type is not supported");
+        if (!args.empty()) fail(l, "fence() takes no arguments");
+        i_call(std::string("air.fence_texture_") + (buf ? "buffer_1d" : t3d ? "3d" : cube ? "cube" : "2d") + (arrayed ? "_array" : ""), a_void(), {tex.v});
+        return {~0u, t_void()};
+    }
+    if (tt.tex == TexKind::TexBuffer) {
+        // texture_buffer<T, a>: read(uint), write(value, uint), get_width(). (tex, coord, [value,] i32 access)
+        if (lod != Lod::Implicit || component != nullptr || has_offset) fail(l, method + "() takes no options");
+        const size_t want = method == "read" ? 1 : method == "write" ? 2 : 0;
+        if (method != "read" && method != "write" && method != "get_width") {
+            fail(l, method + "() on this texture type is not supported");
+        }
+        if (plain.size() != want) fail(l, method + "() of a texture buffer takes " + std::to_string(want) + " argument(s)");
+        if (method == "get_width") return {i_call("air.get_width_texture_buffer_1d", air_t(u1), {tex.v}), u1};
+        const RVal color = want == 2 ? convert(rv(*plain[0]), ret4, plain[0]->loc) : RVal{};
+        const RVal coord = convert(rv(*plain[want - 1]), u1, plain[want - 1]->loc);
+        if (want == 1) {
+            return {i_call("air.read_texture_buffer_1d." + elem_sfx, air_t(ret4), {tex.v, coord.v, c_i32(tt.n)}), ret4};
+        }
+        i_call("air.write_texture_buffer_1d." + elem_sfx, a_void(), {tex.v, coord.v, color.v, c_i32(tt.n)});
+        return {~0u, t_void()};
+    }
+    // The level of detail a sample would use (0 outside a fragment function).
+    if (method == "calculate_clamped_lod" || method == "calculate_unclamped_lod") {
+        if (plain.size() != 2 || lod != Lod::Implicit || component != nullptr || has_offset) {
+            fail(l, method + "() takes a sampler and the coordinate");
+        }
+        if (tt.tex == TexKind::T1D || (!flat && !cube && tt.tex != TexKind::T3D)) fail(l, method + "() on this texture type is not supported");
+        const uint32_t smp = sampler_arg(plain[0]);
+        const RVal coord = convert(rv(*plain[1]), coord_t(), plain[1]->loc);
+        const char* kind = tt.tex == TexKind::T3D ? "_texture_3d" : cube ? "_texture_cube" : "_texture_2d";
+        return {i_call("air." + method + kind + (arrayed ? "_array" : "") + ".f32", air_t(f1), {tex.v, smp, coord.v}), f1};
+    }
     if (method == "sample") {
         // sample() of a depth texture returns the depth alone: the red channel of the colour sample.
         auto result = [&](uint32_t v) -> RVal {
@@ -2939,6 +3737,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             case TexKind::T3D: fn = "air.sample_texture_3d"; break;
             case TexKind::Cube:
             case TexKind::DepthCube: fn = "air.sample_texture_cube"; break;
+            case TexKind::DepthCubeArray:
             case TexKind::CubeArray: fn = "air.sample_texture_cube_array"; break;
             default: fail(l, "sample() on this texture type is not supported");
         }
@@ -2972,7 +3771,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         const size_t want = arrayed ? 4u : 3u;
         if (plain.size() != want) fail(l, "sample_compare() takes a sampler, the coordinate, the reference and options");
         if (lod == Lod::Bias || lod == Lod::Grad) fail(l, "sample_compare() with bias / gradient is not supported");
-        if (has_offset && tt.tex == TexKind::DepthCube) fail(l, "an offset on a cube texture");
+        if (has_offset && cube) fail(l, "an offset on a cube texture");
         const uint32_t smp = sampler_arg(plain[0]);
         const RVal coord = convert(rv(*plain[1]), coord_t(), plain[1]->loc);
         const uint32_t layer = arrayed ? convert(rv(*plain[2]), u1, plain[2]->loc).v : ~0u;
@@ -2988,6 +3787,11 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             // (tex, smp, i32 1, float3 dir, float ref, i1 is_level, float level, i32)
             return {i_call("air.sample_compare_depth_cube.f32", air_t(rt),
                            {tex.v, smp, c_i32(1), coord.v, ref.v, c_bool(true), lvl, c_i32(0)}),
+                    rt};
+        }
+        if (tt.tex == TexKind::DepthCubeArray) {  // the same with the layer after the direction
+            return {i_call("air.sample_compare_depth_cube_array.f32", air_t(rt),
+                           {tex.v, smp, c_i32(1), coord.v, layer, ref.v, c_bool(true), lvl, c_i32(0)}),
                     rt};
         }
         // (tex, smp, float2, [uint layer,] float ref, i1, int2 offset, i1 is_level, float level, float min_lod, i32)
@@ -3065,8 +3869,8 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         std::vector<uint32_t> av{tex.v, coord.v};
         if (arrayed) av.push_back(convert(rv(*plain[1]), u1, plain[1]->loc).v);
         const uint32_t lodv = plain.size() > base_n ? convert(rv(*plain[base_n]), u1, plain[base_n]->loc).v : c_i32(0);
-        // (tex, uint2, [layer,] uint lod, i32 access) -- access 0: a sampled texture, not read_write
-        av.insert(av.end(), {lodv, c_i32(0)});
+        // (tex, uint2, [layer,] uint lod, i32 access) -- access 0: a sampled texture, 3: read_write
+        av.insert(av.end(), {lodv, c_i32(tt.n == 3 ? 3 : 0)});
         const char* fn = tt.tex == TexKind::T3D ? "air.read_texture_3d." : arrayed ? "air.read_texture_2d_array." : "air.read_texture_2d.";
         const uint32_t texel = i_call(fn + elem_sfx, air_t(ret4), av);
         if (depth) return {i_extract(texel, c_i32(0), a_scalar(tt.s)), t_scalar(tt.s)};
@@ -3129,7 +3933,7 @@ static TypeRef referenced_type(const TypeRef& t) {
 }
 
 bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& args, std::map<std::string, int>& types,
-                               std::map<std::string, int>& values, std::string& why) {
+                               std::map<std::string, int>& values, std::string& why, const TypeRef* named) {
     auto is_tp = [&](const std::string& n) { return std::find(f.tparams.begin(), f.tparams.end(), n) != f.tparams.end(); };
     auto is_vp = [&](const std::string& n) { return std::find(f.vparams.begin(), f.vparams.end(), n) != f.vparams.end(); };
     auto bind = [&](std::map<std::string, int>& m, const std::string& n, int v) {
@@ -3140,14 +3944,36 @@ bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& a
         }
         return true;
     };
+    if (named) {  // f<S, uint>(...): the first parameters as the call gives them
+        if (named->targs.size() > f.torder.size()) {
+            why = "too many template arguments for '" + f.name + "'";
+            return false;
+        }
+        for (size_t i = 0; i < named->targs.size(); ++i) {
+            if (f.torder[i].second) types[f.torder[i].first] = resolve_type(template_type(named->targs[i], named->loc));
+            else values[f.torder[i].first] = template_int(named->targs[i], named->loc);
+        }
+    }
     for (size_t i = 0; i < f.params.size() && i < args.size(); ++i) {
+        if (f.params[i].is_pack) break;
         const TypeRef pt = referenced_type(f.params[i].type);
-        if (pt.is_ref || pt.is_ptr) continue;
+        if (pt.is_ptr) {  // `constant P* p` takes what the pointer points to (nxnative's dm_pool_mark)
+            int to = args[i].t;
+            if (to >= 0 && (is_ptr_t(to) || ty(to).k == MType::Array)) to = ty(to).elem;
+            if (pt.targs.empty() && is_tp(pt.name) && to >= 0 && !bind(types, pt.name, to)) return false;
+            continue;
+        }
+        if (i < f.torder.size() && named && !named->targs.empty() && types.count(pt.name)) continue;  // named: converted to
         const int at = args[i].t;
         if (pt.targs.empty() && is_tp(pt.name)) {
             if (!bind(types, pt.name, at)) return false;
         } else if (!pt.targs.empty() && is_tp(pt.targs[0]) && at >= 0 && ty(at).k == MType::Texture) {
             // texture2d<T, a> (a texture-wrapper method's object): T is the texture's sample type.
+            TexKind want{};
+            if (tex_kind_from_name(pt.name, want) && want != ty(at).tex) {
+                why = "a texture of another kind is passed as " + pt.name;
+                return false;
+            }
             if (!bind(types, pt.targs[0], t_scalar(ty(at).s))) return false;
         } else if (pt.name == "vec" && pt.targs.size() == 2 && is_num(at)) {
             if (is_tp(pt.targs[0]) && !bind(types, pt.targs[0], t_scalar(sk(at)))) return false;
@@ -3172,27 +3998,43 @@ bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& a
 // The helper a call names. Several helpers may share the name (HLSLcc writes a scalar function next to a template
 // over vec<T, N>): the one whose parameters take the argument types exactly wins, else the first template that
 // deduces, else the first with that many parameters (its conversions apply, as before overloads were looked at).
-const FunctionDecl* Compiler::pick_helper(const std::string& n, const std::vector<RVal>& args) {
+const FunctionDecl* Compiler::pick_helper(const std::string& n, const std::vector<RVal>& args, const TypeRef& named) {
     const FunctionDecl* first = nullptr;
     const FunctionDecl* templ = nullptr;
+    const FunctionDecl* best = nullptr;  // the most specialized template that takes the types exactly
+    int best_rank = -1;
     for (const auto& f : prog_.functions) {
-        if (f.name != n || !f.qualifier.empty() || !f.body || f.params.size() != args.size()) continue;
+        if (f.name != n || !f.qualifier.empty() || !f.body) continue;
+        const size_t fixed = f.params.size() - (has_pack(f) ? 1 : 0);
+        if (has_pack(f) ? args.size() < fixed : args.size() != fixed) continue;
         if (!first) first = &f;
         if (!f.tparams.empty() || !f.vparams.empty()) {
             std::map<std::string, int> ty, va;
             std::string why;
-            if (!deduce_template(f, args, ty, va, why)) continue;
+            if (!deduce_template(f, args, ty, va, why, &named)) continue;
             // Among templates, one whose other parameters take the argument types exactly wins (ANGLE's
             // ANGLE_texture2D_impl overloads differ only by `float2 coord` / `float3 coord`).
             bool exact = true;
-            for (size_t i = 0; i < args.size() && exact; ++i) {
+            int rank = 0;
+            for (size_t i = 0; i < fixed && exact; ++i) {
                 const TypeRef pt = referenced_type(f.params[i].type);
                 const bool templated = std::find(f.tparams.begin(), f.tparams.end(), pt.name) != f.tparams.end() ||
                                        !pt.targs.empty() || pt.is_ref || pt.is_ptr;
-                if (templated) continue;
-                exact = resolve_type(pt) == args[i].t;
+                if (!templated) {
+                    exact = resolve_type(pt) == args[i].t;
+                    rank += 3;
+                } else if (pt.name == "vec" && pt.targs.size() == 2 && !pt.is_ref && !pt.is_ptr && is_num(args[i].t)) {
+                    // vec<bool, N> takes a bool3, not a float3 or a bool.
+                    int lane = -1;
+                    const bool given = numeric_type_from_name(pt.targs[0], lane);  // vec<bool, N>, before vec<T, N>
+                    exact = width(args[i].t) > 1 && (!given || sk(lane) == sk(args[i].t));
+                    rank += given ? 2 : 1;
+                }
             }
-            if (exact) return &f;
+            if (exact && rank > best_rank) {
+                best = &f;
+                best_rank = rank;
+            }
             if (!templ) templ = &f;
             continue;
         }
@@ -3207,14 +4049,15 @@ const FunctionDecl* Compiler::pick_helper(const std::string& n, const std::vecto
         }
         if (exact) return &f;
     }
-    return templ ? templ : first;
+    return best ? best : templ ? templ : first;
 }
 
-RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vector<RVal>& args,
-                           const std::vector<LV>& lvs) {
+LV Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vector<RVal>& args,
+                         const std::vector<LV>& lvs) {
     const SrcLoc l = call.loc;
     if (inline_.size() >= 16) fail(l, "helper calls nested too deeply ('" + f.name + "': recursion?)");
-    if (args.size() != f.params.size()) {
+    const size_t fixed = f.params.size() - (has_pack(f) ? 1 : 0);
+    if (has_pack(f) ? args.size() < fixed : args.size() != fixed) {
         fail(l, "'" + f.name + "' takes " + std::to_string(f.params.size()) + " argument(s)");
     }
     const auto saved_alias = type_alias_;
@@ -3222,15 +4065,19 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
     if (!f.tparams.empty() || !f.vparams.empty()) {
         std::map<std::string, int> types, values;
         std::string why;
-        if (!deduce_template(f, args, types, values, why)) fail(l, why);
+        if (!deduce_template(f, args, types, values, why, &call.kids[0]->cast_type)) fail(l, why);
         for (const auto& [n, t] : types) type_alias_[n] = t;
         for (const auto& [n, v] : values) value_alias_[n] = v;
     }
     // Arguments of value parameters that were not read yet (a struct in a buffer, a [[stage_in]] struct): read
     // here, while the caller's names are still in scope.
     std::vector<RVal> vals = args;
-    for (size_t i = 0; i < f.params.size() && i < vals.size() && i < lvs.size(); ++i) {
+    for (size_t i = 0; i < vals.size() && i < lvs.size(); ++i) {
         if (vals[i].v != ~0u) continue;
+        if (i >= fixed) {  // of the pack
+            if (lvs[i].k == LV::Mem || lvs[i].k == LV::StageIn) vals[i] = read(lvs[i], call.kids[i + 1]->loc);
+            continue;
+        }
         const MType::K k = ty(resolve_type(referenced_type(f.params[i].type))).k;
         if (is_thread_ref(f.params[i].type) && lvs[i].k == LV::Mem && lvs[i].swz.empty()) continue;  // bound below
         if (k != MType::BufRef && k != MType::BufPtr && k != MType::Texture && k != MType::Sampler) {
@@ -3252,10 +4099,11 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
     const int saved_ret = ret_t_;
     const bool auto_ret = f.ret.name == "auto" && f.ret.targs.empty();
     ret_t_ = auto_ret ? t_void() : resolve_type(f.ret);
-    if (ty(ret_t_).k != MType::Void && !is_num(ret_t_) && ty(ret_t_).k != MType::Struct) {
+    const bool ret_handle = is_handle(ret_t_);  // not kept in memory: the one resource its return statements give
+    if (ty(ret_t_).k != MType::Void && !is_num(ret_t_) && ty(ret_t_).k != MType::Struct && !ret_handle) {
         fail(f.ret.loc, "helper functions returning " + type_str(ret_t_) + " are not supported");
     }
-    for (size_t i = 0; i < f.params.size(); ++i) {
+    for (size_t i = 0; i < fixed; ++i) {
         const Param& p = f.params[i];
         // Attributes on a helper's parameters (HLSLcc copies the entry point's `[[buffer(0)]]` etc. onto the vertex
         // function its hull kernel calls) bind nothing: the argument is what the parameter names.
@@ -3272,19 +4120,25 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
             s.t = pt;
             s.v = a.v;
             s.as = a.as;
+            s.root = a.root;
             declare(p.loc, p.name, s);
             continue;
         }
         if (pm.k == MType::BufRef || pm.k == MType::BufPtr || pm.k == MType::Texture || pm.k == MType::Sampler) {
             // Bound to what the argument denotes: a buffer / threadgroup reference or pointer, a texture, a sampler.
-            const LV& a = lvs[i];
+            LV a = lvs[i];
+            if (pm.k == MType::BufPtr && a.k == LV::Mem && a.swz.empty() && a.as == pm.as && ty(a.t).k == MType::Array) {
+                a.k = LV::BufPtr;  // an array decays to its first element
+                a.v = i_gep(a.v, air_t(a.t), {c_i32(0), c_i32(0)});
+                a.t = ty(a.t).elem;
+            }
             Sym s;
             bool ok = false;
             if (pm.k == MType::BufRef) {
                 ok = a.k == LV::Mem && a.swz.empty() && a.t == pm.elem && a.as == pm.as;
                 s.k = Sym::Buffer;
             } else if (pm.k == MType::BufPtr) {
-                ok = a.k == LV::BufPtr && a.t == pm.elem && a.as == pm.as;
+                ok = a.k == LV::BufPtr && (a.view_t >= 0 ? a.view_t : a.t) == pm.elem && a.as == pm.as;
                 s.k = Sym::BufPtr;
             } else if (pm.k == MType::Texture) {
                 ok = a.k == LV::Tex && a.t == pt;
@@ -3297,6 +4151,8 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
             s.t = a.t;
             s.v = a.v;
             s.as = a.as;
+            s.root = a.root;
+            s.view_t = a.view_t;
             declare(p.loc, p.name, s);
             continue;
         }
@@ -3315,13 +4171,46 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
         }
         declare(p.loc, p.name, s);
     }
+    if (has_pack(f)) {  // `A... a`: a#0, a#1, ... (expand_packs)
+        const Param& p = f.params.back();
+        Sym count;
+        count.k = Sym::Pack;
+        count.t = t_void();
+        count.v = static_cast<uint32_t>(args.size() - fixed);
+        declare(p.loc, p.name, count);
+        for (size_t i = fixed; i < args.size(); ++i) {
+            const LV& a = lvs[i];
+            const SrcLoc al = call.kids[i + 1]->loc;
+            Sym s;
+            s.t = a.t;
+            s.v = a.v;
+            s.as = a.as;
+            s.view_t = a.view_t;
+            if (a.k == LV::Opt) {
+                s.k = Sym::Opt;
+                s.opt = a.opt;
+                s.optv = a.optv;
+            } else if (a.k == LV::Tex || a.k == LV::Smp || a.k == LV::BufPtr) {
+                s.k = a.k == LV::Tex ? Sym::Tex : a.k == LV::Smp ? Sym::Smp : Sym::BufPtr;
+            } else {
+                if (vals[i].v == ~0u) fail(al, "cannot pass this argument in a parameter pack");
+                s.k = Sym::Value;
+                s.t = vals[i].t;
+                s.v = vals[i].v;
+                s.as = 0;
+            }
+            declare(p.loc, p.name + "#" + std::to_string(i - fixed), s);
+        }
+    }
     InlineFrame fr;
     fr.exit = new_block();
-    if (ty(ret_t_).k != MType::Void) fr.result = alloca_of(ret_t_);
+    if (ty(ret_t_).k != MType::Void && !ret_handle) fr.result = alloca_of(ret_t_);
     fr.auto_ret = auto_ret;
     inline_.push_back(fr);
+    const Stmt* const outer_body = std::exchange(fn_body_, f.body.get());
     stmt(*f.body);
-    fr.result = inline_.back().result;
+    fn_body_ = outer_body;
+    fr = inline_.back();
     inline_.pop_back();
     if (!blocks_[cur_].term) {
         if (ty(ret_t_).k != MType::Void) {
@@ -3334,13 +4223,15 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
         br(fr.exit);
     }
     enter(fr.exit);
-    RVal r{~0u, t_void()};
-    if (fr.result != ~0u) {
+    LV r = lv_of({~0u, t_void()});
+    if (ret_handle) {
+        r = fr.res;
+    } else if (fr.result != ~0u) {
         LV res;
         res.k = LV::Mem;
         res.t = ret_t_;
         res.v = fr.result;
-        r = read(res, l);
+        r = lv_of(read(res, l));
     }
     ret_t_ = saved_ret;
     scopes_ = std::move(saved_scopes);
@@ -3352,7 +4243,7 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
 
 // `x.m(args)` on a variable declared as a texture-wrapper struct template (Program::wrappers): the method inlined
 // with the texture as its first parameter.
-RVal Compiler::wrapper_call(const LV& self, const std::string& method, const Expr& call) {
+LV Compiler::wrapper_call(const LV& self, const std::string& method, const Expr& call) {
     const TextureWrapperDecl& w = prog_.wrappers[static_cast<size_t>(self.wrap)];
     std::vector<RVal> args;
     std::vector<LV> lvs;
@@ -3373,8 +4264,7 @@ RVal Compiler::wrapper_call(const LV& self, const std::string& method, const Exp
     for (size_t k = 1; k < call.kids.size(); ++k) {
         if (call.kids[k]->kind == Expr::InitList) fail(call.kids[k]->loc, "{ ... } as a function argument");
         LV a = eval(*call.kids[k]);
-        const bool lazy = a.k == LV::Tex || a.k == LV::Smp || a.k == LV::BufPtr || a.k == LV::StageIn ||
-                          (a.k == LV::Mem && a.swz.empty() && !is_num(a.t) && a.as != 0);
+        const bool lazy = lazy_arg(a);
         args.push_back(lazy ? RVal{~0u, a.t} : read(a, call.kids[k]->loc));
         lvs.push_back(std::move(a));
         auto p = std::make_unique<Expr>();
@@ -3388,14 +4278,94 @@ RVal Compiler::wrapper_call(const LV& self, const std::string& method, const Exp
     fail(call.loc, w.name + " has no method '" + method + "' taking " + std::to_string(args.size() - 1) + " argument(s)");
 }
 
-LV Compiler::eval(const Expr& e) {
+static ExprP clone_expr(const Expr& e) {
+    auto r = std::make_unique<Expr>();
+    r->kind = e.kind;
+    r->loc = e.loc;
+    r->name = e.name;
+    r->int_value = e.int_value;
+    r->is_unsigned = e.is_unsigned;
+    r->is_long = e.is_long;
+    r->float_value = e.float_value;
+    r->float_suffix = e.float_suffix;
+    r->cast_type = e.cast_type;
+    r->designator = e.designator;
+    for (const auto& k : e.kids) r->kids.push_back(clone_expr(*k));
+    return r;
+}
+
+// `f(x, a...)` inside a helper with the parameter pack `a`: the call with a#0, a#1, ... in its place (inline_call
+// declares them); null when the call expands none.
+ExprP Compiler::expand_packs(const Expr& call) {
+    if (std::none_of(call.kids.begin(), call.kids.end(), [](const ExprP& k) { return k->kind == Expr::Pack; })) return nullptr;
+    auto r = std::make_unique<Expr>();
+    r->kind = call.kind;
+    r->loc = call.loc;
+    r->name = call.name;
+    r->cast_type = call.cast_type;
+    for (const auto& k : call.kids) {
+        if (k->kind != Expr::Pack) {
+            r->kids.push_back(clone_expr(*k));
+            continue;
+        }
+        const std::string& n = k->kids[0]->name;
+        const Sym* s = lookup(n);
+        if (!s || s->k != Sym::Pack) fail(k->loc, "'" + n + "' is not a parameter pack");
+        for (uint32_t i = 0; i < s->v; ++i) {
+            auto id = std::make_unique<Expr>();
+            id->kind = Expr::Ident;
+            id->loc = k->loc;
+            id->name = n + "#" + std::to_string(i);
+            r->kids.push_back(std::move(id));
+        }
+    }
+    return r;
+}
+
+// `name` is assigned, ++ or -- where it does not run every time or runs more than once: in a branch, a loop, the right
+// side of && || and in ?:.
+static bool changed_in_branch(const Expr& e, const std::string& name, bool inside) {
+    if (inside && (e.kind == Expr::Assign || e.kind == Expr::Postfix || (e.kind == Expr::Unary && (e.name == "++" || e.name == "--"))) &&
+        e.kids[0]->kind == Expr::Ident && e.kids[0]->name == name) {
+        return true;
+    }
+    const bool branches = e.kind == Expr::Ternary || (e.kind == Expr::Binary && (e.name == "&&" || e.name == "||"));
+    for (size_t i = 0; i < e.kids.size(); ++i) {
+        if (changed_in_branch(*e.kids[i], name, inside || (branches && i > 0))) return true;
+    }
+    return false;
+}
+static bool changed_in_branch(const Stmt& s, const std::string& name, bool inside) {
+    const bool loop = s.kind == Stmt::While || s.kind == Stmt::DoWhile || s.kind == Stmt::For;
+    const bool nested = inside || loop || s.kind == Stmt::If || s.kind == Stmt::Switch;
+    if (s.cond && changed_in_branch(*s.cond, name, inside || loop)) return true;
+    if (s.expr && changed_in_branch(*s.expr, name, inside || loop)) return true;
+    if (s.init && changed_in_branch(*s.init, name, inside)) return true;
+    for (const auto& d : s.decls) {
+        if (d.init && changed_in_branch(*d.init, name, inside)) return true;
+    }
+    return std::any_of(s.body.begin(), s.body.end(), [&](const StmtP& b) { return changed_in_branch(*b, name, nested); });
+}
+
+// The expression writes something, or reads through a pointer, which may be null or no address at all when the
+// condition it stands behind is false: && || ?: evaluate it only when C++ does.
+static bool must_be_guarded(const Expr& e) {
+    if (e.kind == Expr::Assign || e.kind == Expr::Postfix) return true;
+    if (e.kind == Expr::Unary && (e.name == "*" || e.name == "++" || e.name == "--")) return true;
+    if (e.kind == Expr::Index && e.kids[0]->kind == Expr::Cast && e.kids[0]->cast_type.is_ptr) return true;
+    if (e.kind == Expr::Call && (e.kids[0]->kind == Expr::Ident || e.kids[0]->kind == Expr::Member) && e.kids[0]->name.rfind("atomic_", 0) == 0) return true;
+    return std::any_of(e.kids.begin(), e.kids.end(), [](const ExprP& k) { return must_be_guarded(*k); });
+}
+
+LV Compiler::eval_place(const Expr& e) {
+    const Nested level(*this, e.loc);
     cur_loc_ = e.loc;
     LV r;
     switch (e.kind) {
         case Expr::IntLit: {
-            const SK s = e.is_unsigned ? SK::UInt : SK::Int;
+            const SK s = e.is_long ? (e.is_unsigned ? SK::ULong : SK::Long) : e.is_unsigned ? SK::UInt : SK::Int;
             r.t = t_scalar(s);
-            r.v = c_i32(static_cast<uint32_t>(e.int_value));
+            r.v = e.is_long ? c_i64(e.int_value) : c_i32(static_cast<uint32_t>(e.int_value));
             return r;
         }
         case Expr::FloatLit: {
@@ -3410,6 +4380,7 @@ LV Compiler::eval(const Expr& e) {
             return r;
         case Expr::Ident: {
             const Sym* s = lookup(e.name);
+            if (s == nullptr && e.name == "nullptr") return lv_of({c_i64(0), t_scalar(SK::ULong)});
             if (s == nullptr) {
                 StdConst kind{};
                 double v = 0;
@@ -3439,7 +4410,15 @@ LV Compiler::eval(const Expr& e) {
                     r.t = s->t;
                     r.v = s->v;
                     r.as = s->as;
+                    r.root = s->root;
                     return r;
+                case Sym::Opt:
+                    r.k = LV::Opt;
+                    r.t = t_void();
+                    r.opt = s->opt;
+                    r.optv = s->optv;
+                    return r;
+                case Sym::Pack: fail(e.loc, "parameter pack '" + e.name + "' must be expanded with '...'");
                 case Sym::BufPtr:
                     if (s->v == ~0u) fail(e.loc, "pointer '" + e.name + "' is used before it is assigned");
                     r.view_t = s->view_t;
@@ -3470,6 +4449,7 @@ LV Compiler::eval(const Expr& e) {
                     return r;
                 case Sym::GlobalConst: {
                     const GlobalConst& g = globals_[static_cast<size_t>(s->global)];
+                    note_read(s->global);
                     if (g.fc && !g.fc_defined && fc_undefined_read_.insert(g.name).second) {
                         // Metal rejects a function whose undefined constant is read; here it reads as 0.
                         static std::atomic<uint32_t> s_logged{0};
@@ -3503,10 +4483,11 @@ LV Compiler::eval(const Expr& e) {
             return index(b, i, e.loc);
         }
         case Expr::Call: {
+            if (const ExprP x = expand_packs(e)) return eval(*x);
             const Expr& callee = *e.kids[0];
             if (callee.kind == Expr::Member) {
                 const LV b = eval(*callee.kids[0]);
-                if (b.k == LV::Tex && b.wrap >= 0) return lv_of(wrapper_call(b, callee.name, e));
+                if (b.k == LV::Tex && b.wrap >= 0) return wrapper_call(b, callee.name, e);
                 if (b.k == LV::Tex) return lv_of(texture_call(b, callee.name, e, e.loc));
                 if (b.k == LV::VrrMap) {
                     // map_screen_to_physical_coordinates(float2 p, uint layer) and its inverse. Machlator answers NO
@@ -3540,8 +4521,12 @@ LV Compiler::eval(const Expr& e) {
                 return lv_of(construct(ct, args, e.loc));
             }
             if (is_builtin_type_name(n) || struct_ids_.count(n)) fail(e.loc, "constructor of '" + n + "' is not supported");
-            if (n == "level" || n == "bias" || n == "gradient2d" || n == "gradient3d" || n == "min_lod_clamp") {
-                fail(e.loc, n + "() outside a texture function call");
+            if (is_texture_option(n)) {  // an argument of a helper that hands it on (read() refuses any other use)
+                r.k = LV::Opt;
+                r.t = t_void();
+                r.opt = n;
+                for (size_t k = 1; k < e.kids.size(); ++k) r.optv.push_back(rv(*e.kids[k]));
+                return r;
             }
             if (n == "is_function_constant_defined") {
                 if (e.kids.size() != 2) fail(e.loc, "is_function_constant_defined() takes one function constant");
@@ -3561,17 +4546,15 @@ LV Compiler::eval(const Expr& e) {
                 for (size_t k = 1; k < e.kids.size(); ++k) {
                     if (e.kids[k]->kind == Expr::InitList) fail(e.kids[k]->loc, "{ ... } as a function argument");
                     LV a = eval(*e.kids[k]);
-                    const bool lazy = a.k == LV::Tex || a.k == LV::Smp || a.k == LV::BufPtr || a.k == LV::StageIn ||
-                                      a.k == LV::PatchCP || a.k == LV::VrrMap ||
-                                      (a.k == LV::Mem && a.swz.empty() && !is_num(a.t) && a.as != 0);
+                    const bool lazy = lazy_arg(a);
                     args.push_back(lazy ? RVal{~0u, a.t} : read(a, e.kids[k]->loc));
                     lvs.push_back(std::move(a));
                 }
-                const FunctionDecl* f = pick_helper(n, args);
+                const FunctionDecl* f = pick_helper(n, args, callee.cast_type);
                 if (!f) {
                     fail(e.loc, "no helper '" + n + "' takes " + std::to_string(args.size()) + " argument(s)");
                 }
-                return lv_of(inline_call(*f, e, args, lvs));
+                return inline_call(*f, e, args, lvs);
             }
             for (const auto& f : prog_.functions) {
                 if (f.name == n) fail(e.loc, "call of '" + n + "', which is not a helper function with a body");
@@ -3581,19 +4564,43 @@ LV Compiler::eval(const Expr& e) {
         case Expr::Unary: {
             const std::string& op = e.name;
             if (op == "++" || op == "--") {
-                const LV x = eval(*e.kids[0]);
+                if (Sym* ps = e.kids[0]->kind == Expr::Ident ? lookup_mut(e.kids[0]->name) : nullptr;
+                    ps && ps->k == Sym::BufPtr && ps->ptr_var) {
+                    const LV p = eval(*e.kids[0]);
+                    ps->v = ptr_offset(p, {c_i32(1), t_scalar(SK::Int)}, op == "--", e.loc);
+                    return eval(*e.kids[0]);
+                }
+                const LV place = eval_place(*e.kids[0]);
+                if (is_ptr_place(place, is_ptr_t(place.t))) {
+                    return step_pointer(place, {c_i32(1), t_scalar(SK::Int)}, op == "--", e.loc);
+                }
+                const LV x = settle(place);
                 const RVal old = read(x, e.loc);
                 const RVal one = {c_i32(1), t_scalar(SK::Int)};
                 const RVal nv = convert(arith(op == "++" ? "+" : "-", old, one, e.loc), old.t, e.loc);
                 write(x, nv, e.loc);
                 return lv_of(nv);
             }
+            if (op == "*") {
+                const LV p = eval(*e.kids[0]);
+                if ((p.k == LV::BufPtr && (p.view_t >= 0 || p.part_t >= 0)) || (p.k == LV::Mem && p.swz.empty() && ty(p.t).k == MType::Array)) {
+                    return index(p, {c_i32(0), t_scalar(SK::Int)}, e.loc);
+                }
+                if (p.k != LV::BufPtr) fail(e.loc, "operator * on " + type_str(p.t));
+                if (ty(p.t).k == MType::Void) fail(e.loc, "operator * on void*");
+                r.k = LV::Mem;
+                r.t = p.t;
+                r.v = p.v;
+                r.as = p.as;
+                return r;
+            }
             if (op == "&") {
                 // The address of a variable in device or threadgroup memory, as a pointer value: the argument of an
-                // atomic_*_explicit call (`&buf[i].value[k]`, by itself or under a pointer cast).
-                const LV m = eval(*e.kids[0]);
-                if (m.k != LV::Mem || !m.swz.empty() || (m.as != 1 && m.as != 3)) {
-                    fail(e.loc, "& of something that is not a variable in device or threadgroup memory");
+                // atomic_*_explicit call (`&buf[i].value[k]`, by itself or under a pointer cast), or the start of a table
+                // of textures or samplers (`(&table->e[0])[i].sample(...)`).
+                const LV m = eval_place(*e.kids[0]);
+                if (m.k != LV::Mem || !m.swz.empty() || m.as == 0 || m.v == ~0u) {
+                    fail(e.loc, "& of something that is not a variable in device, constant or threadgroup memory");
                 }
                 LV r;
                 r.k = LV::BufPtr;
@@ -3604,7 +4611,7 @@ LV Compiler::eval(const Expr& e) {
             }
             RVal a = rv(*e.kids[0]);
             if (!is_num(a.t)) fail(e.loc, "operator " + op + " on " + type_str(a.t));
-            if (is_short_sk(sk(a.t)) && (op == "-" || op == "~" || op == "+")) {
+            if (is_small_sk(sk(a.t)) && (op == "-" || op == "~" || op == "+")) {
                 a = convert(a, t_vec(SK::Int, width(a.t)), e.loc);  // integer promotion
             }
             if (op == "+") return lv_of(a);
@@ -3629,7 +4636,7 @@ LV Compiler::eval(const Expr& e) {
                     i.args = {a.v};
                     return lv_of({emit(std::move(i), air_t(a.t)), a.t});
                 }
-                const RVal zero = {make_vec_const(a.t, std::vector<uint32_t>(width(a.t), c_i32(0))), a.t};
+                const RVal zero = {make_vec_const(a.t, std::vector<uint32_t>(width(a.t), make_scalar_const(sk(a.t), CNum{}))), a.t};
                 return lv_of({i_binop(1, zero.v, a.v, air_t(a.t)), a.t});
             }
             if (op == "!") {
@@ -3645,10 +4652,10 @@ LV Compiler::eval(const Expr& e) {
             if (op == "~") {
                 if (sk(a.t) == SK::Bool) a = convert(a, t_vec(SK::Int, width(a.t)), e.loc);
                 if (!is_int_sk(sk(a.t))) fail(e.loc, "operator ~ on " + type_str(a.t));
-                const RVal ones = {make_vec_const(a.t, std::vector<uint32_t>(width(a.t), c_i32(0xFFFFFFFFu))), a.t};
+                const RVal ones = {make_vec_const(a.t, std::vector<uint32_t>(width(a.t), make_scalar_const(sk(a.t), CNum{0, -1}))), a.t};
                 if (is_const(a.v)) {
                     std::vector<uint32_t> out;
-                    for (uint32_t c : const_comps(a.v, a.t)) out.push_back(c_i32(~static_cast<uint32_t>(m_.values[c].u_val)));
+                    for (uint32_t c : const_comps(a.v, a.t)) out.push_back(make_scalar_const(sk(a.t), CNum{0, ~cnum(c, sk(a.t)).i}));
                     return lv_of({make_vec_const(a.t, out), a.t});
                 }
                 return lv_of({i_binop(12, a.v, ones.v, air_t(a.t)), a.t});
@@ -3656,7 +4663,19 @@ LV Compiler::eval(const Expr& e) {
             fail(e.loc, "unknown unary operator " + op);
         }
         case Expr::Postfix: {
-            const LV x = eval(*e.kids[0]);
+            if (Sym* ps = e.kids[0]->kind == Expr::Ident ? lookup_mut(e.kids[0]->name) : nullptr;
+                ps && ps->k == Sym::BufPtr && ps->ptr_var) {
+                const LV p = eval(*e.kids[0]);
+                ps->v = ptr_offset(p, {c_i32(1), t_scalar(SK::Int)}, e.name == "--", e.loc);
+                return p;
+            }
+            const LV place = eval_place(*e.kids[0]);
+            if (is_ptr_place(place, is_ptr_t(place.t))) {
+                const LV before = settle(place);
+                step_pointer(place, {c_i32(1), t_scalar(SK::Int)}, e.name == "--", e.loc);
+                return before;
+            }
+            const LV x = settle(place);
             const RVal old = read(x, e.loc);
             const RVal one = {c_i32(1), t_scalar(SK::Int)};
             const RVal nv = convert(arith(e.name == "++" ? "+" : "-", old, one, e.loc), old.t, e.loc);
@@ -3665,11 +4684,42 @@ LV Compiler::eval(const Expr& e) {
         }
         case Expr::Binary: {
             const std::string& op = e.name;
-            const RVal a = rv(*e.kids[0]);
-            const RVal b = rv(*e.kids[1]);
+            const LV la = eval(*e.kids[0]);
+            if (la.k == LV::BufPtr && (op == "+" || op == "-")) {
+                LV p = la;
+                p.v = ptr_offset(p, rv(*e.kids[1]), op == "-", e.loc);
+                return p;
+            }
+            const RVal a = read(la, e.loc);
+            if ((op == "&&" || op == "||") && (is_ptr_t(a.t) || (is_num(a.t) && width(a.t) == 1))) {
+                const RVal x = to_scalar_bool(a, e.loc);
+                // `a && b` with a constant a that settles it: b is not evaluated.
+                if (is_const(x.v)) {
+                    if ((cnum(x.v, SK::Bool).i != 0) == (op == "||")) return lv_of(x);
+                    const RVal y = rv(*e.kids[1]);  // the other side alone decides
+                    if (is_ptr_t(y.t) || (is_num(y.t) && width(y.t) == 1)) return lv_of(to_scalar_bool(y, e.loc));
+                    return lv_of(to_bool(y, e.loc));
+                }
+                if (!const_only_ && must_be_guarded(*e.kids[1])) {
+                    const uint32_t slot = alloca_of(x.t);
+                    i_store(slot, x.v);
+                    const uint32_t rhs = new_block(), merge = new_block();
+                    cond_br(x.v, op == "&&" ? rhs : merge, op == "&&" ? merge : rhs);
+                    enter(rhs);
+                    i_store(slot, to_scalar_bool(rv(*e.kids[1]), e.loc).v);
+                    enter(merge);
+                    return lv_of({i_load(slot, x.t), x.t});
+                }
+            }
+            const LV lb = eval(*e.kids[1]);
+            if (lb.k == LV::BufPtr && op == "+") {
+                LV p = lb;
+                p.v = ptr_offset(p, a, false, e.loc);
+                return p;
+            }
+            const RVal b = read(lb, e.loc);
             if (op == "&&" || op == "||") {
-                // Both sides are evaluated: the subset has no side effects in operands (no assignments in
-                // conditions, texture reads and loads are pure).
+                // Both sides are evaluated: texture reads and loads are pure (must_be_guarded: the other operands).
                 RVal x = to_bool(a, e.loc), y = to_bool(b, e.loc);
                 const int t = t_vec(SK::Bool, std::max(width(x.t), width(y.t)));
                 x = convert(x, t, e.loc);
@@ -3712,7 +4762,16 @@ LV Compiler::eval(const Expr& e) {
                     return r;
                 }
             }
-            const LV x = eval(*e.kids[0]);
+            const LV x = eval_place(*e.kids[0]);
+            if (is_ptr_place(x, is_ptr_t(x.t))) {
+                if (e.name == "+=" || e.name == "-=") return step_pointer(x, rv(*e.kids[1]), e.name == "-=", e.loc);
+                if (e.name != "=") fail(e.loc, "operator " + e.name + " on a pointer");
+                if (x.as == 2) fail(e.loc, "assignment to constant memory");
+                const MType pt = ty(x.t);
+                const LV p = pointer_value(*e.kids[1], pt.elem, pt.as, e.loc);
+                i_store(x.v, p.v);
+                return settle(x);
+            }
             if (e.kids[1]->kind == Expr::InitList) fail(e.kids[1]->loc, "{ ... } in an assignment");
             RVal v = rv(*e.kids[1]);
             if (e.name != "=") {
@@ -3744,10 +4803,45 @@ LV Compiler::eval(const Expr& e) {
             return eval(*e.kids[1]);
         case Expr::Ternary: {
             const RVal c0 = rv(*e.kids[0]);
+            if (!const_only_ && (is_ptr_t(c0.t) || (is_num(c0.t) && width(c0.t) == 1)) &&
+                (must_be_guarded(*e.kids[1]) || must_be_guarded(*e.kids[2]))) {
+                // Each side in a block of its own, its value kept in memory; the one that did not run is not chosen.
+                const RVal c = to_scalar_bool(c0, e.loc);
+                const uint32_t blocks[2] = {new_block(), new_block()};
+                const uint32_t merge = new_block();
+                RVal side[2];
+                uint32_t slot[2];
+                cond_br(c.v, blocks[0], blocks[1]);
+                for (int k = 0; k < 2; ++k) {
+                    cur_ = blocks[k];
+                    place(cur_);
+                    side[k] = rv(*e.kids[static_cast<size_t>(k) + 1]);
+                    if (!is_num(side[k].t) && ty(side[k].t).k != MType::Struct) fail(e.loc, "?: on " + type_str(side[k].t) + " is not supported");
+                    slot[k] = alloca_of(side[k].t);
+                    i_store(slot[k], side[k].v);
+                    br(merge);
+                }
+                cur_ = merge;
+                place(merge);
+                const int t = side[0].t == side[1].t ? side[0].t : common_type(side[0].t, side[1].t, e.loc, true);
+                for (int k = 0; k < 2; ++k) {
+                    side[k].v = i_load(slot[k], side[k].t);
+                    if (is_num(t)) side[k] = convert(side[k], t, e.loc);
+                }
+                if (is_const(c.v)) return lv_of(cnum(c.v, SK::Bool).i ? side[0] : side[1]);
+                const RVal cv = is_num(t) && width(t) > 1 ? splat(c, width(t)) : c;
+                return lv_of({i_select(cv.v, side[0].v, side[1].v, air_t(t)), t});
+            }
             RVal a = rv(*e.kids[1]);
             RVal b = rv(*e.kids[2]);
             int t = a.t;
-            if (a.t != b.t) t = common_type(a.t, b.t, e.loc, true);
+            if (is_ptr_t(a.t) || is_ptr_t(b.t)) {
+                t = is_ptr_t(a.t) ? a.t : b.t;
+                a = convert(a, t, e.loc);
+                b = convert(b, t, e.loc);
+            } else if (a.t != b.t) {
+                t = common_type(a.t, b.t, e.loc, true);
+            }
             if (is_num(t)) {
                 a = convert(a, t, e.loc);
                 b = convert(b, t, e.loc);
@@ -3761,7 +4855,26 @@ LV Compiler::eval(const Expr& e) {
         }
         case Expr::InitList:
             fail(e.loc, "{ ... } is only allowed in an initializer");
+        case Expr::Pack: fail(e.loc, "a parameter pack is only expanded in the arguments of a call");
         case Expr::Cast: {
+            if (e.cast_type.is_ptr && (e.name.empty() || e.name == "reinterpret_cast") && e.kids[0]->kind != Expr::InitList) {
+                // A pointer cast used as a value (the pointer argument of atomic_*_explicit): pointer_value.
+                const std::string& as = e.cast_type.addrspace;
+                return pointer_value(e, -1, as == "constant" ? 2u : as == "threadgroup" ? 3u : 1u, e.loc, true);
+            }
+            if (is_thread_ref(e.cast_type)) {
+                // `reinterpret_cast<thread const depth2d<T>&>(t)` of a texture2d<T> (SPIRV-Cross's spvDepthCast): the same
+                // texture, sampled with the member functions of the other type.
+                const int rt = resolve_type(referenced_type(e.cast_type));
+                LV v = eval(*e.kids[0]);
+                if (v.k == LV::Tex && ty(rt).k == MType::Texture) {
+                    v.t = rt;
+                    v.wrap = -1;
+                    return v;
+                }
+                if (v.k == LV::Mem && v.swz.empty() && v.t == rt) return v;
+                fail(e.loc, "cast of " + type_str(v.t) + " to " + type_str(rt) + "& is not supported");
+            }
             const int t = resolve_type(e.cast_type);
             if (e.kids[0]->kind == Expr::InitList) {
                 // Compound literal `(T){ ... }`: a temporary initialized like `T tmp = { ... };`.
@@ -3775,28 +4888,25 @@ LV Compiler::eval(const Expr& e) {
                 init_memory(tmp.v, t, *e.kids[0]);
                 return tmp;
             }
-            if (e.cast_type.is_ptr && (e.name.empty() || e.name == "reinterpret_cast")) {
-                // A pointer cast used as a value (the pointer argument of atomic_*_explicit): pointer_value.
-                return pointer_value(e, -1, ty(t).as, e.loc);
-            }
-            if (e.name == "reinterpret_cast") {
+            if (e.name == "reinterpret_cast" && !(is_num(t) && width(t) == 1 && is_wide_sk(sk(t)))) {
                 fail(e.loc, "reinterpret_cast to " + type_str(t) + " is not supported (pointer types only)");
             }
             if (ty(t).k == MType::Void) {  // `(void)x;` says "not used"
                 (void)eval(*e.kids[0]);
                 return lv_of({~0u, t_void()});
             }
-            const RVal v = rv(*e.kids[0]);
+            RVal v = rv(*e.kids[0]);
+            if (v.t == t && !is_num(t)) return lv_of(v);
             if (!is_num(t)) fail(e.loc, "cast to " + type_str(t) + " is not supported");
+            if (is_ptr_t(v.t)) v = address_of(v);
             if (e.name == "as_type") {
-                // Bit reinterpretation between types of the same lane count and lane size (no half <-> 32 bit).
-                auto lane_bits = [&](int x) {
-                    return sk(x) == SK::Half || is_short_sk(sk(x)) ? 16u : sk(x) == SK::Bool ? 1u : 32u;
-                };
-                if (!is_num(v.t) || width(v.t) != width(t) || lane_bits(v.t) != lane_bits(t) || sk(t) == SK::Bool) {
+                // The same bits as another type of the same size, in as many lanes or not: as_type<half4>(ushort4),
+                // as_type<ulong>(uint2), the low word first.
+                if (!is_num(v.t) || sk(v.t) == SK::Bool || sk(t) == SK::Bool ||
+                    (width(v.t) == 3) != (width(t) == 3) || width(v.t) * sk_bits(sk(v.t)) != width(t) * sk_bits(sk(t))) {
                     fail(e.loc, "as_type<" + type_str(t) + "> of " + type_str(v.t) + " is not supported");
                 }
-                if (sk(v.t) == sk(t) || (is_int_sk(sk(v.t)) && is_int_sk(sk(t)) && lane_bits(v.t) == lane_bits(t))) {
+                if (width(v.t) == width(t) && (sk(v.t) == sk(t) || (is_int_sk(sk(v.t)) && is_int_sk(sk(t))))) {
                     return lv_of({v.v, t});
                 }
                 return lv_of({i_cast(11 /* bitcast */, v.v, air_t(t)), t});
@@ -3808,6 +4918,7 @@ LV Compiler::eval(const Expr& e) {
 }
 
 void Compiler::stmt(const Stmt& s) {
+    const Nested level(*this, s.loc);
     cur_loc_ = s.loc;
     switch (s.kind) {
         case Stmt::Empty: return;
@@ -3820,6 +4931,16 @@ void Compiler::stmt(const Stmt& s) {
         case Stmt::ExprS: (void)eval(*s.expr); return;
         case Stmt::If: {
             const RVal c = to_scalar_bool(rv(*s.cond), s.cond->loc);
+            if (is_const(c.v)) {
+                // Decided when the function is compiled (function constants): only the branch taken is.
+                const size_t k = cnum(c.v, SK::Bool).i != 0 ? 0 : 1;
+                if (k < s.body.size()) {
+                    scopes_.emplace_back();
+                    stmt(*s.body[k]);
+                    scopes_.pop_back();
+                }
+                return;
+            }
             const uint32_t then_b = new_block();
             const uint32_t else_b = s.body.size() > 1 ? new_block() : ~0u;
             const uint32_t merge = new_block();
@@ -3908,9 +5029,10 @@ void Compiler::stmt(const Stmt& s) {
         case Stmt::Switch: {
             RVal c = rv(*s.cond);
             if (!is_num(c.t) || width(c.t) != 1 || is_float_sk(sk(c.t))) fail(s.cond->loc, "switch on " + type_str(c.t));
-            // The switch is emitted on a 32-bit selector: bool, short and ushort are promoted (C's integer promotion;
+            // The switch is emitted on a 32-bit selector: bool, 8- and 16-bit ones are promoted (C's integer promotion;
             // until 2026-12-09 a 16-bit selector went in as it was, a type mismatch).
-            if (sk(c.t) == SK::Bool || sk(c.t) == SK::Short || sk(c.t) == SK::UShort) {
+            if (is_wide_sk(sk(c.t))) fail(s.cond->loc, "switch on " + type_str(c.t));
+            if (sk(c.t) == SK::Bool || is_small_sk(sk(c.t))) {
                 c = convert(c, t_scalar(sk(c.t) == SK::UShort ? SK::UInt : SK::Int), s.cond->loc);
             }
             const Stmt& body = *s.body[0];
@@ -3996,6 +5118,20 @@ void Compiler::stmt(const Stmt& s) {
                     if (s.expr) fail(s.loc, "return with a value in a void function");
                 } else {
                     if (!s.expr) fail(s.loc, "return without a value");
+                    if (is_handle(ret_t_)) {
+                        const MType rt = ty(ret_t_);
+                        const size_t fi = inline_.size() - 1;
+                        const LV v = rt.k == MType::BufPtr ? pointer_value(*s.expr, rt.elem, rt.as, s.loc) : eval(*s.expr);
+                        if (rt.k == MType::Texture ? v.k != LV::Tex || v.t != ret_t_ : rt.k == MType::Sampler && v.k != LV::Smp) {
+                            fail(s.loc, "return of " + type_str(v.t) + " from a function returning " + type_str(ret_t_));
+                        }
+                        if (inline_[fi].res.k != LV::RV && inline_[fi].res.v != v.v) {
+                            fail(s.loc, "a helper function returning one of several pointers or textures is not supported");
+                        }
+                        inline_[fi].res = v;
+                        br(inline_[fi].exit);
+                        return;
+                    }
                     LV dst;
                     dst.k = LV::Mem;
                     dst.t = ret_t_;
@@ -4080,6 +5216,10 @@ void Compiler::finish_blocks(SrcLoc end) {
         p.bb_idx = 0;
         m_.insts.push_back(p);
     }
+    for (AirInst& p : prologue_loads_) {
+        p.bb_idx = 0;
+        m_.insts.push_back(p);
+    }
     for (uint32_t b : live) {
         for (AirInst in : blocks_[b].insts) {
             in.bb_idx = renum[b];
@@ -4096,6 +5236,66 @@ void Compiler::finish_blocks(SrcLoc end) {
     m_.num_bbs = static_cast<uint32_t>(live.size());
 }
 
+// A [[buffer(n)]] parameter whose struct has [[id(n)]] members is an argument buffer: its members as the metadata of a
+// compiled library lists them, for MTLArgumentEncoder (msl_argument_buffer_layout).
+void Compiler::argument_buffer_meta(AirParamMeta& meta, const Param& p, int st) {
+    if (ty(st).k != MType::Struct) return;
+    const std::vector<StructInfo::Member> members = structs_[static_cast<size_t>(ty(st).sid)].members;
+    const auto id_of = [&](const StructInfo::Member& m) -> const Attr* {
+        for (const Attr& a : m.decl->attrs) {
+            if (a.name == "id") return &a;
+        }
+        return nullptr;
+    };
+    if (std::none_of(members.begin(), members.end(), [&](const auto& m) { return id_of(m) != nullptr; })) return;
+    const uint32_t sa = air_t(st);
+    meta.semantic = "air.indirect_buffer";
+    meta.arg_name = p.name;
+    meta.arg_size = static_cast<uint32_t>(air_type_byte_size(m_, sa));
+    for (size_t i = 0; i < members.size(); ++i) {
+        const bool arr = ty(members[i].type).k == MType::Array && !is_mat(members[i].type);
+        const int et = arr ? ty(members[i].type).elem : members[i].type;
+        AirParamMeta::StructMember sm;
+        sm.offset = static_cast<uint32_t>(air_struct_field_offset(m_, sa, static_cast<uint32_t>(i)));
+        sm.size = static_cast<uint32_t>(air_type_byte_size(m_, air_t(et)));
+        sm.count = arr ? ty(members[i].type).n : 0;
+        const TypeRef& tr = members[i].decl->type;
+        sm.type = tr.name;
+        if (ty(et).k == MType::Texture && !tr.targs.empty()) sm.type += "<" + tr.targs[0] + ", " + (tr.targs.size() > 1 ? tr.targs[1].substr(8) : "sample") + ">";
+        sm.name = members[i].name;
+        if (const Attr* a = id_of(members[i])) {
+            if (a->args.size() != 1) fail(a->loc, "id() takes one index");
+            const int id = const_int(*a->args[0], "argument index");
+            if (id < 0) fail(a->loc, "argument index out of range");
+            sm.id = static_cast<uint32_t>(id);
+            sm.kind = ty(et).k == MType::BufPtr    ? "air.buffer"
+                      : ty(et).k == MType::Texture ? "air.texture"
+                      : ty(et).k == MType::Sampler ? "air.sampler"
+                                                   : "air.indirect_constant";
+        }
+        meta.arg_members.push_back({sm.offset, sm.size, sm.id, std::max(1u, sm.count), sm.kind, sm.name});
+        meta.struct_members.push_back(std::move(sm));
+    }
+}
+
+bool Compiler::argument_buffer(const FunctionDecl& f, uint32_t index, AirParamMeta& out) {
+    collect_structs();
+    collect_globals();
+    for (const Param& p : f.params) {
+        for (const Attr& a : p.attrs) {
+            if (a.name != "buffer" || a.args.size() != 1 || const_int(*a.args[0], "buffer index") != static_cast<int>(index)) continue;
+            const MType mt = ty(resolve_type(p.type));
+            if (mt.k != MType::BufRef && mt.k != MType::BufPtr) return false;
+            out = AirParamMeta{};
+            out.location_idx = index;
+            out.location_count = 1;
+            argument_buffer_meta(out, p, mt.elem);
+            return out.semantic == "air.indirect_buffer";
+        }
+    }
+    return false;
+}
+
 void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
     stage_ = stage;
     fn_name_ = f.name;
@@ -4104,6 +5304,8 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
     for (const auto& a : f.attrs) {
         if (a.name == "early_fragment_tests" && stage == ShaderStage::Fragment) {
             m_.early_fragment_tests = true;
+        } else if (a.name == "max_total_threads_per_threadgroup" && stage == ShaderStage::Compute) {
+            // The most threads a dispatch will ask for: Vulkan's pipelines take any size the device has.
         } else if (a.name == "patch" && stage == ShaderStage::Vertex) {
             // [[patch(triangle|quad, N)]]: a post-tessellation vertex function (lowered as TessellationEvaluation).
             const std::string kind = a.args.size() == 2 && a.args[0]->kind == Expr::Ident ? a.args[0]->name : "";
@@ -4149,6 +5351,11 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                     // Interpolation is the fragment input's (the lowering reads it there).
                 } else if (a.name == "point_size" && stage == ShaderStage::Vertex) {
                     om.semantic = "air.point_size";
+                } else if ((a.name == "render_target_array_index" || a.name == "viewport_array_index") && stage == ShaderStage::Vertex) {
+                    if (!is_num(si.members[i].type) || width(si.members[i].type) != 1 || !is_int_sk(sk(si.members[i].type))) {
+                        fail(a.loc, "[[" + a.name + "]] must be an integer");
+                    }
+                    om.semantic = "air." + a.name;
                 } else if (a.name == "clip_distance" && stage == ShaderStage::Vertex) {
                     om.semantic = "air.clip_distance";
                     om.clip_array_size = ty(si.members[i].type).k == MType::Array ? ty(si.members[i].type).n : 1;
@@ -4250,7 +5457,9 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                        a.name == "thread_position_in_grid" || a.name == "thread_position_in_threadgroup" ||
                        a.name == "threadgroup_position_in_grid" || a.name == "thread_index_in_threadgroup" ||
                        a.name == "threads_per_threadgroup" || a.name == "threadgroups_per_grid" ||
-                       a.name == "threads_per_grid" || a.name == "patch_id" || a.name == "position_in_patch") {
+                       a.name == "threads_per_grid" || a.name == "patch_id" || a.name == "position_in_patch" ||
+                       a.name == "thread_index_in_simdgroup" || a.name == "threads_per_simdgroup" ||
+                       a.name == "simdgroup_index_in_threadgroup") {
                 role = a.name;
             } else {
                 fail(a.loc, "parameter attribute [[" + a.name + "]] is not supported");
@@ -4277,6 +5486,7 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             ps.sym.k = mt.k == MType::BufRef ? Sym::Buffer : Sym::BufPtr;
             ps.sym.t = mt.elem;
             ps.sym.as = mt.as;
+            argument_buffer_meta(q.meta, p, mt.elem);
         } else if (role == "texture") {
             if (mt.k != MType::Texture) fail(p.loc, "[[texture]] parameter must be a texture");
             q.air = a_ptr(1);
@@ -4410,7 +5620,11 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             if (cs_only) {
                 // Kernel thread ids: uint / uint2 / uint3 (thread_index_in_threadgroup: uint).
                 q.meta.semantic = "air." + role;
-                if (stage != ShaderStage::Compute) fail(p.loc, "[[" + role + "]] outside a kernel function");
+                const bool in_simd = role == "thread_index_in_simdgroup" || role == "threads_per_simdgroup";
+                if (in_simd && width(t) != 1) fail(p.loc, "[[" + role + "]] must be a uint");
+                if (stage != ShaderStage::Compute && !(in_simd && stage == ShaderStage::Fragment)) {
+                    fail(p.loc, "[[" + role + "]] outside a kernel function");
+                }
                 if (!is_int_sk(sk(t))) fail(p.loc, "[[" + role + "]] must be an unsigned integer");
                 if (role == "thread_index_in_threadgroup" && width(t) != 1) fail(p.loc, "[[" + role + "]] must be a uint");
             }
@@ -4495,11 +5709,14 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             prologue_store(s.v, param_vals[ps.param_idx[0]]);
         } else {
             s.v = param_vals[ps.param_idx[0]];
+            if (s.k == Sym::Buffer && s.as == 2) s.root = {s.v, s.t, {}};
         }
         declare(ps.loc, ps.name, s);
     }
     if (!f.body) fail(f.loc, "entry function without a body");
+    const Stmt* const outer_body = std::exchange(fn_body_, f.body.get());
     stmt(*f.body);
+    fn_body_ = outer_body;
     if (!blocks_[cur_].term) {
         if (ty(ret_t_).k == MType::Void) {
             AirInst r;
@@ -4515,7 +5732,7 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
     finish_blocks(f.loc);
 }
 
-bool front_end(const std::string& source, const MslOptions& opts, Program& prog, std::string& err) {
+bool parse_source(const std::string& source, const MslOptions& opts, Program& prog, std::string& err) {
     std::vector<std::pair<std::string, std::string>> defs = {
         {"__METAL_VERSION__", "230"}, {"__HAVE_FMA__", "1"}, {"__METAL_MACOS__", "1"}};
     defs.insert(defs.end(), opts.defines.begin(), opts.defines.end());
@@ -4524,6 +5741,41 @@ bool front_end(const std::string& source, const MslOptions& opts, Program& prog,
     std::vector<Token> toks;
     if (!tokenize(pre, toks, err)) return false;
     return parse_program(toks, prog, err);
+}
+
+// The parsed source, null with `err` when it does not parse. A library is compiled one entry point at a time, and then
+// asked for the argument buffer of each: the last few sources stay parsed (parsing is over half of the work for the
+// 70 KB sources SPIRV-Cross makes, with six entry points each). A Program is only read from then on.
+std::shared_ptr<const Program> front_end(const std::string& source, const MslOptions& opts, std::string& err) {
+    struct Kept {
+        std::string source;
+        std::vector<std::pair<std::string, std::string>> defines;
+        std::shared_ptr<const Program> prog;
+        uint64_t used = 0;
+    };
+    static std::mutex s_mtx;
+    static Kept s_kept[4];
+    static uint64_t s_clock = 0;
+    {
+        std::lock_guard lock(s_mtx);
+        for (Kept& k : s_kept) {
+            if (k.prog && k.source == source && k.defines == opts.defines) {
+                k.used = ++s_clock;
+                return k.prog;
+            }
+        }
+    }
+    auto prog = std::make_shared<Program>();
+    bool parsed = false;
+    on_deep_stack([&] { parsed = parse_source(source, opts, *prog, err); });
+    if (!parsed) return nullptr;
+    if (source.size() > 1024 * 1024) return prog;  // not worth the memory
+    Kept fresh{source, opts.defines, prog, 0};
+    std::lock_guard lock(s_mtx);
+    Kept& oldest = *std::min_element(std::begin(s_kept), std::end(s_kept), [](const Kept& x, const Kept& y) { return x.used < y.used; });
+    fresh.used = ++s_clock;
+    std::swap(oldest, fresh);  // the one it replaces is freed after the lock
+    return prog;
 }
 
 ShaderStage stage_of(const std::string& q) {
@@ -4538,22 +5790,23 @@ ShaderStage stage_of(const std::string& q) {
 bool list_msl_entry_points(const std::string& source, const MslOptions& opts, std::vector<MslEntryPoint>& out,
                            std::string& err) {
     out.clear();
-    Program prog;
-    if (!front_end(source, opts, prog, err)) return false;
-    for (const auto& f : prog.functions) {
+    const std::shared_ptr<const Program> prog = front_end(source, opts, err);
+    if (!prog) return false;
+    for (const auto& f : prog->functions) {
         if (!f.qualifier.empty() && f.body) out.push_back({f.name, stage_of(f.qualifier)});
     }
     return true;
 }
 
 bool compile_msl_to_air(const std::string& source, const std::string& entry, const MslOptions& opts,
-                        air::AirModule& out, MetallibFunction& out_fn, std::string& err) {
+                        air::AirModule& out, MetallibFunction& out_fn, std::string& err,
+                        std::vector<FunctionConstantName>* constants_read) {
     err.clear();
     out = air::AirModule{};
-    Program prog;
-    if (!front_end(source, opts, prog, err)) return false;
+    const std::shared_ptr<const Program> prog = front_end(source, opts, err);
+    if (!prog) return false;
     const FunctionDecl* fn = nullptr;
-    for (const auto& f : prog.functions) {
+    for (const auto& f : prog->functions) {
         if (f.qualifier.empty() || !f.body) continue;
         if (entry.empty() ? fn != nullptr : f.name != entry) {
             if (entry.empty()) {
@@ -4569,11 +5822,18 @@ bool compile_msl_to_air(const std::string& source, const std::string& entry, con
         return false;
     }
     const ShaderStage stage = stage_of(fn->qualifier);
-    try {
-        Compiler c(prog, out, opts.constants);
-        c.compile(*fn, stage);
-    } catch (const CompileError& e) {
-        err = loc_str(e.loc) + ": " + e.msg;
+    bool compiled = false;
+    on_deep_stack([&] {
+        try {
+            Compiler c(*prog, out, opts.constants);
+            c.compile(*fn, stage);
+            if (constants_read) *constants_read = c.function_constants_read();
+            compiled = true;
+        } catch (const CompileError& e) {
+            err = loc_str(e.loc) + ": " + e.msg;
+        }
+    });
+    if (!compiled) {
         out = air::AirModule{};
         return false;
     }
@@ -4641,16 +5901,97 @@ void make_msl_function(const std::string& source, const MslOptions& opts, const 
         put_str(out.bitcode, d.second);
     }
     put_str(out.bitcode, source);
-    // 32-byte id for the logs and dumps: four FNV-1a 64 lanes over the packed bytes, each with its own seed.
-    for (int lane = 0; lane < 4; ++lane) {
-        uint64_t h = 0xcbf29ce484222325ULL ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(lane + 1));
-        for (uint8_t c : out.bitcode) {
-            h ^= c;
-            h *= 0x100000001b3ULL;
+    // 32-byte id for the logs and dumps: four FNV-1a 64 lanes over the packed bytes, each with its own seed. In one pass:
+    // the processor works on the four at once.
+    uint64_t h[4];
+    for (uint64_t lane = 0; lane < 4; ++lane) h[lane] = 0xcbf29ce484222325ULL ^ (0x9e3779b97f4a7c15ULL * (lane + 1));
+    for (uint8_t c : out.bitcode) {
+        h[0] = (h[0] ^ c) * 0x100000001b3ULL;
+        h[1] = (h[1] ^ c) * 0x100000001b3ULL;
+        h[2] = (h[2] ^ c) * 0x100000001b3ULL;
+        h[3] = (h[3] ^ c) * 0x100000001b3ULL;
+    }
+    for (int i = 0; i < 32; ++i) out.hash[static_cast<size_t>(i)] = static_cast<uint8_t>(h[i / 8] >> (8 * (i % 8)));
+}
+
+// --- Functions compiled for a library's check, until they are made ----------------------------------------------------
+namespace {
+
+struct Checked {
+    ContentKey key;
+    std::vector<FunctionConstantName> constants_read;
+    size_t bytes = 0;
+    std::chrono::steady_clock::time_point at;
+    air::AirModule mod;
+};
+// One source of SPIRV-Cross with eleven vertex functions of 4 to 15 MiB each fits. They are gone a while after the last library
+// (forget_old_checked_functions).
+constexpr size_t kCheckedBytes = 64u << 20;
+constexpr std::chrono::seconds kCheckedFor{20};
+std::mutex g_checked_mtx;
+std::deque<Checked> g_checked;  // guarded by g_checked_mtx, oldest first
+size_t g_checked_bytes = 0;     // guarded by g_checked_mtx
+std::atomic<uint64_t> g_checked_used{0};
+
+size_t module_bytes(const air::AirModule& m) {
+    size_t n = sizeof(m) + m.strtab.capacity() + m.types.capacity() * sizeof(air::AirType) +
+               m.values.capacity() * sizeof(air::AirValue) + m.insts.capacity() * sizeof(AirInst) +
+               m.md_nodes.capacity() * sizeof(air::AirMdNode);
+    for (const auto& v : m.values) n += v.data_words.capacity() * 8 + v.elems.capacity() * 4;
+    for (const auto& i : m.insts) n += i.phi_incoming.capacity() * 16 + i.switch_cases.capacity() * 16;
+    return n;
+}
+
+// The kept module of the function, when none of the constants it depends on has got a value since.
+bool take_checked(const ContentKey& key, const std::vector<FunctionConstantValue>& constants, air::AirModule& out) {
+    std::lock_guard lock(g_checked_mtx);
+    for (auto it = g_checked.begin(); it != g_checked.end(); ++it) {
+        if (it->key != key) continue;
+        for (const FunctionConstantName& c : it->constants_read) {
+            if (find_function_constant(constants, c.index, c.name)) return false;
         }
-        for (int i = 0; i < 8; ++i) out.hash[static_cast<size_t>(lane * 8 + i)] = static_cast<uint8_t>(h >> (8 * i));
+        out = std::move(it->mod);
+        g_checked_bytes -= it->bytes;
+        g_checked.erase(it);
+        g_checked_used.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+void keep_checked_function(const MetallibFunction& fn, air::AirModule&& mod, std::vector<FunctionConstantName> constants_read) {
+    Checked c;
+    c.key = content_key(fn.bitcode.data(), fn.bitcode.size());
+    c.constants_read = std::move(constants_read);
+    c.bytes = module_bytes(mod);
+    c.at = std::chrono::steady_clock::now();
+    c.mod = std::move(mod);
+    if (c.bytes > kCheckedBytes) return;
+    std::deque<Checked> gone;  // freed after the lock
+    std::lock_guard lock(g_checked_mtx);
+    g_checked_bytes += c.bytes;
+    g_checked.push_back(std::move(c));
+    while (g_checked_bytes > kCheckedBytes || g_checked.back().at - g_checked.front().at > kCheckedFor) {
+        g_checked_bytes -= g_checked.front().bytes;
+        gone.push_back(std::move(g_checked.front()));
+        g_checked.pop_front();
     }
 }
+
+void forget_old_checked_functions() {
+    std::deque<Checked> gone;  // freed after the lock
+    std::lock_guard lock(g_checked_mtx);
+    const auto now = std::chrono::steady_clock::now();
+    while (!g_checked.empty() && gone.size() < 2 && now - g_checked.front().at > kCheckedFor) {
+        g_checked_bytes -= g_checked.front().bytes;
+        gone.push_back(std::move(g_checked.front()));
+        g_checked.pop_front();
+    }
+}
+
+uint64_t checked_functions_used() { return g_checked_used.load(std::memory_order_relaxed); }
 
 bool unpack_msl_function(const MetallibFunction& fn, std::string& source, std::string& entry, MslOptions& opts) {
     if (!is_msl_function(fn)) return false;
@@ -4666,7 +6007,7 @@ bool unpack_msl_function(const MetallibFunction& fn, std::string& source, std::s
     return get_str(fn.bitcode, p, source) && p == fn.bitcode.size();
 }
 
-bool compile_msl_function_to_spirv(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv, std::string& err) {
+bool msl_argument_buffer_layout(const MetallibFunction& fn, uint32_t buffer_index, air::AirParamMeta& out, std::string& err) {
     std::string source, entry;
     MslOptions opts;
     MetallibFunction inner;
@@ -4677,9 +6018,43 @@ bool compile_msl_function_to_spirv(const MetallibFunction& fn, std::vector<uint3
         return false;
     }
     opts.constants = std::move(constants);
+    const std::shared_ptr<const Program> prog = front_end(source, opts, err);
+    if (!prog) return false;
+    try {
+        for (const auto& f : prog->functions) {
+            if (f.qualifier.empty() || !f.body || f.name != entry) continue;
+            air::AirModule mod;
+            Compiler c(*prog, mod, opts.constants);
+            if (c.argument_buffer(f, buffer_index, out)) return true;
+        }
+    } catch (const CompileError& e) {
+        err = loc_str(e.loc) + ": " + e.msg;
+        return false;
+    }
+    err = "no argument buffer at this buffer index";
+    return false;
+}
+
+bool compile_msl_function_to_spirv(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv, std::string& err) {
+    std::string source, entry;
+    MslOptions opts;
+    MetallibFunction inner;
+    std::vector<FunctionConstantValue> constants;
+    const bool specialized = split_specialized_function(fn, &constants, &inner);
+    const MetallibFunction& packed = specialized ? inner : fn;
     air::AirModule mod;
     MetallibFunction compiled;
-    if (!compile_msl_to_air(source, entry, opts, mod, compiled, err)) return false;
+    if (take_checked(content_key(packed.bitcode.data(), packed.bitcode.size()), constants, mod)) {
+        compiled.name = fn.name;
+        compiled.stage = fn.stage;
+    } else {
+        if (!unpack_msl_function(packed, source, entry, opts)) {
+            err = "packed MSL function is damaged";
+            return false;
+        }
+        opts.constants = std::move(constants);
+        if (!compile_msl_to_air(source, entry, opts, mod, compiled, err)) return false;
+    }
     compiled.hash = fn.hash;
     if (!lower_air_module_to_spirv(compiled, mod, out_spirv, err)) {
         err = "AIR lowering: " + err;

@@ -6,6 +6,8 @@
 #include "constexpr_sampler.hpp"
 #include "draw_trail.hpp"
 #include "indexed_draw_split.hpp"
+#include "metal_runtime_msl_entries.hpp"
+#include "metal_runtime_msl_known.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"

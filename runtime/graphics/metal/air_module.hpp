@@ -264,6 +264,10 @@ struct AirModule {
 // the module-level types and values get the same ids either way.
 bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& out_error, uint32_t body_fn = ~0u);
 
+// The same without the function's code: types, module-level values, metadata, parameters and outputs. Most of a module is
+// its code, and what a game asks about a function (its arguments, attributes, group size) is not in it.
+bool decode_air_declarations(const MetallibFunction& fn, AirModule& mod, std::string& out_error);
+
 // Alignment, alloc size (the stride of a GEP index) and struct field offset of an AIR type, in bytes.
 uint64_t air_type_align(const AirModule& mod, uint32_t tid, int depth = 0);
 uint64_t air_type_byte_size(const AirModule& mod, uint32_t tid, int depth = 0);

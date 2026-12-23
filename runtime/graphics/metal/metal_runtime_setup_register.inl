@@ -71,6 +71,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     if (g_vk && !g_debug_opts.pipeline_cache_path.empty()) {
         open_pipeline_cache();
         open_function_index();
+        open_known_sources();
         if (g_perf_diag && g_vk->supports_executable_stats()) load_hot_pipelines();
     }
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
@@ -1584,6 +1585,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (f->meta.stage == ShaderStage::Vertex) return 1;
         if (f->meta.stage == ShaderStage::Fragment) return 2;
         if (f->meta.stage == ShaderStage::Compute) return 3;
+        if (f->meta.stage == ShaderStage::Mesh) return 7;
+        if (f->meta.stage == ShaderStage::Object) return 8;
         return 1;
     }));
     // -vertexAttributes (vertex functions; nil for the others, as Metal answers): one MTLVertexAttribute per

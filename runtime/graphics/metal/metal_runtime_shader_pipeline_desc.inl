@@ -531,6 +531,7 @@ void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name
     }
     for (const auto& f : lib->parsed.functions) {
         if (f.name == target || only_one) {
+            note_function_taken(lib, f);
             MetallibFunction tmp;
             auto* fn_obj = make_function_object(function_with_bitcode(lib, f, tmp));
             if (!fn_obj) return nullptr;
@@ -639,6 +640,7 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
     const std::string target(name_c);
     for (const auto& lib_f : lib->parsed.functions) {
         if (lib_f.name != target && lib->parsed.functions.size() != 1) continue;
+        note_function_taken(lib, lib_f);
         MetallibFunction tmp;
         const MetallibFunction& f = function_with_bitcode(lib, lib_f, tmp);
         MetallibFunction spec;

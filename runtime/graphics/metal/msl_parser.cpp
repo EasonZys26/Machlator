@@ -3,6 +3,7 @@
 #include "msl_parser.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
 #include <set>
 #include <string>
@@ -62,7 +63,7 @@ bool is_qualifier(const std::string& s) {
 
 class Parser {
 public:
-    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_metal_array_decls(lower_angle_texture_envs(lower_angle_trait_templates(strip_gnu_attributes(t))))), prog_(p) {}
+    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_metal_array_decls(lower_angle_texture_envs(lower_angle_trait_templates(expand_typedefs(strip_gnu_attributes(t)))))), prog_(p) {}
 
     // ANGLE's Metal back end (libGLESv2.dylib of SDL / cocos2d-x games) passes every GLSL sampler around as an
     // ANGLE_TextureEnv<T> { thread T *texture; thread metal::sampler *sampler; }, gathered in a struct
@@ -278,6 +279,58 @@ public:
         return out;
     }
 
+    // `typedef ushort name;` / `using name = ushort;` at file scope: the name is replaced by the type from there on.
+    // Pointer, array and function types stay as they are (and are refused later).
+    static std::vector<Token> expand_typedefs(const std::vector<Token>& in) {
+        const auto punct = [&](size_t i, const char* p) { return i < in.size() && in[i].kind == Token::Punct && in[i].text == p; };
+        std::map<std::string, std::vector<Token>> names;
+        std::vector<Token> out;
+        out.reserve(in.size());
+        int depth = 0;
+        for (size_t i = 0; i < in.size(); ++i) {
+            const Token& t = in[i];
+            if (punct(i, "{")) ++depth;
+            if (punct(i, "}")) --depth;
+            const bool td = depth == 0 && t.kind == Token::Ident && t.text == "typedef";
+            const bool us = depth == 0 && t.kind == Token::Ident && t.text == "using" && i + 2 < in.size() &&
+                            in[i + 1].kind == Token::Ident && punct(i + 2, "=") &&
+                            (i == 0 || !punct(i - 1, ">"));  // not an alias template
+            if (td || us) {
+                size_t end = i;
+                bool plain = true;
+                while (end < in.size() && !punct(end, ";")) ++end;
+                const size_t from = td ? i + 1 : i + 3, to = td ? end - 1 : end;
+                for (size_t k = from; k < to && plain; ++k) {
+                    plain = in[k].kind == Token::Ident || in[k].kind == Token::IntLit || punct(k, "<") || punct(k, ">") ||
+                            punct(k, ",") || punct(k, "::");
+                }
+                const size_t name = td ? end - 1 : i + 1;
+                if (end < in.size() && to > from && plain && in[from].kind == Token::Ident && in[from].text != "struct" &&
+                    in[from].text != "enum" && in[from].text != "union" && in[name].kind == Token::Ident) {
+                    std::vector<Token> type;
+                    for (size_t k = from; k < to; ++k) {
+                        const auto known = in[k].kind == Token::Ident ? names.find(in[k].text) : names.end();
+                        if (known == names.end()) type.push_back(in[k]);
+                        else type.insert(type.end(), known->second.begin(), known->second.end());
+                    }
+                    names[in[name].text] = std::move(type);
+                    i = end;
+                    continue;
+                }
+            }
+            const auto known = t.kind == Token::Ident && !names.empty() ? names.find(t.text) : names.end();
+            if (known == names.end() || (i > 0 && (punct(i - 1, ".") || punct(i - 1, "->")))) {
+                out.push_back(t);
+                continue;
+            }
+            for (Token r : known->second) {
+                r.loc = t.loc;
+                out.push_back(std::move(r));
+            }
+        }
+        return out;
+    }
+
     // ANGLE's program prelude builds some GLSL built-ins that also take scalars (sign, length, distance, dot,
     // normalize, ...) from C++ type traits: `ANGLE_enable_if`, `ANGLE_is_scalar`, `ANGLE_scalar_of_t`, and
     // `ANGLE_foo_impl<T>` structs whose static `exec` the helper `ANGLE_foo(T x)` calls. The compiler does not
@@ -483,11 +536,27 @@ public:
                 const SrcLoc tl = cur().loc;
                 next();
                 expect("<");
+                if (accept(">")) {
+                    // `template<> bool f(bool x) { ... }`: f for these types. A function of its own among those of the
+                    // name: one that takes the arguments' types exactly is preferred to a template.
+                    const size_t before = prog_.functions.size();
+                    if (!is_ident("struct")) parse_global();
+                    if (prog_.functions.size() != before + 1) throw ParseError{tl, "template<> must declare a helper function"};
+                    continue;
+                }
                 std::vector<std::string> tparams, vparams, aparams;
+                std::vector<std::pair<std::string, bool>> order;
+                std::string pack;
                 for (;;) {
+                    if (!pack.empty()) error("a template parameter pack must be the last parameter");
                     if (is_ident("typename") || is_ident("class")) {
                         next();
-                        tparams.push_back(ident());
+                        if (accept("...")) {
+                            pack = ident();
+                        } else {
+                            tparams.push_back(ident());
+                            order.push_back({tparams.back(), true});
+                        }
                     } else if (is_ident("access") && peek(1).kind == Token::Ident) {
                         next();  // `template<typename T, access a> struct ...`: struct templates only
                         aparams.push_back(ident());
@@ -495,6 +564,7 @@ public:
                                is_ident("uchar") || is_ident("char")) {
                         next();  // `template <int N>`: an integer parameter
                         vparams.push_back(ident());
+                        order.push_back({vparams.back(), false});
                     } else {
                         error("only type and integer template parameters are supported");
                     }
@@ -502,18 +572,27 @@ public:
                 }
                 expect(">");
                 if (is_ident("struct")) {
-                    if (!vparams.empty()) error("integer parameters of a struct template are not supported");
-                    parse_texture_wrapper(tl, tparams, aparams);
+                    if (!pack.empty()) error("a parameter pack of a struct template is not supported");
+                    if (vparams.empty() && has_constructor()) {
+                        parse_texture_wrapper(tl, tparams, aparams);
+                    } else {
+                        if (!aparams.empty()) error("access parameters are supported for texture wrappers only");
+                        parse_struct(order);
+                    }
                     continue;
                 }
                 if (!aparams.empty()) throw ParseError{tl, "access template parameters are supported for structs only"};
-                for (const auto& n : tparams) struct_names_.insert(n);
+                std::vector<std::string> type_names = tparams;
+                if (!pack.empty()) type_names.push_back(pack);
+                for (const auto& n : type_names) struct_names_.insert(n);
                 const size_t nfn = prog_.functions.size();
                 parse_global();
-                for (const auto& n : tparams) struct_names_.erase(n);
+                for (const auto& n : type_names) struct_names_.erase(n);
                 if (prog_.functions.size() != nfn + 1 || !prog_.functions.back().qualifier.empty()) {
                     throw ParseError{tl, "a template must declare a helper function"};
                 }
+                template_fns_.insert(prog_.functions.back().name);
+                prog_.functions.back().torder = std::move(order);
                 prog_.functions.back().tparams = std::move(tparams);
                 prog_.functions.back().vparams = std::move(vparams);
                 continue;
@@ -527,10 +606,17 @@ public:
     }
 
 private:
-    const std::vector<Token> toks_;  // own copy: the constructor filters the stream (ANGLE environments, attributes)
+    std::vector<Token> toks_;  // own copy: the constructor filters the stream (ANGLE environments, attributes)
     Program& prog_;
     size_t pos_ = 0;
+    unsigned nesting_ = 0;
+    struct Nested {  // one level of statement(), assignment() or unary()
+        Parser& p;
+        explicit Nested(Parser& parser) : p(parser) { p.check_nesting(++p.nesting_); }
+        ~Nested() { --p.nesting_; }
+    };
     std::set<std::string> struct_names_;
+    std::set<std::string> template_fns_;  // function templates so far: `f<T>(x)` names their parameters
     std::set<std::string> namespaces_;  // the source's own namespaces (their prefix is dropped)
     int namespace_depth_ = 0;
 
@@ -562,6 +648,7 @@ private:
         return false;
     }
     [[noreturn]] void error(const std::string& m) const { throw ParseError{cur().loc, m}; }
+    void check_nesting(unsigned n) const { if (n > kMaxNesting) error("nested too deeply"); }
     void expect(const char* p) {
         if (!accept(p)) {
             error(std::string("expected '") + p + "', found '" + (at_end() ? std::string("end of file") : cur().text) +
@@ -577,6 +664,30 @@ private:
         std::string s = cur().text;
         next();
         return s;
+    }
+
+    // The struct at the cursor (`struct S { ... }`) declares a constructor `S(`.
+    bool has_constructor() const {
+        const std::string& name = peek(1).text;
+        int depth = 0;
+        for (size_t k = pos_ + 2; k + 1 < toks_.size(); ++k) {
+            const Token& t = toks_[k];
+            if (t.kind == Token::Punct && t.text == "{") ++depth;
+            if (t.kind == Token::Punct && t.text == "}" && --depth <= 0) return false;
+            if (depth == 1 && t.kind == Token::Ident && t.text == name && toks_[k + 1].kind == Token::Punct &&
+                toks_[k + 1].text == "(") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // `>>` at the cursor closes two template argument lists: two tokens from here on.
+    void split_shift_right() {
+        toks_[pos_].text = ">";
+        Token second = toks_[pos_];
+        ++second.loc.col;
+        toks_.insert(toks_.begin() + static_cast<std::ptrdiff_t>(pos_) + 1, std::move(second));
     }
 
     bool is_type_name(const std::string& n) const { return is_builtin_type_name(n) || struct_names_.count(n) != 0; }
@@ -632,11 +743,11 @@ private:
             std::string arg;
             for (;;) {
                 if (at_end()) error("unterminated template argument list");
-                if (depth == 0 && (is(",") || is(">") || is(">>"))) {
+                if (is(">>")) split_shift_right();
+                if (depth == 0 && (is(",") || is(">"))) {
                     t.targs.push_back(arg);
                     arg.clear();
                     if (accept(",")) continue;
-                    if (is(">>")) error("'>>' closing a template argument list is not supported");
                     next();
                     break;
                 }
@@ -696,17 +807,53 @@ private:
         return out;
     }
 
-    void parse_struct() {
+    // `T& operator[](size_t pos) const { return member[pos]; }` in one address space or another, the cursor at
+    // `operator`: which member it indexes. Another operator or another body is an error.
+    std::string index_operator() {
+        const SrcLoc l = cur().loc;
+        next();
+        if (!is("[")) error("only operator[] is supported in a struct");
+        next();
+        expect("]");
+        expect("(");
+        parse_type();
+        const std::string pos = ident();
+        expect(")");
+        while (cur().kind == Token::Ident && is_qualifier(cur().text)) next();
+        expect("{");
+        expect_ident("return");
+        std::string member = ident();
+        expect("[");
+        const bool plain = ident() == pos;
+        expect("]");
+        expect(";");
+        expect("}");
+        if (!plain) throw ParseError{l, "operator[] must return one element of a member"};
+        return member;
+    }
+
+    void parse_struct(const std::vector<std::pair<std::string, bool>>& tmpl = {}) {
         StructDecl s;
         s.loc = cur().loc;
+        s.tmpl = tmpl;
         next();  // struct
         s.name = ident();
         struct_names_.insert(s.name);
         if (accept(";")) return;  // forward declaration
+        std::vector<std::string> added;
+        for (const auto& [n, is_type] : tmpl) {
+            if (is_type && struct_names_.insert(n).second) added.push_back(n);
+        }
         expect("{");
         while (!accept("}")) {
             if (at_end()) error("unterminated struct " + s.name);
             TypeRef t = parse_type();
+            if (is_ident("operator")) {
+                const std::string m = index_operator();
+                if (!s.index_member.empty() && s.index_member != m) error("two operators [] of different members");
+                s.index_member = m;
+                continue;
+            }
             for (;;) {
                 StructMember m;
                 m.loc = cur().loc;
@@ -731,6 +878,7 @@ private:
             expect(";");
         }
         expect(";");
+        for (const auto& n : added) struct_names_.erase(n);
         prog_.structs.push_back(std::move(s));
     }
 
@@ -892,7 +1040,9 @@ private:
                     Param p;
                     p.loc = cur().loc;
                     p.type = parse_type();
+                    p.is_pack = accept("...");
                     p.name = ident();
+                    if (p.is_pack && !is(")")) error("a parameter pack must be the last parameter");
                     // An array parameter is a pointer to its first element, as in C++: `constant float4 cb[2]`.
                     // Civilization VI 1.4.6's MSL puts the attribute between the name and the bound:
                     // `const constant float4 CB0_cb0 [[ buffer(0) ]] [2]` (C++ allows both places). The bound is
@@ -990,6 +1140,7 @@ private:
     }
 
     StmtP statement() {
+        const Nested level(*this);
         auto s = std::make_unique<Stmt>();
         s->loc = cur().loc;
         if (is("{")) return block();
@@ -1131,6 +1282,7 @@ private:
     }
 
     ExprP assignment() {
+        const Nested level(*this);
         ExprP lhs = ternary();
         static const char* const kOps[] = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="};
         for (const char* op : kOps) {
@@ -1178,9 +1330,10 @@ private:
 
     ExprP binary(int min_prec) {
         ExprP lhs = unary();
-        for (;;) {
+        for (unsigned chain = 1;; ++chain) {
             const int p = precedence(cur());
             if (p < min_prec) return lhs;
+            check_nesting(chain);
             auto e = make(Expr::Binary, cur().loc);
             e->name = cur().text;
             next();
@@ -1203,6 +1356,7 @@ private:
     }
 
     ExprP unary() {
+        const Nested level(*this);
         // "*" / "&": dereference and address-of (the compiler accepts them where it knows the shape: HLSLcc's VRR
         // decoder `rasterization_rate_map_decoder m(*(constant rasterization_rate_map_data*)(&buf.vrrData))`).
         static const char* const kOps[] = {"-", "+", "!", "~", "++", "--", "*", "&"};
@@ -1236,6 +1390,13 @@ private:
                 if (!is(")")) {
                     for (;;) {
                         c->kids.push_back(assignment());
+                        if (is("...")) {  // `f(x, a...)`
+                            auto pk = make(Expr::Pack, cur().loc);
+                            if (c->kids.back()->kind != Expr::Ident) error("only the name of a parameter pack can be expanded");
+                            next();
+                            pk->kids.push_back(std::move(c->kids.back()));
+                            c->kids.back() = std::move(pk);
+                        }
                         if (!accept(",")) break;
                     }
                 }
@@ -1255,8 +1416,15 @@ private:
                 c->name = ident();
                 c->kids.push_back(std::move(e));
                 e = std::move(c);
-            } else if (is("->")) {
-                error("'->' is not supported");
+            } else if (is("->")) {  // p->m is (*p).m
+                auto d = make(Expr::Unary, cur().loc);
+                d->name = "*";
+                d->kids.push_back(std::move(e));
+                auto c = make(Expr::Member, cur().loc);
+                next();
+                c->name = ident();
+                c->kids.push_back(std::move(d));
+                e = std::move(c);
             } else if (is("++") || is("--")) {
                 auto c = make(Expr::Postfix, cur().loc);
                 c->name = cur().text;
@@ -1275,6 +1443,7 @@ private:
             auto e = make(Expr::IntLit, t.loc);
             e->int_value = t.int_value;
             e->is_unsigned = t.is_unsigned;
+            e->is_long = t.is_long;
             next();
             return e;
         }
@@ -1320,6 +1489,25 @@ private:
                 e->cast_type = parse_type();
                 return e;
             }
+            if (peek_is(1, "<") && template_fns_.count(t.text)) {  // f<S, uint>(...): the callee keeps the arguments
+                auto e = make(Expr::Ident, t.loc);
+                e->name = t.text;
+                const bool fresh = struct_names_.insert(e->name).second;
+                e->cast_type = parse_type();
+                if (fresh) struct_names_.erase(e->name);
+                return e;
+            }
+            // `S{...}`, `S<float, 2>{...}`, `S<float, 2>({...})`: a temporary of a struct, written like `(S){...}`.
+            if ((struct_names_.count(t.text) && (peek_is(1, "{") || peek_is(1, "<"))) ||
+                (is_builtin_type_name(t.text) && peek_is(1, "{"))) {
+                auto e = make(Expr::Cast, t.loc);
+                e->cast_type = parse_type();
+                const bool paren = accept("(");
+                if (!is("{")) error("expected the { ... } of a " + e->cast_type.name);
+                e->kids.push_back(init_list());
+                if (paren) expect(")");
+                return e;
+            }
             if (t.text == "sizeof" || t.text == "this" || t.text == "new" || t.text == "delete") {
                 error("'" + t.text + "' is not supported");
             }
@@ -1337,6 +1525,15 @@ private:
             if (is("::")) {
                 e->kind = Expr::Scoped;
                 while (accept("::")) e->name += "::" + ident();
+                // precise::clamp(...) / fast::sin(...): the function itself (this compiler has one version of each).
+                for (const char* ns : {"precise::", "fast::"}) {
+                    const std::string p = ns;
+                    if (is("(") && e->name.rfind(p, 0) == 0 && e->name.find("::", p.size()) == std::string::npos) {
+                        e->kind = Expr::Ident;
+                        e->name = e->name.substr(p.size());
+                        break;
+                    }
+                }
             }
             return e;
         }
@@ -1361,15 +1558,27 @@ bool parse_program(const std::vector<Token>& toks, Program& out, std::string& er
         {"size_t", "ulong"},   {"ptrdiff_t", "long"}};
     std::vector<Token> canon;
     const std::vector<Token>* use = &toks;
-    for (size_t i = 0; i < toks.size(); ++i) {
-        if (toks[i].kind != Token::Ident) continue;
+    // simd_vote, what simd_ballot() returns, is an object around a 64-bit mask that is only made, passed on and cast to its
+    // simd_vote::vote_t (SPIRV-Cross's spvSubgroupBallot): both are spelt ulong. Its member functions are not known.
+    if (std::any_of(toks.begin(), toks.end(), [](const Token& t) { return t.kind == Token::Ident && t.text == "simd_vote"; })) {
+        for (size_t i = 0; i < toks.size(); ++i) {
+            canon.push_back(toks[i]);
+            if (toks[i].kind != Token::Ident || toks[i].text != "simd_vote") continue;
+            canon.back().text = "ulong";
+            if (i + 2 < toks.size() && toks[i + 1].text == "::" && toks[i + 2].text == "vote_t") i += 2;
+        }
+        use = &canon;
+    }
+    for (size_t i = 0; i < use->size(); ++i) {
+        if ((*use)[i].kind != Token::Ident) continue;
         for (const auto& [from, to] : kTypedefs) {
-            if (toks[i].text != from) continue;
+            if ((*use)[i].text != from) continue;
             if (use == &toks) {
                 canon = toks;
                 use = &canon;
             }
             canon[i].text = to;
+            break;
         }
     }
     try {

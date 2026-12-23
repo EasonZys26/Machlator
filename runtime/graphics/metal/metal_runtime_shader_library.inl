@@ -529,14 +529,49 @@ void log_shader_translation_stats() {
 
 // --- Libraries from MSL source (msl_to_air.hpp) ----------------------------------------------------------------------
 std::atomic<uint64_t> g_msl_libraries{0}, g_msl_functions{0}, g_msl_errors{0};
+std::atomic<uint64_t> g_msl_known_libraries{0}, g_msl_check_ns{0};
+msl::KnownAnswers g_known_sources;  // metal_runtime_msl_known.hpp
+msl::EntryHabit g_entry_habit;      // metal_runtime_msl_entries.hpp
+std::atomic<uint64_t> g_msl_put_off{0};
+
+// At the start, beside the function index: the folder is emptied when the compiler changes.
+void open_known_sources() {
+    const std::string path = (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() / "msl_sources.idx").string();
+    if (!g_known_sources.open(path)) {
+        MLR_LOGW(kTag, "Shader sources: %s cannot be opened (%s): each is compiled again at every start", path.c_str(),
+                 std::strerror(errno));
+    } else if (const size_t n = g_known_sources.size()) {
+        MLR_LOGI(kTag, "Shader sources: %zu answers known from earlier runs", n);
+    }
+}
+void keep_known_source(uint32_t kind, const msl::ContentKey& key, const std::string& answer) {
+    if (g_known_sources.add(kind, key, answer)) return;
+    static std::atomic<bool> s_said{false};
+    if (!s_said.exchange(true)) MLR_LOGW(kTag, "Shader sources: the file cannot be written (%s)", std::strerror(errno));
+}
+
+// msl::msl_argument_buffer_layout, from an earlier run when it was asked there.
+bool source_argument_buffer(const MetallibFunction& fn, uint32_t index, air::AirParamMeta& out, std::string& err) {
+    const msl::ContentKey key = msl::content_key(fn.bitcode.data(), fn.bitcode.size());
+    const uint32_t kind = msl::KnownAnswers::kArgumentBuffer + index;
+    std::string answer;
+    if (g_known_sources.find(kind, key, answer) && msl::decode_param(answer, out)) return true;
+    if (!msl::msl_argument_buffer_layout(fn, index, out, err)) return false;
+    keep_known_source(kind, key, msl::encode_param(out));
+    return true;
+}
 
 void log_msl_stats() {
     const uint64_t libs = g_msl_libraries.load(std::memory_order_relaxed);
     const uint64_t errs = g_msl_errors.load(std::memory_order_relaxed);
     if (libs == 0 && errs == 0) return;
-    MLR_LOGI(kTag, "MSL: %llu libraries compiled, %llu functions, %llu errors", static_cast<unsigned long long>(libs),
+    const uint64_t known = g_msl_known_libraries.load(std::memory_order_relaxed);
+    MLR_LOGI(kTag, "MSL: %llu libraries compiled in %.0f ms, %llu known from earlier runs, %llu functions, %llu of them made of "
+             "what the library's compile gave, %llu left until the game asks for them, %llu errors", static_cast<unsigned long long>(libs - known),
+             static_cast<double>(g_msl_check_ns.load(std::memory_order_relaxed)) * 1e-6, static_cast<unsigned long long>(known),
              static_cast<unsigned long long>(g_msl_functions.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(errs));
+             static_cast<unsigned long long>(msl::checked_functions_used()),
+             static_cast<unsigned long long>(g_msl_put_off.load(std::memory_order_relaxed)), static_cast<unsigned long long>(errs));
 }
 
 // MTLCompileOptions.preprocessorMacros (an NSDictionary of NSString -> NSString / NSNumber) -> defines.
@@ -638,13 +673,44 @@ uint8_t mtl_data_type_of_msl(const std::string& type_name) {
     return 0;
 }
 
-// A library made from MSL source: every entry point is compiled once here (an error gives nil and an NSError, as
-// Metal does), and the library keeps one packed function per entry point (msl::make_msl_function), compiled to SPIR-V
-// by newFunctionWithName: through the shader disk cache.
+// Notes the functions of a library made from source, for note_function_taken.
+void note_source_entries(MlrMTLLibrary* lib) {
+    if (lib->parsed.functions.size() < 2) return;
+    for (const MetallibFunction& f : lib->parsed.functions) lib->source_entries.push_back(f.name);
+}
+void note_function_taken(MlrMTLLibrary* lib, const MetallibFunction& f) {
+    if (lib->source_entries.empty()) return;
+    g_entry_habit.take(lib->source_entries, static_cast<size_t>(&f - lib->parsed.functions.data()), lib->entries_taken);
+}
+
+// A library made from MSL source: its entry points are compiled once here (an error gives nil and an NSError, as
+// Metal does) except those the game hardly ever takes (g_entry_habit), and the library keeps one packed function per entry point (msl::make_msl_function), compiled to SPIR-V
+// by newFunctionWithName: through the shader disk cache. A source an earlier run compiled is not compiled here again
+// (g_known_sources), and what the compile gave serves the function when it is made soon (msl::keep_checked_function).
 MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** error) {
     const std::string source(src);
     msl::MslOptions opts;
     msl_defines_from_options(options, opts);
+    const msl::ContentKey key = msl::source_key(source, opts);
+    if (std::string answer; !shader_audit_enabled() && g_known_sources.find(msl::KnownAnswers::kLibrary, key, answer)) {
+        std::vector<msl::KnownFunction> functions;
+        if (msl::decode_functions(answer, functions) && !functions.empty()) {
+            auto* lib = alloc_mtl_library();
+            for (msl::KnownFunction& f : functions) {
+                MetallibFunction fn;
+                msl::make_msl_function(source, opts, f.entry, fn);
+                fn.stage_in_attrs = std::move(f.stage_in_attrs);
+                lib->parsed.functions.push_back(std::move(fn));
+            }
+            note_source_entries(lib);
+            g_msl_functions.fetch_add(functions.size(), std::memory_order_relaxed);
+            g_msl_known_libraries.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t n = g_msl_libraries.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((n & (n - 1)) == 0) log_msl_stats();
+            return lib;
+        }
+    }
+    const int64_t t0 = steady_now_ns();
     std::vector<msl::MslEntryPoint> entries;
     std::string err;
     std::string failed_entry;
@@ -657,10 +723,24 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         err = "1:1: the source has no vertex / fragment / kernel function";
     }
     std::vector<std::vector<StageInAttr>> stage_in_attrs(entries.size());
+    std::vector<MetallibFunction> functions(entries.size());
+    std::vector<bool> compile_now(entries.size(), true);
+    // A post-tessellation function's compile gives its stage_in_attrs, which the game may ask for before the function.
+    if (ok && entries.size() > 1 && !shader_audit_enabled() && source.find("patch_control_point") == std::string::npos) {
+        std::vector<std::string> names;
+        for (const msl::MslEntryPoint& e : entries) names.push_back(e.name);
+        compile_now = g_entry_habit.now(names);
+    }
     for (size_t i = 0; ok && i < entries.size(); ++i) {
+        if (!compile_now[i]) {
+            msl::make_msl_function(source, opts, entries[i], functions[i]);
+            g_msl_put_off.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
         air::AirModule mod;
         MetallibFunction tmp;
-        if (!msl::compile_msl_to_air(source, entries[i].name, opts, mod, tmp, err)) {
+        std::vector<msl::FunctionConstantName> constants_read;
+        if (!msl::compile_msl_to_air(source, entries[i].name, opts, mod, tmp, err, &constants_read)) {
             ok = false;
             failed_entry = entries[i].name;
         }
@@ -677,7 +757,12 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
             }
             stage_in_attrs[i].push_back(a);
         }
+        if (ok) {
+            msl::make_msl_function(source, opts, entries[i], functions[i]);
+            msl::keep_checked_function(functions[i], std::move(mod), std::move(constants_read));
+        }
     }
+    g_msl_check_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
     if (!ok) {
         const uint64_t n = g_msl_errors.fetch_add(1, std::memory_order_relaxed) + 1;
         // Besides the first 32 and powers of two: every error message not seen before (without its "line:col: "),
@@ -722,12 +807,14 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         }
         return lib;
     }
+    std::vector<msl::KnownFunction> known;
     for (size_t i = 0; i < entries.size(); ++i) {
-        MetallibFunction fn;
-        msl::make_msl_function(source, opts, entries[i], fn);
-        fn.stage_in_attrs = std::move(stage_in_attrs[i]);
-        lib->parsed.functions.push_back(std::move(fn));
+        known.push_back({entries[i], stage_in_attrs[i]});
+        functions[i].stage_in_attrs = std::move(stage_in_attrs[i]);
+        lib->parsed.functions.push_back(std::move(functions[i]));
     }
+    note_source_entries(lib);
+    keep_known_source(msl::KnownAnswers::kLibrary, key, msl::encode_functions(known));
     g_msl_functions.fetch_add(entries.size(), std::memory_order_relaxed);
     const uint64_t n = g_msl_libraries.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4) {

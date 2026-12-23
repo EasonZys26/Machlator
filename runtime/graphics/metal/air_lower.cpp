@@ -75,6 +75,7 @@ void AirLowering::give_memory() {
 
 bool AirLowering::run() {
     if (!begin()) return false;
+    plan_matrices();
     declare_types();
     declare_stage_interface();
     declare_globals();
@@ -85,6 +86,7 @@ bool AirLowering::run() {
     emit_clip_emulation_test();
     bind_parameters();
     setup_grid_clip();
+    setup_matrix_lane();
     if (!plan_control_flow()) return false;
     setup_local_pointers();
     plan_local_phis();
@@ -114,6 +116,7 @@ uint32_t AirLowering::map_type(uint32_t tid) {
         case AirType::Pointer: return t_u64;
         case AirType::Vector: {
             uint32_t et = t.elems.empty() ? t_f32 : map_type(t.elems[0]);
+            if (mat_used && t.count == 64 && is_matrix_type(tid)) return matrix_type(et);
             return spv.type_vector(et, std::max(2u, t.count));
         }
         case AirType::Array: {
@@ -242,6 +245,9 @@ uint32_t AirLowering::get_val(uint32_t vid) {
         if (v.is_undef) {
             v.spv_id = spv.const_undef(st);
         } else if (v.is_null) {
+            v.spv_id = spv.const_null(st);
+        } else if (mat_used && is_matrix_type(v.type_id)) {
+            if (order_err.empty()) order_err = "SIMD-group matrix constant";
             v.spv_id = spv.const_null(st);
         } else if (v.type_id < mod.types.size()) {
             const auto& at = mod.types[v.type_id];

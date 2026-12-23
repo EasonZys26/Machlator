@@ -613,6 +613,8 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
              fn_name.c_str(), stores.size(), elem_stores, mod.global_init_alias.size(), skipped_stores);
 }
 
+constexpr uint32_t kNoBody = ~0u - 1;  // decode_air_module's body_fn for decode_air_declarations
+
 }  // namespace
 
 bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::string& out_error, uint32_t body_fn) {
@@ -690,12 +692,29 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                     const uint32_t this_fn =
                         func_blocks_seen < defined_fns.size() ? defined_fns[func_blocks_seen] : ~0u;
                     ++func_blocks_seen;
-                    if (body_fn != ~0u && this_fn != body_fn) {
+                    if (body_fn == kNoBody && !static_init_fns.count(this_fn)) {
+                        // The first of them is the entry function's, as below.
+                        for (; !entry_func_decoded && cur_fn_idx < mod.values.size(); ++cur_fn_idx) {
+                            const AirValue& v = mod.values[cur_fn_idx];
+                            if (v.kind != AirValue::Global || v.type_id >= mod.types.size() ||
+                                mod.types[v.type_id].kind != AirType::Function || v.init_id != 0) {
+                                continue;
+                            }
+                            mod.entry_fn_val_idx = cur_fn_idx;
+                            mod.first_local_value = static_cast<uint32_t>(mod.values.size());
+                            break;
+                        }
+                        entry_func_decoded = true;
+                        *ev.skip_block = true;
+                        block_stack.pop_back();
+                        return;
+                    }
+                    if (body_fn != ~0u && body_fn != kNoBody && this_fn != body_fn) {
                         skip_func = true;
                         in_func = false;
                         return;
                     }
-                    if (body_fn != ~0u) cur_fn_idx = body_fn;
+                    if (body_fn != ~0u && body_fn != kNoBody) cur_fn_idx = body_fn;
                     in_func = !entry_func_decoded;
                     if (this_fn != ~0u && static_init_fns.count(this_fn)) {
                         if (entry_func_decoded) {
@@ -1659,7 +1678,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                  "the globals it sets keep their declared initializers", fn.name.c_str());
     }
 
-    // Parse AIR metadata (!air.vertex / !air.fragment / !air.kernel)
+    // Parse AIR metadata (!air.vertex / !air.fragment / !air.kernel / !air.mesh / !air.object)
     auto get_md_str = [&](uint32_t one_based_id) -> const std::string& {
         static const std::string empty;
         if (one_based_id == 0 || one_based_id > mod.md_nodes.size()) return empty;
@@ -1667,7 +1686,9 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
     };
     const char* stage_md_name =
         (mod.stage == ShaderStage::Vertex) ? "air.vertex" :
-        (mod.stage == ShaderStage::Fragment) ? "air.fragment" : "air.kernel";
+        (mod.stage == ShaderStage::Fragment) ? "air.fragment" :
+        (mod.stage == ShaderStage::Mesh) ? "air.mesh" :
+        (mod.stage == ShaderStage::Object) ? "air.object" : "air.kernel";
     auto mit = mod.named_md.find(stage_md_name);
     if (mit != mod.named_md.end() && !mit->second.empty()) {
         uint32_t root_idx = mit->second[0];  // NAMED_NODE stores 0-based metadata node indices
@@ -1814,7 +1835,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         "air.threadgroup_position_in_grid", "air.thread_index_in_threadgroup",
                         "air.threads_per_threadgroup", "air.threadgroups_per_grid", "air.threads_per_grid",
                         "air.thread_index_in_simdgroup", "air.simdgroup_index_in_threadgroup",
-                        "air.thread_index_in_quadgroup", "air.threads_per_simdgroup",
+                        "air.thread_index_in_quadgroup", "air.threads_per_simdgroup", "air.simdgroups_per_threadgroup",
                         // [[attribute(n)]] stage-in (location_index = n; Metal Shader Converter starts at 11)
                         // and [[front_facing]]: read as 0 until 0.1.15 -- every stage-in vertex position was 0.
                         "air.vertex_input", "air.front_facing",
@@ -1829,7 +1850,9 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         "air.patch_control_point_input", "air.position_in_patch", "air.patch_id", "air.stage_in",
                         // Fragment [[sample_mask]] input (SV_Coverage; Control's materialPS, 133 shaders in the
                         // 0.1.94 log): BuiltIn SampleMask since 0.1.96, read as 0 before (A/B legacy_sample_mask).
-                        "air.sample_mask_in"};
+                        "air.sample_mask_in",
+                        // Mesh and object functions: the mesh being written, the payload, the grid of mesh threadgroups.
+                        "air.mesh", "air.payload", "air.mesh_grid_properties"};
                     auto known = [](const std::string& s) {
                         for (const char* n : kKnownSemantics) {
                             if (s == n) return true;
@@ -1964,9 +1987,13 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
     return true;
 }
 
+bool decode_air_declarations(const MetallibFunction& fn, AirModule& mod, std::string& out_error) {
+    return decode_air_module(fn, mod, out_error, kNoBody);
+}
+
 bool air_argument_buffer_layout(const MetallibFunction& fn, uint32_t buffer_index, AirParamMeta& out, std::string& err) {
     AirModule mod;
-    if (!decode_air_module(fn, mod, err)) return false;
+    if (!decode_air_declarations(fn, mod, err)) return false;
     for (AirParamMeta& pm : mod.param_meta) {
         if (pm.semantic == "air.indirect_buffer" && pm.location_idx == buffer_index) {
             out = std::move(pm);
@@ -1981,7 +2008,7 @@ bool air_vertex_attributes(const MetallibFunction& fn, std::vector<AirVertexAttr
     out.clear();
     AirModule mod;
     std::string err;
-    if (!decode_air_module(fn, mod, err)) return false;
+    if (!decode_air_declarations(fn, mod, err)) return false;
     for (const AirParamMeta& pm : mod.param_meta) {
         if (pm.semantic == "air.vertex_input" && !pm.unused && pm.location_idx < 32) {
             out.push_back({pm.location_idx, pm.arg_name, pm.type_name});
@@ -1992,7 +2019,7 @@ bool air_vertex_attributes(const MetallibFunction& fn, std::vector<AirVertexAttr
 
 bool air_function_params(const MetallibFunction& fn, std::vector<AirParamMeta>& out, std::string& err) {
     AirModule mod;
-    if (!decode_air_module(fn, mod, err)) return false;
+    if (!decode_air_declarations(fn, mod, err)) return false;
     out = std::move(mod.param_meta);
     return true;
 }

@@ -448,9 +448,39 @@ std::string check_convergence(const std::vector<BlockTerm>& t, const std::vector
     return "";
 }
 
+// A long function: `count` ifs one after another, each with both arms. Every join is one level further down in the tree
+// of blocks, which took a level of recursion once and ran past the end of a small stack (the runner gives 1 MiB).
+std::string check_long_chain(uint32_t count) {
+    std::vector<BlockTerm> t(3 * count + 1);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t h = 3 * i;
+        t[h].kind = TermKind::CondBr;
+        t[h].succ = {h + 1, h + 2};
+        for (uint32_t arm = 1; arm <= 2; ++arm) {
+            t[h + arm].kind = TermKind::Br;
+            t[h + arm].succ = {h + 3};
+        }
+    }
+    t.back().kind = TermKind::Ret;
+    std::vector<PlanItem> plan;
+    PlanStats st;
+    std::string err;
+    if (!build_structured_plan(t, plan, st, err)) return "plan failed: " + err;
+    uint32_t next = 0;
+    for (const PlanItem& it : plan) {
+        if (it.op == Op::Code && it.a != next++) return "block " + std::to_string(it.a) + " out of its order";
+    }
+    if (next != t.size() || st.merges != count) return "not every block or join is in the plan";
+    return "";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (const std::string e = check_long_chain(5000); !e.empty()) {
+        std::printf("cfg_struct_test: a long function: %s\n", e.c_str());
+        return 1;
+    }
     const uint32_t iters = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 20000;
     std::mt19937 rng(12345);
     uint32_t planned = 0, irreducible = 0, failed = 0, relocated = 0, merges = 0, sel_merges = 0;

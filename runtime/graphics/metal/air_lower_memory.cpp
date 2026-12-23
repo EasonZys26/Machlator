@@ -858,7 +858,7 @@ bool AirLowering::is_nonneg(uint32_t vid) {
             "air.thread_position_in_grid", "air.thread_position_in_threadgroup", "air.threadgroup_position_in_grid",
             "air.thread_index_in_threadgroup", "air.threads_per_threadgroup", "air.threadgroups_per_grid",
             "air.threads_per_grid", "air.thread_index_in_simdgroup", "air.simdgroup_index_in_threadgroup",
-            "air.thread_index_in_quadgroup", "air.threads_per_simdgroup", "air.vertex_id", "air.instance_id",
+            "air.thread_index_in_quadgroup", "air.threads_per_simdgroup", "air.simdgroups_per_threadgroup", "air.vertex_id", "air.instance_id",
             "air.base_vertex", "air.base_instance", "air.render_target_array_index", "air.viewport_array_index",
             "air.sample_id", "air.primitive_id"};
         for (size_t v = 0; v < n; ++v) {
@@ -1277,6 +1277,17 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
         mod.types[base_air].count > 0 && !mod.types[base_air].elems.empty() &&
         (mod.types[base_air].elems[0] == gi.explicit_type ||
          map_type(mod.types[base_air].elems[0]) == map_type(gi.explicit_type));
+    // A pointer to a scalar element of an array seen as a pointer to vectors of that scalar (`half` elements of a
+    // threadgroup array written four at a time through a `threadgroup half4*`): the first index steps over that many
+    // elements, a second one picks a component. The result is still a pointer to a scalar element.
+    uint32_t vec_step = 0;
+    if (!same_type && !array_view && gi.explicit_type < mod.types.size() &&
+        mod.types[gi.explicit_type].kind == AirType::Vector && !mod.types[gi.explicit_type].elems.empty() &&
+        gi.args.size() <= 3 && !base_wg_u32_elem && base_air < mod.types.size() &&
+        map_type(mod.types[gi.explicit_type].elems[0]) == base_spv_t) {
+        const uint32_t n = mod.types[gi.explicit_type].count;
+        vec_step = n == 3 ? 4 : n;  // a 3-component vector takes the room of four
+    }
     uint32_t fold = 0;  // u32 id added to the base's last array index (0 = none)
     bool fold_const = false;  // ... and its value, when the index is a constant
     uint64_t fold_n = 0;
@@ -1306,6 +1317,34 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
                 idx_types.push_back(t_u32);
                 gep_last_struct = UINT32_MAX;
                 continue;
+            }
+            if (vec_step != 0) {
+                const bool c1 = idx_av.kind == AirValue::Const && idx_av.ce_rec_code == 0;
+                uint32_t sum = 0;
+                if (c1) {
+                    fold_n = idx_av.u_val * vec_step;
+                } else {
+                    sum = spv.alloc_id();
+                    spv.emit_op(132 /* OpIMul */, {t_u32, sum, index_u32(iv, iv_t), spv.const_u32(vec_step)});
+                }
+                fold_const = c1;
+                if (gi.args.size() > 2) {
+                    const auto& cv = mod.values[gi.args[2]];
+                    if (cv.kind == AirValue::Const && cv.ce_rec_code == 0 && c1) {
+                        fold_n += cv.u_val;
+                    } else {
+                        const uint32_t ct = cv.spv_type ? cv.spv_type : map_type(cv.type_id);
+                        const uint32_t comp = index_u32(get_val(gi.args[2]), ct);
+                        const uint32_t with = spv.alloc_id();
+                        spv.emit_op(128 /* OpIAdd */, {t_u32, with, c1 ? spv.const_u32(static_cast<uint32_t>(fold_n)) : sum, comp});
+                        sum = with;
+                        fold_const = false;
+                    }
+                }
+                if (fold_const && fold_n == 0) fold_const = false;  // the element the base points at
+                else fold = fold_const ? spv.const_u32(static_cast<uint32_t>(fold_n)) : sum;
+                cur_air_t = base_air;
+                break;
             }
             if (zero) continue;  // same object (or a view the access chain already points at)
             if (!same_type) {
@@ -2092,6 +2131,28 @@ void AirLowering::lower_gep(const AirInst& inst) {
     }
 }
 
+// A <2 | 3 | 4 x T> access through a local pointer whose first scalar is an element of an array of T that holds at least
+// as many: `p` = the path of the first element, its last index clamped so that all of them are inside.
+bool AirLowering::local_vector_path(uint32_t pvi, uint32_t vec_air, LocalPtrPath& p) {
+    if (vec_air >= mod.types.size()) return false;
+    const AirType& v = mod.types[vec_air];
+    if (v.kind != AirType::Vector || v.count < 2 || v.count > 4 || v.elems.empty()) return false;
+    const uint32_t at = local_ptrs[pvi].elem_air_type;
+    if (at >= mod.types.size() || mod.types[at].kind != mod.types[v.elems[0]].kind) return false;  // the element itself
+    if (mod.types[at].kind == AirType::Int && mod.types[at].bits < 16) return false;  // bytes: split where they are used
+    uint32_t scalar_air = 0;
+    if (!local_scalar_path(pvi, p, scalar_air) || p.last_count < v.count ||
+        map_type(scalar_air) != map_type(v.elems[0]) || p.idxs.size() != local_paths[pvi].idxs.size()) {
+        return false;
+    }
+    const uint32_t first = spv.alloc_id();
+    spv.emit_op(12 /* OpExtInst */, {t_u32, first, glsl_ext, 38 /* UMin */,
+                                     index_u32(p.idxs.back(), p.idx_types.back()), spv.const_u32(p.last_count - v.count)});
+    p.idxs.back() = first;
+    p.idx_types.back() = t_u32;
+    return true;
+}
+
 void AirLowering::lower_load(const AirInst& inst) {
     if (inst.args.empty()) return;
     uint32_t pvi = inst.args[0];
@@ -2168,6 +2229,25 @@ void AirLowering::lower_load(const AirInst& inst) {
                 mod.values[inst.val_idx].spv_type = res_t;
                 return;
             }
+        }
+        if (LocalPtrPath vp; et != 0 && et != res_t && local_vector_path(pvi, inst.explicit_type, vp)) {
+            // Neighbouring array elements read as one vector.
+            const uint32_t n = mod.types[inst.explicit_type].count;
+            Words w{res_t, out_id};
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint32_t i = spv.alloc_id(), p = spv.alloc_id(), e = spv.alloc_id();
+                spv.emit_op(128 /* OpIAdd */, {t_u32, i, vp.idxs.back(), spv.const_u32(k)});
+                Words ops{spv.type_pointer(local_ptrs[pvi].storage, leaf_t), p, vp.root};
+                ops.insert(ops.end(), vp.idxs.begin(), vp.idxs.end());
+                ops.back() = i;
+                spv.emit_op(65 /* OpAccessChain */, ops);
+                spv.emit_op(61 /* OpLoad */, {leaf_t, e, p});
+                w.push_back(e);
+            }
+            spv.emit_op(80 /* OpCompositeConstruct */, w);
+            mod.values[inst.val_idx].spv_id = out_id;
+            mod.values[inst.val_idx].spv_type = res_t;
+            return;
         }
         if (et != 0 && et != res_t) {
             // Type-punned load (e.g. i32 from a float array element): load + bitcast.
@@ -2506,6 +2586,26 @@ void AirLowering::lower_store(const AirInst& inst) {
     if (local_ptrs.count(pvi)) {
         uint32_t dst_et = local_ptrs[pvi].elem_spv_type;
         uint32_t val_spv_t = mod.values[vvi].spv_type ? mod.values[vvi].spv_type : map_type(mod.values[vvi].type_id);
+        if (LocalPtrPath vp; dst_et != 0 && val_spv_t != dst_et && local_ptrs[pvi].storage == kSpvStorageWorkgroup &&
+                             local_vector_path(pvi, mod.values[vvi].type_id, vp)) {
+            // A vector written over neighbouring array elements.
+            const AirType& vt = mod.types[mod.values[vvi].type_id];
+            const uint32_t et = map_type(vt.elems[0]), n = vt.count;
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint32_t e = spv.alloc_id(), i = spv.alloc_id();
+                spv.emit_op(81 /* OpCompositeExtract */, {et, e, val_id, k});
+                spv.emit_op(128 /* OpIAdd */, {t_u32, i, vp.idxs.back(), spv.const_u32(k)});
+                std::vector<uint32_t> idxs = vp.idxs;
+                idxs.back() = i;
+                if (guarded_wg_store_path(pvi, vp.root, idxs, vp.idx_types, {}, et, e)) continue;
+                const uint32_t p = spv.alloc_id();
+                Words ops{spv.type_pointer(kSpvStorageWorkgroup, et), p, vp.root};
+                ops.insert(ops.end(), idxs.begin(), idxs.end());
+                spv.emit_op(65 /* OpAccessChain */, ops);
+                spv.emit_op(62 /* OpStore */, {p, e});
+            }
+            return;
+        }
         if (dst_et != 0 && val_spv_t != dst_et) {
             // Type-punned store into a local (e.g. uint4 into a float4 array element, half2 into
             // a uint): bitcast between scalar/vector types of the same total width.

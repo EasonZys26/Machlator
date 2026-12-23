@@ -24,6 +24,8 @@ TESTS = {
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],
+    "msl_entries": ["tests/test_metal_logic/msl_entries_test.cpp"],
+    "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
     "present_fit": ["tests/test_metal_logic/present_fit_test.cpp"],

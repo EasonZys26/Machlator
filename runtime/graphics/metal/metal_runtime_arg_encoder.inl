@@ -67,7 +67,11 @@ std::shared_ptr<const Layout> layout_of(MlrMTLFunction* fn, uint32_t index) {
     }
     air::AirParamMeta pm;
     std::string err;
-    if (!air::air_argument_buffer_layout(*src, index, pm, err)) {
+    // A function of a library made from source (possibly specialised) has no bitcode to decode: its compiler answers.
+    MetallibFunction plain;
+    const bool from_source = msl::is_msl_function(split_specialized_function(*src, nullptr, &plain) ? plain : *src);
+    if (!(from_source ? source_argument_buffer(*src, index, pm, err)
+                      : air::air_argument_buffer_layout(*src, index, pm, err))) {
         MLR_LOGW(kTag, "MTLArgumentEncoder for '%s' buffer %u: %s (nil returned)", fn->meta.name.c_str(), index,
                  err.c_str());
         return nullptr;
