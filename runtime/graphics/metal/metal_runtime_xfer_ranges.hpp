@@ -38,7 +38,7 @@ struct XferRanges {
     }
     void clear() { n_read = n_written = 0; }
 
-    uint32_t n_read, n_written;
+    uint32_t n_read = 0, n_written = 0;
     Range read[kMost], written[kMost];
 };
 
