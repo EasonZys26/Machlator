@@ -4089,7 +4089,15 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                                                       : 0u);
             }
         }));
-    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, uint64_t, uint64_t) {}));
+    // The size of a kernel's `threadgroup T* x [[threadgroup(n)]]`. Vulkan's threadgroup memory has the size the shader
+    // declares, so there is nothing to set; the size a game asks for is logged, as the only sign of such a kernel.
+    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, uint64_t bytes, uint64_t idx) {
+        static std::atomic<uint32_t> s_log{0};
+        if (bytes != 0 && s_log.load(std::memory_order_relaxed) < 8 && s_log.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "setThreadgroupMemoryLength: %llu bytes at index %llu (first 8 logged)",
+                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(idx));
+        }
+    }));
     // Recorded by the next dispatch; a serial encoder's dispatches have a barrier each anyway.
     objc::register_method(g_cls_compute_enc, "memoryBarrierWithScope:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t) {
         if (enc) enc->barrier_due = true;
