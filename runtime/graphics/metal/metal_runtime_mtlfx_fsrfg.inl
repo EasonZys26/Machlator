@@ -139,7 +139,7 @@ enum Res : uint8_t {
     kReconInterp, kGameX, kGameY, kFlowX, kFlowY, kDisocclusion, kPyramid, kPyrMip0, kDistortion = kPyrMip0 + kPyrMips,
     kPrevSrc, kCurSrc, kPresentSrc, kHudMask, kOutput, kFlowVector, kScdOut, kScdHist, kScdPrev, kScdTemp, kCounters,
     kOfIn0, kOfLevelIn = kOfIn0 + kLevels, kOfLevelPrevIn, kOfLevelWrite, kOfLevelPrev, kOfLevelRead, kOfLevelNext,
-    kCbFi, kCbPyramid, kCbOf, kLinearSampler, kResCount
+    kCbFi, kCbPyramid, kCbOf, kLinearSampler, kPointSampler, kResCount
 };
 struct Named {
     const char* name;
@@ -174,6 +174,7 @@ constexpr Named kFiNames[] = {
     {"r_optical_flow", kFlowVector}, {"r_optical_flow_scd", kScdOut},
     {"r_counters", kCounters}, {"rw_counters", kCounters},
     {"cbFI", kCbFi}, {"cbInpaintingPyramid", kCbPyramid}, {"s_LinearClamp", kLinearSampler},
+    {"s_PointClamp", kPointSampler},
 };
 // AMD's names (ffx_opticalflow_callbacks_glsl.h) and the bindings ffx_opticalflow.cpp gives them.
 constexpr Named kOfNames[] = {
@@ -187,7 +188,7 @@ constexpr Named kOfNames[] = {
     {"rw_optical_flow_next_level", kOfLevelNext},
     {"rw_optical_flow_scd_histogram", kScdHist}, {"rw_optical_flow_scd_previous_histogram", kScdPrev},
     {"rw_optical_flow_scd_temp", kScdTemp}, {"rw_optical_flow_scd_output", kScdOut},
-    {"cbOF", kCbOf},
+    {"cbOF", kCbOf}, {"s_PointClamp", kPointSampler},
 };
 
 // cbFI (std140) = AMD's FrameInterpolationConstants (ffx_frameinterpolation_private.h).
@@ -273,6 +274,7 @@ std::mutex g_pmtx;
 VkDevice g_dev = VK_NULL_HANDLE;
 bool g_ready = false, g_failed = false;
 VkSampler g_sampler = VK_NULL_HANDLE;  // AMD's s_LinearClamp
+VkSampler g_point_sampler = VK_NULL_HANDLE;  // s_PointClamp: the gathers of the changed passes
 VkDescriptorSetLayout g_dsl[kProgs]{};
 VkPipelineLayout g_layout[kProgs]{};
 VkPipeline g_pipe[kProgs]{};
@@ -350,6 +352,7 @@ bool ensure() {
         g_dev = dev;
         g_ready = g_failed = false;
         g_sampler = VK_NULL_HANDLE;
+        g_point_sampler = VK_NULL_HANDLE;
         g_pool = VK_NULL_HANDLE;
         g_dilate_std_depth = VK_NULL_HANDLE;
         g_ubo = {};
@@ -392,6 +395,8 @@ bool ensure() {
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.maxLod = VK_LOD_CLAMP_NONE;
     bool ok = vkCreateSampler(dev, &sci, nullptr, &g_sampler) == VK_SUCCESS;
+    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+    ok = ok && vkCreateSampler(dev, &sci, nullptr, &g_point_sampler) == VK_SUCCESS;
 
     uint32_t counts[kKinds]{};
     uint32_t total_sets = 0;
@@ -402,9 +407,10 @@ bool ensure() {
         if (n > 24) return false;
         for (uint32_t i = 0; i < n; ++i) {
             const Use& u = g_uses[p][i];
-            lb[i] = {u.binding, vk_type(u.kind), 1, VK_SHADER_STAGE_COMPUTE_BIT, u.kind == kSampler ? &g_sampler : nullptr};
+            lb[i] = {u.binding, vk_type(u.kind), 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                     u.kind != kSampler ? nullptr : (u.res == kPointSampler ? &g_point_sampler : &g_sampler)};
             // Images change every frame in a ring slot that an older command buffer may still use: update-after-bind
-            // (as the upscalers). The buffer descriptors are written once and the sampler is immutable.
+            // (as the upscalers). The buffer descriptors are written once and the samplers are immutable.
             const bool image = u.kind == kSampled || u.kind == kStorage;
             bf[i] = image ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0;
             counts[u.kind] += instances(p);
@@ -1139,8 +1145,6 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
     }
     const uint32_t pw = std::max(1u, dw / 2), ph = std::max(1u, dh / 2);
     while ((std::max(pw, ph) >> st->pyr_levels) != 0) ++st->pyr_levels;  // the full chain, as AMD's mipCount 0
-    // The optical-flow vector fields are AMD's "max render size" images but hold one entry per 8x8 block of the flow's input.
-    const uint32_t fw = std::max(rw, round16(st->of_w[0])), fh = std::max(rh, round16(st->of_h[0]));
     const VkImageUsageFlags copy = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     bool ok = make(st->src[0], dw, dh, src_fmt, "colour copy", 1, copy) &&
@@ -1148,8 +1152,9 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
               make(st->recon_interp, rw, rh, VK_FORMAT_R32_UINT, "interpolated depth") &&
               make(st->game_x, rw, rh, VK_FORMAT_R32_UINT, "game vector field x") &&
               make(st->game_y, rw, rh, VK_FORMAT_R32_UINT, "game vector field y") &&
-              make(st->flow_x, fw, fh, VK_FORMAT_R32_UINT, "optical flow vector field x") &&
-              make(st->flow_y, fw, fh, VK_FORMAT_R32_UINT, "optical flow vector field y") &&
+              // One entry per 8x8 block of the flow's input (AMD: images of the max render size, of which no pass uses more).
+              make(st->flow_x, st->of_w[0], st->of_h[0], VK_FORMAT_R32_UINT, "optical flow vector field x") &&
+              make(st->flow_y, st->of_w[0], st->of_h[0], VK_FORMAT_R32_UINT, "optical flow vector field y") &&
               make(st->disocclusion, rw, rh, VK_FORMAT_R8G8_UNORM, "disocclusion mask") &&
               make(st->pyramid, pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT, "inpainting pyramid", st->pyr_levels) &&
               make(st->distortion, 1, 1, VK_FORMAT_R8G8_UNORM, "default distortion field") &&

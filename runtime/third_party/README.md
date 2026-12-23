@@ -75,7 +75,12 @@ player downloads them on the launcher's Components page (`NpuFiles.kt`) or insta
   - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation.h` (2026-12-16): `SampleTextureBilinear` is one sample through the
     linear sampler instead of four texel reads;
   - `fsr3/gpu/opticalflow/ffx_opticalflow_callbacks_glsl.h` and `ffx_opticalflow_prepare_luma.h` (2026-12-16): when the
-    flow's size is below the frame's (the runtime's half-size motion search), the luma is the mean of 2x2 frame pixels.
+    flow's size is below the frame's (the runtime's half-size motion search), the luma is the mean of 2x2 frame pixels;
+  - (2026-12-24) the same frames to the last bit with fewer reads, writes and barriers: gathers through a sampler of ours
+    (`s_PointClamp`, both callback headers) in `ffx_frameinterpolation_reconstruct_dilated_velocity_and_previous_depth.h`,
+    `ffx_frameinterpolation_disocclusion_mask.h`, `ffx_frameinterpolation_common.h` and the block search;
+    `ffx_frameinterpolation_setup.h` and its pass clear only what a later pass reads; the block search
+    (`ffx_opticalflow_compute_optical_flow_v5.h`) shares one entry per block and needs 9 barriers a group instead of 20.
 
   The upscaler's changed files are `fsr3/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h` and, for the last three
   points, `ffx_fsr3upscaler_reproject.h`, `ffx_fsr3upscaler_upsample.h` and `ffx_fsr3upscaler_prepare_reactivity.h` with its
