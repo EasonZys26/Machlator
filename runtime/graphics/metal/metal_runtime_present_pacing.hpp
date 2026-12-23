@@ -59,7 +59,9 @@ public:
             k_ = std::max(1, static_cast<int>((x + kHold) / p));
         }
         vsync_ = vsync;
-        held_ = x < p * k_ - 0.15;
+        // A present a refresh leaves the display no refresh to spare: a frame that lies waiting once lies there for good,
+        // also with a game that needs just as long (a limit of 30 on a 60 Hz panel). Such a game counts as held too.
+        held_ = x < p * k_ + (k_ == 1 ? 0.15 : -0.15);
         return k_ * vsync;
     }
     // The presents of a game frame take longer than the game would: it waits for them (pair_slot).
@@ -107,11 +109,16 @@ inline int64_t pair_slot(int64_t ready, int64_t last, int64_t step, bool first, 
 
 // A held game starts its next frame later by the time its finished frames would otherwise lie waiting for their slots: the
 // picture is as even, and what the player does reaches the screen a frame sooner. The delay is learned from the waits.
+// A present waits a step at most, because the one before it went out just then. With a present a refresh the step is no
+// longer than `keep` (one refresh), so until 2026-12-23 a queue was never seen there: RE Village at 30 + 30 on a 60 Hz panel
+// (log 034901) had every present ready 16.5 ms early and sent 50 ms after its commit, against 29 to 38 without the
+// queue. So a wait of more than three quarters of the step counts as one.
 class HeldStart {
 public:
     // `wait`: how long the last game frame's first present waited for its slot. Returns how long to sleep now.
     int64_t delay(bool held, int64_t wait, int64_t step, int64_t keep) {
         if (!held) return delay_ = 0;
+        keep = std::min(keep, step * 3 / 4);
         delay_ = std::clamp<int64_t>(delay_ + (wait - keep) / 4, 0, 2 * step);
         return delay_;
     }

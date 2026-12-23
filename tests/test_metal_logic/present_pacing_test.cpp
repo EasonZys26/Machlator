@@ -30,6 +30,7 @@ struct Case {
 };
 struct Result {              // of the last five seconds
     double fps = 0, shown = 0, latency_ms = 0, even = 0;  // even: the share of pictures on screen for the usual time
+    double queued_ms = 0;                                  // from the present to the screen: the display's own queue
     int left_out = 0;
 };
 struct Item {
@@ -48,6 +49,8 @@ Result run(const Case& c, int images, double secs) {
     std::deque<int64_t> fifo, coming_back;
     bool on_screen = false;
     int64_t last_shown = 0;
+    double queued = 0;
+    int taken = 0;
     std::vector<int> refreshes;
     int free_images = images;
     // GPU
@@ -73,6 +76,7 @@ Result run(const Case& c, int images, double secs) {
         const Load& l = c.switch_s > 0 && t > static_cast<int64_t>(c.switch_s * 1000) * kMs ? c.then : c.from;
         const bool count = t > end - 5000 * kMs;
         if (t % vsync < kTick && !fifo.empty() && fifo.front() + 8 * kMs <= t) {
+            if (count) queued += static_cast<double>(t - fifo.front()) / kMs, ++taken;
             fifo.pop_front();
             if (on_screen) coming_back.push_back(t + vsync);
             on_screen = true;
@@ -116,7 +120,7 @@ Result run(const Case& c, int images, double secs) {
                 [[fallthrough]];
             case kSecondImage: {
                 const bool got = free_images > 0;
-                if (!got && t - t0 < static_cast<int64_t>(9.3 * kMs)) break;
+                if (!got && t - t0 < vsync + kMs) break;  // fg_present::plan waits this long for an image
                 if (got) --free_images;
                 else if (count) ++left;
                 blocked += t - t0;
@@ -172,6 +176,7 @@ Result run(const Case& c, int images, double secs) {
     r.fps = games / 5.0;
     r.shown = static_cast<double>(refreshes.size()) / 5.0;
     r.latency_ms = latency / std::max(1, presents);
+    r.queued_ms = queued / std::max(1, taken);
     r.left_out = left;
     int most = 0;
     for (int n = 1; n <= 8; ++n) most = std::max(most, static_cast<int>(std::count(refreshes.begin(), refreshes.end(), n)));
@@ -181,8 +186,8 @@ Result run(const Case& c, int images, double secs) {
 
 int g_failed = 0;
 void check(bool ok, const char* what, const Case& c, const Result& r) {
-    std::printf("%s %s: %s (game %.1f fps, shown %.1f a second, %.0f %% evenly, %.1f ms from commit to present, %d left out)\n",
-                ok ? "ok  " : "FAIL", c.name, what, r.fps, r.shown, r.even * 100, r.latency_ms, r.left_out);
+    std::printf("%s %s: %s (game %.1f fps, shown %.1f a second, %.0f %% evenly, %.1f ms from commit to present, %.1f to the screen, %d left out)\n",
+                ok ? "ok  " : "FAIL", c.name, what, r.fps, r.shown, r.even * 100, r.latency_ms, r.queued_ms, r.left_out);
     if (!ok) ++g_failed;
 }
 
@@ -231,6 +236,26 @@ int main() {
         const Case c{"limit 30 on a 60 Hz panel", {33.333, 10, 22}, {}, 0, 16.6};
         const Result r = run(c, kImages, 20);
         check(r.shown > 59 && r.even > 0.95 && r.left_out == 0, "every picture one refresh", c, r);
+    }
+    // A present a refresh: the display has no refresh to spare, so frames that once lay waiting did so for good (until
+    // 2026-12-23: 75 ms from commit to screen in the first two cases; RE Village, log 034901).
+    {
+        const Case c{"a 60 Hz panel, the game has 45, after a stop", {0, 5, 21}, {}, 0, 16.63, 3, 437};
+        const Result r = run(c, kImages, 20);
+        check(r.shown > 59 && r.even > 0.98 && r.left_out == 0, "every picture one refresh", c, r);
+        check(r.latency_ms + r.queued_ms < 65, "the queue of the stop goes away", c, r);
+    }
+    {
+        const Case c{"limit 30 on a 60 Hz panel, after a stop", {33.26, 5, 24}, {}, 0, 16.63, 3, 437};
+        const Result r = run(c, kImages, 20);
+        check(r.shown > 59 && r.even > 0.98 && r.left_out == 0, "every picture one refresh", c, r);
+        check(r.latency_ms + r.queued_ms < 65, "the queue of the stop goes away", c, r);
+    }
+    {
+        const Case c{"a 90 Hz panel, the game has 60, after a stop", {0, 5, 15}, {}, 0, 11.05, 2, 437};
+        const Result r = run(c, kImages, 20);
+        check(r.shown > 89 && r.even > 0.98 && r.left_out == 0, "every picture one refresh", c, r);
+        check(r.latency_ms + r.queued_ms < 46, "the queue of the stop goes away", c, r);  // was 50
     }
     {
         // Frames without a generated one do not stretch the period: it is measured on every game frame.
