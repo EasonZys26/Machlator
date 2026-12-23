@@ -147,11 +147,12 @@ class LiveSettings {
     /**
      * FSR 3.1's options (MachlatorJni.nativeSetFsr3Options, the in-game overlay): the upscaler's sharpening in percent of
      * AMD's scale; its history through the GPU's own cubic filter; the frame generator's motion search at half the frame's
-     * size.
+     * size; nine samples for each pixel instead of five (owner, 2026-12-23: five by default, nine is "quality").
      */
     var fsrSharpness = FSR_SHARPNESS_DEFAULT
     var fsrDeviceFilter = true
     var fsrHalfFlow = true
+    var fsrQuality = false
     /**
      * The game's own frame generation (its Frame Generation setting, "MetalFX"; 0.1.201): what makes the generated
      * frame (GAME_FG_CHOICES). Every generator interpolates: the frame lies between the previous and the real frame
@@ -305,6 +306,7 @@ class LiveSettings {
         p.setProperty(K_FSR_SHARPNESS, fsrSharpness.toString())
         p.setProperty(K_FSR_DEVICE_FILTER, fsrDeviceFilter.toString())
         p.setProperty(K_FSR_HALF_FLOW, fsrHalfFlow.toString())
+        p.setProperty(K_FSR_QUALITY, fsrQuality.toString())
         p.setProperty(K_GAME_FG_ENGINE, gameFgEngine.toString())
         p.setProperty(K_CPU_MASK, cpuMask.toString())
         p.setProperty(K_FPS_LIMIT, fpsLimit.toString())
@@ -486,6 +488,7 @@ class LiveSettings {
         private const val K_FSR_SHARPNESS = "fsr_sharpness"
         private const val K_FSR_DEVICE_FILTER = "fsr_device_filter"
         private const val K_FSR_HALF_FLOW = "fsr_half_flow"
+        private const val K_FSR_QUALITY = "fsr_quality"
         private const val K_GAME_FG_ENGINE = "game_fg_engine"
         private const val K_CPU_MASK = "cpu_mask"
         private const val K_FPS_LIMIT = "fps_limit"
@@ -640,6 +643,7 @@ class LiveSettings {
             s.fsrSharpness = (int(K_FSR_SHARPNESS, FSR_SHARPNESS_DEFAULT).coerceIn(0, 100) / 5) * 5
             s.fsrDeviceFilter = bool(K_FSR_DEVICE_FILTER, true)
             s.fsrHalfFlow = bool(K_FSR_HALF_FLOW, true)
+            s.fsrQuality = bool(K_FSR_QUALITY, false)
             s.gameFgEngine = int(K_GAME_FG_ENGINE, GAME_FG_AUTO).let { if (it in GAME_FG_CHOICES) it else GAME_FG_AUTO }
             // A mask that names every core, or none of this device's, means "no restriction".
             s.cpuMask = (p.getProperty(K_CPU_MASK)?.trim()?.toLongOrNull() ?: 0L) and allCoresMask()

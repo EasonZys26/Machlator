@@ -1441,9 +1441,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFsrUiFix(JNIEnv* /*env*/, jclass
 // FSR 3.1's options (gfx::metal::set_fsr3_options): before the game starts or while it runs.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetFsr3Options(JNIEnv* /*env*/, jclass /*clazz*/, jint sharpness_pct,
-                                                            jboolean device_filter, jboolean half_flow) {
+                                                            jboolean device_filter, jboolean half_flow,
+                                                            jboolean nine_samples) {
     machlator::gfx::metal::set_fsr3_options(static_cast<uint32_t>(std::max(0, static_cast<int>(sharpness_pct))),
                                             device_filter == JNI_TRUE, half_flow == JNI_TRUE);
+    machlator::gfx::metal::set_fsr3_nine_samples(nine_samples == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT jstring JNICALL

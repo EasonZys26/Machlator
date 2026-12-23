@@ -47,6 +47,7 @@
 {4, 11, kStorage, "rw_accumulation"},
 {4, 12, kUniform, "cbFSR3Upscaler"},
 {4, 14, kSampler, "s_LinearClamp"},
+{4, 15, kSampled, "r_input_motion_vectors"},
 {5, 0, kSampled, "r_input_exposure"},
 {5, 1, kSampled, "r_dilated_reactive_masks"},
 {5, 2, kSampled, "r_dilated_motion_vectors"},

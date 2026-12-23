@@ -519,6 +519,8 @@
     <string name="fsr_3_1_frame_generation_gets">FSR 3.1 frame generation gets the game\'s motion vectors but makes no frames: this is a Machlator fault, please send the log.</string>
     <string name="fsr_3_1_frame_generation_needs">FSR 3.1 frame generation needs the game\'s MetalFX upscaler: turn it on in the game\'s graphics settings. LSFG makes the frames meanwhile.</string>
     <string name="fsr_3_1_frame_generation_needs_2">FSR 3.1 frame generation needs the game\'s MetalFX upscaler: turn it on in the game\'s graphics settings. Until then no frames are added.</string>
+    <string name="fsr_3_1_mode">FSR 3.1 mode</string>
+    <string name="fsr_3_1_mode_about">Quality takes more samples for each pixel: fine detail flickers less, the GPU works a little more. The render resolution stays the same.</string>
     <string name="fsr_3_1_sharpness">FSR 3.1 sharpness</string>
     <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite is an upscaler for games that use MetalFX. With these files its neural network runs on the phone\'s NPU instead of the GPU; turn that on on the game\'s page, under Picture, or in the game. The files are Qualcomm\'s and are not part of the app. Several versions can be installed, one is in use. From a file: an archive with the QNN libraries (.tzst, .tar, .zip, .aar) for your chip\'s version of the NPU; take it only from a source you trust, its code runs inside the app.</string>
     <string name="fsr_4_lite_on_the_npu">FSR 4 Lite on the NPU: all messages of Qualcomm\'s library go to the log, not only its warnings. For when FSR 4 Lite does not start on the NPU.</string>
@@ -968,8 +970,8 @@
     <string name="mmb">MMB</string>
     <string name="more">More</string>
     <string name="more_changes">More changes: %1$d</string>
-    <string name="more_fps_slower_controls_the_picture">More FPS, slower controls: the picture comes one frame later (at 40 FPS 25 ms), and frame generation adds its own delay. For quick controls leave this off. While the NPU is not ready the GPU does the work.</string>
-    <string name="more_fps_slower_controls_the_picture_2">More FPS, slower controls: the picture comes one frame later. Off: FSR 4 Lite on the GPU, without that delay.</string>
+    <string name="more_fps_slower_controls_the_picture">More FPS: the network runs on the NPU beside the GPU. Its picture is ready one frame later and is moved to where the new frame has things; effects without motion of their own (smoke, sparks) stay a frame behind. While the NPU is not ready the GPU does the work.</string>
+    <string name="more_fps_slower_controls_the_picture_2">More FPS. The picture is ready one frame later and is moved to where the new frame has things; smoke and sparks stay a frame behind. Off: FSR 4 Lite on the GPU, without that.</string>
     <string name="more_n">%1$d more</string>
     <string name="more_waiting">" · %1$s more waiting"</string>
     <string name="motion_field_resolution">Motion field resolution</string>

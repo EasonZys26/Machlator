@@ -519,6 +519,8 @@
     <string name="fsr_3_1_frame_generation_gets">La generación de fotogramas FSR 3.1 recibe los vectores de movimiento del juego, pero no produce fotogramas: es un fallo de Machlator, envíe el registro, por favor.</string>
     <string name="fsr_3_1_frame_generation_needs">La generación de fotogramas FSR 3.1 necesita el escalador MetalFX del juego: actívelo en los ajustes gráficos del juego. Mientras tanto, LSFG genera los fotogramas.</string>
     <string name="fsr_3_1_frame_generation_needs_2">La generación de fotogramas FSR 3.1 necesita el escalador MetalFX del juego: actívelo en los ajustes gráficos del juego. Hasta entonces no se añaden fotogramas.</string>
+    <string name="fsr_3_1_mode">Modo FSR 3.1</string>
+    <string name="fsr_3_1_mode_about">Calidad toma más muestras por píxel: los detalles finos parpadean menos y la GPU trabaja un poco más. La resolución de renderizado no cambia.</string>
     <string name="fsr_3_1_sharpness">Nitidez FSR 3.1</string>
     <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite es un escalador para juegos que usan MetalFX. Con estos archivos, su red neuronal se ejecuta en la NPU del teléfono en lugar de la GPU; actívelo en la página del juego, en Imagen, o en el propio juego. Los archivos son de Qualcomm y no forman parte de la aplicación. Se pueden instalar varias versiones; se usa una. Desde un archivo: un paquete con las bibliotecas QNN (.tzst, .tar, .zip, .aar) para la versión de la NPU de su chip; tómelo solo de una fuente en la que confíe, pues su código se ejecuta dentro de la aplicación.</string>
     <string name="fsr_4_lite_on_the_npu">FSR 4 Lite en la NPU: todos los mensajes de la biblioteca de Qualcomm van al registro, no solo sus advertencias. Para cuando FSR 4 Lite no arranca en la NPU.</string>
@@ -943,8 +945,8 @@
     <string name="mlr_logd_many_more_lines_in">MLR_LOGD: muchas más líneas en el registro</string>
     <string name="more">Más</string>
     <string name="more_changes">Más cambios: %1$d</string>
-    <string name="more_fps_slower_controls_the_picture">Más FPS, controles más lentos: la imagen llega un fotograma más tarde (a 40 FPS, 25 ms) y la generación de fotogramas suma su propio retraso. Para controles rápidos, déjelo apagado. Mientras la NPU no está lista, la GPU hace el trabajo.</string>
-    <string name="more_fps_slower_controls_the_picture_2">Más FPS, controles más lentos: la imagen llega un fotograma más tarde. Apagado: FSR 4 Lite en la GPU, sin ese retraso.</string>
+    <string name="more_fps_slower_controls_the_picture">Más FPS: la red funciona en la NPU, junto a la GPU. Su imagen está lista un fotograma más tarde y se desplaza a donde el fotograma nuevo tiene las cosas; los efectos sin movimiento propio (humo, chispas) quedan un fotograma atrás. Mientras la NPU no está lista, la GPU hace el trabajo.</string>
+    <string name="more_fps_slower_controls_the_picture_2">Más FPS. La imagen está lista un fotograma más tarde y se desplaza a donde el fotograma nuevo tiene las cosas; el humo y las chispas quedan un fotograma atrás. Apagado: FSR 4 Lite en la GPU, sin eso.</string>
     <string name="more_n">%1$d más</string>
     <string name="more_waiting">" · %1$s más en cola"</string>
     <string name="motion_field_resolution">Resolución del campo de movimiento</string>

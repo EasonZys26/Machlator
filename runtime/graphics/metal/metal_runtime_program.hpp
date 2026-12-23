@@ -1,4 +1,4 @@
-// What a program's start hook (game::StartProgram) says about the way it uses Metal, as far as it is no part of metal_api.hpp:
+// What a program's start hook (game::StartProgram) says about the way it uses Metal, and settings, as far as no part of metal_api.hpp:
 // that file counts towards the shader translator's version, and a change to it empties every game's shader cache.
 #pragma once
 
@@ -15,5 +15,8 @@ void compile_shaders_ahead(bool on);
 // MTL4Compiler such a scaler is asked for with. That compiler is good for nothing else, so the program must not build its
 // pipelines through one (metal_runtime_mtl4.inl). The temporal scaler and the frame interpolator go on saying no.
 void offer_metal4_scaler();
+// FSR 3.1's upscaler reads the frame at nine places per output pixel, as AMD's does, instead of five (the default: about a fifth
+// less work in its heaviest pass; with nine still details flicker less). The player's setting beside set_fsr3_options, any time.
+void set_fsr3_nine_samples(bool on);
 
 }  // namespace machlator::gfx::metal

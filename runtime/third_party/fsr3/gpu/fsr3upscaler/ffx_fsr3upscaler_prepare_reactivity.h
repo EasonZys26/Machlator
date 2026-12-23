@@ -258,7 +258,14 @@ void PrepareReactivity(FfxInt32x2 iPxPos)
     const FfxFloat32 fDilatedDepth = LoadDilatedDepth(iPxPos);
     const FfxFloat32 fDepthInMeters = GetViewSpaceDepthInMeters(fDilatedDepth);
 
-    const FfxFloat32 fDisocclusion = ComputeDisocclusions(fUv, fMotionVector, GetViewSpaceDepth(fDilatedDepth));
+    FfxFloat32 fDisocclusion = ComputeDisocclusions(fUv, fMotionVector, GetViewSpaceDepth(fDilatedDepth));
+
+    // Machlator: the pixel's own motion against the dilated one. Around an object that moves on its own the dilated vector
+    // is the object's also for the ground beside it: that ground's history was then read from the wrong place, and the
+    // depth test, which looks at the nearest depth, says nothing about it. From half an input pixel on it is not trusted.
+    const FfxFloat32 fMlrApart = length((LoadInputMotionVector(iPxPos) - fMotionVector) * FfxFloat32x2(RenderSize()));
+    fDisocclusion = ffxMax(fDisocclusion, smoothstep(0.5f, 2.0f, fMlrApart));
+
     const FfxFloat32 fShadingChange = ffxMax(DilateReactiveMasks(iPxPos, fUv), ComputeShadingChange(fUv));
 
     const FfxFloat32 fMotionDivergence = ComputeMotionDivergence(fUv, fMotionVector, fDilatedDepth);

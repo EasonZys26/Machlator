@@ -518,6 +518,8 @@
     <string name="fsr_3_1_frame_generation_gets">A geração de quadros FSR 3.1 recebe os vetores de movimento do jogo, mas não produz quadros: é uma falha do Machlator, envie o log, por favor.</string>
     <string name="fsr_3_1_frame_generation_needs">A geração de quadros FSR 3.1 precisa do upscaler MetalFX do jogo: ative-o nas configurações gráficas do jogo. Enquanto isso, o LSFG gera os quadros.</string>
     <string name="fsr_3_1_frame_generation_needs_2">A geração de quadros FSR 3.1 precisa do upscaler MetalFX do jogo: ative-o nas configurações gráficas do jogo. Até lá, nenhum quadro é adicionado.</string>
+    <string name="fsr_3_1_mode">Modo FSR 3.1</string>
+    <string name="fsr_3_1_mode_about">Qualidade usa mais amostras por pixel: os detalhes finos piscam menos e a GPU trabalha um pouco mais. A resolução de renderização não muda.</string>
     <string name="fsr_3_1_sharpness">Nitidez FSR 3.1</string>
     <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite é um upscaler para jogos que usam MetalFX. Com estes arquivos, sua rede neural roda na NPU do telefone em vez da GPU; ative isso na página do jogo, em Imagem, ou no próprio jogo. Os arquivos são da Qualcomm e não fazem parte do app. É possível instalar várias versões; uma fica em uso. De um arquivo: um pacote com as bibliotecas QNN (.tzst, .tar, .zip, .aar) para a versão da NPU do seu chip; use apenas uma fonte em que você confia, pois o código dele roda dentro do app.</string>
     <string name="fsr_4_lite_on_the_npu">FSR 4 Lite na NPU: todas as mensagens da biblioteca da Qualcomm vão para o log, não apenas seus avisos. Para quando o FSR 4 Lite não inicia na NPU.</string>
@@ -942,8 +944,8 @@
     <string name="mlr_logd_many_more_lines_in">MLR_LOGD: muito mais linhas no log</string>
     <string name="more">Mais</string>
     <string name="more_changes">Mais mudanças: %1$d</string>
-    <string name="more_fps_slower_controls_the_picture">Mais FPS, controles mais lentos: a imagem chega um quadro depois (a 40 FPS, 25 ms), e a geração de quadros soma o próprio atraso. Para controles rápidos, deixe desligado. Enquanto a NPU não está pronta, a GPU faz o trabalho.</string>
-    <string name="more_fps_slower_controls_the_picture_2">Mais FPS, controles mais lentos: a imagem aparece um quadro depois. Desligado: FSR 4 Lite na GPU, sem esse atraso.</string>
+    <string name="more_fps_slower_controls_the_picture">Mais FPS: a rede roda na NPU, ao lado da GPU. A imagem fica pronta um quadro depois e é deslocada para onde o quadro novo tem as coisas; efeitos sem movimento próprio (fumaça, faíscas) ficam um quadro atrás. Enquanto a NPU não está pronta, a GPU faz o trabalho.</string>
+    <string name="more_fps_slower_controls_the_picture_2">Mais FPS. A imagem fica pronta um quadro depois e é deslocada para onde o quadro novo tem as coisas; fumaça e faíscas ficam um quadro atrás. Desligado: FSR 4 Lite na GPU, sem isso.</string>
     <string name="more_n">Mais %1$d</string>
     <string name="more_waiting">" · mais %1$s na fila"</string>
     <string name="motion_field_resolution">Resolução do campo de movimento</string>

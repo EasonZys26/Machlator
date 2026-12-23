@@ -646,9 +646,10 @@ object MachlatorJni {
     external fun nativeSetFsrUiFix(hudless: Boolean, hudMask: Boolean)
 
     // FSR 3.1's options, before the run or during it: the upscaler's sharpness (0..100 of AMD's scale), its history
-    // through the GPU's cubic filter (false: AMD's Lanczos reads), the generator's motion search at half the frame's size.
+    // through the GPU's cubic filter (false: AMD's Lanczos reads), the generator's motion search at half the frame's size,
+    // nine samples for each pixel as in AMD's shader instead of five.
     @JvmStatic
-    external fun nativeSetFsr3Options(sharpnessPct: Int, deviceFilter: Boolean, halfFlow: Boolean)
+    external fun nativeSetFsr3Options(sharpnessPct: Int, deviceFilter: Boolean, halfFlow: Boolean, nineSamples: Boolean)
 
     // The display switched its refresh rate while the game runs (Hz): frame pacing follows it. Any time.
     @JvmStatic

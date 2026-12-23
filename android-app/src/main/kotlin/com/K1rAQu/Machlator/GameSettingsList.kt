@@ -193,6 +193,8 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         add("npuf", str(R.string.npu_files), Control.Action {
             Components.chooseNpuPack(activity) { setup.lookAgain(); host.changed() }
         }, { setup.npuPack?.title ?: "" }) { lite() && setup.npuPackCount > 1 }
+        choice("fmode", str(R.string.fsr_3_1_mode), str(R.string.fsr_3_1_mode_about), listOf(str(R.string.performance_2), str(R.string.quality)), 0,
+            { if (live.fsrQuality) 1 else 0 }, { fsr3() }) { live.fsrQuality = it == 1 }
         percent("sharp", str(R.string.fsr_3_1_sharpness), "", 0, 100, 5, LiveSettings.FSR_SHARPNESS_DEFAULT, { live.fsrSharpness }, { fsr3() }) { live.fsrSharpness = it }
         toggle("ffil", str(R.string.gpu_filter_for_fsr_3_1), str(R.string.less_work_for_the_gpu_nearly), true, { live.fsrDeviceFilter }, { fsr3() }) { live.fsrDeviceFilter = it }
         choice("spatial", str(R.string.upscaler_2), "", LiveSettings.SPATIAL_LABELS, LiveSettings.SPATIAL_OFF, { live.spatialUpscaler }, { !setup.mfxRan }) { live.spatialUpscaler = it }
