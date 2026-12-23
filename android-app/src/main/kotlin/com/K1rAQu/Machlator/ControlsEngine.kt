@@ -234,6 +234,8 @@ class ControlsEngine(private val sink: ControlSink) {
         var sector = -1
         /** A macro in sequence is playing. */
         var running = false
+        /** A held stick drawn in a view of its own ([ControlsView.stickViews]). */
+        var apart = false
         internal var downX = 0f
         internal var downY = 0f
         internal var lastX = 0f
@@ -413,6 +415,39 @@ class ControlsEngine(private val sink: ControlSink) {
     fun stickRadius(it: Item): Float =
         if (it.isFloating) min(min(it.hw, it.hh), FLOAT_RADIUS_UNITS * unit) else min(it.hw, it.hh)
 
+    /** How far a stick's picture reaches from its centre: the knob at the rim with its halo (ControlPainter.drawStick). */
+    fun stickReach(it: Item): Float = stickRadius(it) * 1.24f + 1.3f * unit + 2f
+
+    /** A held stick whose picture touches no other control's, wherever its knob goes: it can be drawn apart from them. */
+    fun liesClear(s: Item): Boolean {
+        if (s.pointer < 0 || !s.isStick || s.isDpad || !shown(s) || (isKbm && menuMode)) return false
+        val r = stickReach(s)
+        return items.none { it !== s && shown(it) && meets(it, s.ox, s.oy, r) }
+    }
+
+    /** Whether something of a control's picture, the halo and the marks around it included, may lie within [r] of a point. */
+    private fun meets(it: Item, x: Float, y: Float, r: Float): Boolean {
+        fun disc(cx: Float, cy: Float, own: Float) = hypot(cx - x, cy - y) < r + own
+        fun box(cx: Float, cy: Float, w: Float, h: Float) = hypot(max(abs(cx - x) - w, 0f), max(abs(cy - y) - h, 0f)) < r
+        val around = 2.5f * unit
+        return when {
+            it.isTouchpad -> {  // only its corners are drawn
+                val c = 4f * unit
+                disc(it.cx - it.hw, it.cy - it.hh, c) || disc(it.cx + it.hw, it.cy - it.hh, c) ||
+                    disc(it.cx - it.hw, it.cy + it.hh, c) || disc(it.cx + it.hw, it.cy + it.hh, c)
+            }
+            it.isDpad -> min(it.hw, it.hh).let { d ->  // a cross, with nothing around it
+                val long = d + 0.6f * unit
+                val wide = d * 0.36f + 0.6f * unit
+                box(it.cx, it.cy, long, wide) || box(it.cx, it.cy, wide, long)
+            }
+            it.isStick -> if (it.pointer >= 0) disc(it.ox, it.oy, stickReach(it)) else disc(it.cx, it.cy, stickReach(it))
+            it.isWheel && it.pressed -> disc(it.cx, it.cy, max(min(it.hw, it.hh) * 2.9f, 15f * unit) + unit)
+            it.el.shape == ControlElement.Shape.CIRCLE -> disc(it.cx, it.cy, min(it.hw, it.hh) + around)
+            else -> box(it.cx, it.cy, it.hw + around, it.hh + around)
+        }
+    }
+
     /** Whether a control is on screen now. */
     fun shown(it: Item): Boolean {
         if (it.el.isFixed) return true
@@ -446,7 +481,7 @@ class ControlsEngine(private val sink: ControlSink) {
     /**
      * All that [ControlsView] draws and that a touch, a tick or the game can change, as one number: the picture is made anew
      * only when it differs. Whatever becomes a part of the picture belongs in here; what a layout, its size or the editor
-     * changes is drawn again by those.
+     * changes is drawn again by those. A stick in a view of its own ([Item.apart]) is no part of it.
      */
     fun look(): Long {
         var h = 0L
@@ -457,6 +492,10 @@ class ControlsEngine(private val sink: ControlSink) {
                 (if (e) 16 else 0) or (if (f) 32 else 0) or (if (g) 64 else 0) or (if (i) 128 else 0))
         flags(enabled, hidden, menuMode, steering, rmbArmed, layerOn, mouseHeld, isKbm)
         for (it in items) {
+            if (it.apart) {
+                add(1)
+                continue
+            }
             flags(it.pressed, it.latched, it.running, it.engaged, active(it), shown(it), it.pointer >= 0, it.edgeHeld != null)
             add(it.sector)
             add(it.nx)
@@ -1348,11 +1387,26 @@ class ControlsEngine(private val sink: ControlSink) {
 
     private var lastTick = 0L
 
-    /** Whether [tick] has work: something is held, repeating, playing or still moving. */
+    /**
+     * Whether [tick] has work: something is repeating, playing or still moving. A finger on a controller's stick, a button
+     * or the camera is none: what it does goes out with its touches. Until 0.5.89 every finger on the screen counted, and
+     * the ticks went on 125 times a second for as long as one was there.
+     */
     val busy: Boolean
-        get() = pointers.isNotEmpty() || macros.isNotEmpty() || taps.isNotEmpty() || cursorPending ||
-            swipes.any { it.x != 0f || it.y != 0f || it.accX != 0f || it.accY != 0f } ||
-            items.any { it.latched && it.el.press == ControlElement.Press.TURBO }
+        get() = macros.isNotEmpty() || taps.isNotEmpty() || cursorPending ||
+            swipes.any { it.x != 0f || it.y != 0f || it.accX != 0f || it.accY != 0f } || items.any(::goesOn)
+
+    /** A finger on this control does something as time passes: turbo, a stick that moves the mouse, a swipe through a stick. */
+    private fun goesOn(it: Item): Boolean = it.pointer >= 0 && !it.isService && when {
+        it.isStick -> it.el.bind == ControlElement.Bind.MOUSE_STICK
+        else -> repeats(it) || ((it.isTouchpad || it.el.aim) && lookTarget(it.el) != ControlElement.Look.MOUSE)
+    }
+
+    private fun repeats(it: Item): Boolean {
+        val e = it.el
+        return e.press == ControlElement.Press.TURBO && it.pressed && !it.isService && !it.isWheel && !it.isStick && !it.isTouchpad &&
+            (e.bind != ControlElement.Bind.MACRO || e.chord) && e.bind != ControlElement.Bind.LAYER
+    }
 
     /** Called every few milliseconds while [busy]: turbo, macros, taps, mouse sticks, swipes through a stick. */
     fun tick(now: Long) {
@@ -1369,9 +1423,7 @@ class ControlsEngine(private val sink: ControlSink) {
         if (cursorPending && now >= cursorPressAt) pressCursorButton()
         for (it in items) {
             val e = it.el
-            if (e.press == ControlElement.Press.TURBO && it.pressed && !it.isService && !it.isWheel && !it.isStick && !it.isTouchpad &&
-                (e.bind != ControlElement.Bind.MACRO || e.chord) && e.bind != ControlElement.Bind.LAYER
-            ) {
+            if (repeats(it)) {
                 // Half of each period down, half up, counted from the press.
                 val on = ((now - it.pressedAt) * e.turboHz / 500L) % 2L == 0L
                 if (on && !it.engaged) engage(it) else if (!on && it.engaged) disengage(it)

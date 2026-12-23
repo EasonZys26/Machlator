@@ -1608,8 +1608,135 @@ private fun testLook() {
     e.enabled = false; changed("the controls out of sight")
 }
 
+/** A held stick clear of the other controls is drawn apart (ControlsView.stickViews); one that touches another is not. */
+private fun testApart() {
+    for (template in listOf(ControlTemplates.GAMEPAD, ControlTemplates.SHOOTER, ControlTemplates.MINIMAL)) {
+        val e = engineFor(profile(ControlProfile.Type.GAMEPAD, *ControlTemplates.build(template, ControlProfile.Type.GAMEPAD).toTypedArray()), Recorder())
+        val stick = e.items.first { it.el.bind == ControlElement.Bind.PAD_STICK_LEFT }
+        check(!e.liesClear(stick), "$template: a stick nobody holds is drawn with the others")
+        var clear = 0
+        var all = 0
+        for (i in -9..9) for (j in -9..9) {
+            val x = stick.cx + stick.hw * i / 10f
+            val y = stick.cy + stick.hh * j / 10f
+            if (e.standsAt(x, y) && stick.isFloating) continue
+            e.pointerDown(1, x, y, 1000L)
+            if (stick.pointer == 1) {
+                all++
+                if (e.liesClear(stick)) clear++
+            }
+            e.pointerUp(1, x, y, 1010L)
+        }
+        val r = e.stickReach(stick)
+        println("stick apart, $template: at $clear of $all places; ${(4 * r * r / (W * H) * 1000).toInt() / 10f} % of the screen, ${e.items.count { e.shown(it) }} controls")
+        check(clear * 2 > all, "$template: the left stick mostly lies clear ($clear of $all)")
+    }
+    // A button beside a fixed stick: its picture may meet the knob's halo.
+    val near = ControlTemplates.mouse("near", 0, "N", 0.5f, 0.5f, 0f, 0f, 6f)
+    val pad = ControlElement("s", ControlElement.Kind.STICK, ControlElement.Bind.PAD_STICK_LEFT, ax = 0.5f, ay = 0.5f, dx = 22f, dy = 0f, hw = 12f, hh = 12f)
+    val e = engineFor(profile(ControlProfile.Type.GAMEPAD, near, pad), Recorder())
+    val s = e.item("s")
+    e.pointerDown(1, s.cx, s.cy, 1000L)
+    check(!e.liesClear(s), "a button close to the stick keeps it with the others")
+    e.pointerUp(1, s.cx, s.cy, 1010L)
+    s.el.dx = 40f
+    e.place(s)
+    e.pointerDown(1, s.cx, s.cy, 1020L)
+    check(e.liesClear(s), "farther away it is clear of it")
+    s.apart = true
+    val was = e.look()
+    e.pointerMove(1, s.cx + s.hw * 0.5f, s.cy, 1028L)
+    check(s.nx > 0f && e.look() == was, "apart: its knob draws nothing with the others")
+    s.apart = false
+    check(e.look() != was, "back with the others it is drawn there")
+}
+
+/**
+ * Ticks only when time passing does something ([ControlsEngine.busy]): the same fingers on two engines, one ticked for as
+ * long as any finger is down (what ControlsView did up to 0.5.89), must send the game the same.
+ */
+private fun testTicks() {
+    var all = 0
+    var asked = 0
+    for (seed in 1..240) {
+        val rnd = kotlin.random.Random(seed)
+        val type = if (seed % 2 == 0) ControlProfile.Type.GAMEPAD else ControlProfile.Type.KBM
+        val template = if (type == ControlProfile.Type.GAMEPAD) listOf(ControlTemplates.GAMEPAD, ControlTemplates.SHOOTER, ControlTemplates.MINIMAL)
+            else listOf(ControlTemplates.KBM, ControlTemplates.SHOOTER_KBM, ControlTemplates.MINIMAL_KBM)
+        fun engine(rec: Recorder): ControlsEngine {
+            val els = ControlTemplates.build(template[seed / 2 % 3], type).map { it.copy() }.toMutableList()
+            els += ControlTemplates.mouse("t", 0, "T", 0.5f, 0.5f, -30f, 0f, 6f, press = ControlElement.Press.TURBO)
+            els += ControlElement("m", ControlElement.Kind.BUTTON, ControlElement.Bind.MACRO, ax = 0.5f, ay = 0.5f, dx = -15f, dy = 0f).apply {
+                steps += ControlAction.key(MacKeys.Q)
+                steps += ControlAction.pad(PadButtons.A)
+                stepMs = 30
+            }
+            els += ControlElement("ms", ControlElement.Kind.STICK, ControlElement.Bind.MOUSE_STICK, ax = 0.5f, ay = 0.5f, dx = 0f, dy = 20f, hw = 8f, hh = 8f)
+            els += ControlTemplates.radial("w", "W", listOf(MacKeys.K1, MacKeys.K2)).apply { ax = 0.5f; ay = 0.5f; dx = 15f; dy = 0f }
+            return engineFor(profile(type, *els.toTypedArray()), rec).apply {
+                menuMode = seed % 5 == 0
+                pointerMouse = seed % 3 == 0
+                menuMode = seed % 5 == 0
+            }
+        }
+        val was = Recorder()
+        val now = Recorder()
+        val a = engine(was)
+        val b = engine(now)
+        val down = HashMap<Int, Pair<Float, Float>>()
+        var t = 1000L
+        // As ControlsView's ticker: asked for after a tick or a touch, it comes 8 ms later, whatever the fingers do meanwhile.
+        var dueA = false
+        var dueB = false
+        repeat(300) {
+            t += 8
+            if (dueA) { a.tick(t); all++ }
+            if (dueB) { b.tick(t); asked++ }
+            fun wants(e: ControlsEngine, always: Boolean) = e.busy || always && e.pointerCount > 0
+            dueA = wants(a, true)
+            dueB = wants(b, false)
+            if (rnd.nextInt(12) == 0) for (id in 0..2) {
+                val p = down[id]
+                if (p == null && rnd.nextBoolean()) {
+                    val on = a.items.random(rnd)
+                    val at = if (rnd.nextInt(5) == 0) rnd.nextFloat() * W to rnd.nextFloat() * H else on.cx to on.cy
+                    down[id] = at
+                    for (e in listOf(a, b)) e.pointerDown(id, at.first, at.second, t)
+                } else if (p != null && rnd.nextInt(3) == 0) {
+                    down -= id
+                    for (e in listOf(a, b)) e.pointerUp(id, p.first, p.second, t)
+                }
+            }
+            if (rnd.nextInt(3) != 0) for ((id, p) in down.toList()) {
+                val to = p.first + (rnd.nextFloat() - 0.45f) * 30f to p.second + (rnd.nextFloat() - 0.5f) * 30f
+                down[id] = to
+                for (e in listOf(a, b)) e.pointerMove(id, to.first, to.second, t)
+            }
+            dueA = dueA || wants(a, true)
+            dueB = dueB || wants(b, false)
+            if (was.log != now.log || !was.pad.contentEquals(now.pad) || was.padSends != now.padSends || was.moveX != now.moveX ||
+                was.moveY != now.moveY || was.wayX != now.wayX || was.wayY != now.wayY || was.scroll != now.scroll || a.look() != b.look()) {
+                check(false, "ticks only when asked for: another result (seed $seed, step $it)")
+                return
+            }
+        }
+    }
+    check(asked < all * 3 / 4, "and fewer of them ($asked of $all)")
+    println("ticks: $asked asked for, $all while a finger is down")
+
+    // What a finger mostly does asks for none.
+    val rec = Recorder()
+    val e = engineFor(profile(ControlProfile.Type.GAMEPAD, *ControlTemplates.build(ControlTemplates.GAMEPAD, ControlProfile.Type.GAMEPAD).toTypedArray()), rec)
+    val stick = e.items.first { it.el.bind == ControlElement.Bind.PAD_STICK_LEFT }
+    e.pointerDown(1, stick.cx, stick.cy, 1000L)
+    e.pointerMove(1, stick.cx + stick.hw, stick.cy, 1008L)
+    check(!e.busy && rec.pad[1] > 0.9f, "a held stick asks for no ticks")
+}
+
 fun main() {
     testLook()
+    testApart()
+    testTicks()
     testPadRouter()
     testPadMap()
     testPadKeys()

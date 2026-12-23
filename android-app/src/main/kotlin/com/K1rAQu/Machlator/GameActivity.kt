@@ -863,9 +863,22 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         settingsPanel.factsChanged()
     }
 
+    /** The game's surface is gone: the app is in the background. */
+    private var surfaceGone = false
+
     private val perfUpdater = object : Runnable {
         override fun run() {
             if (!launched) return
+            // In the background nobody sees any of this (surfaceCreated goes on with it at once). The temperatures go on: the
+            // runtime's compile threads and the log's thermal line use them.
+            if (surfaceGone && !psoWarmupOnly && !recorder.asked) {
+                onSensorThread {
+                    updateTemps()
+                    lastLoadWallMs = 0L  // the loads are counted afresh after it, not over the whole time away
+                }
+                perfHandler.postDelayed(this, 2000L)
+                return
+            }
             MachlatorJni.nativeGetPerfStats(perfStats)
             recorder.tick()
             val fpsX10 = perfStats[0]
@@ -1205,6 +1218,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             controlsView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        for (v in controlsView.stickViews) {
+            root.addView(v, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT))
+        }
         root.addView(hud.root)
         root.addView(
             controlsView.pointerView,
@@ -1705,6 +1721,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceGone = false
         // A new layer behind the same Surface object: its frame-rate vote is set again on the next HUD tick.
         votedSurface = null
         if (launched) {
@@ -1978,6 +1995,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // Android lets no thread touch the surface once this returns: the runtime releases its swapchain inside the call
     // (waits for the GPU to go idle, a frame at most; docs/runtime-audit.md V1).
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceGone = true
         if (launched && !gameReturned) MachlatorJni.nativeSurfaceLost()
     }
 

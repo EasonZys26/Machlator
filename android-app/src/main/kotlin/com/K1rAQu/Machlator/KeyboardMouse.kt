@@ -117,10 +117,15 @@ class KeyboardMouse(
      * nobody and keeps the first arrow key for itself (it ends the touch mode). Not a text field, so no screen keyboard
      * and no input method takes part.
      */
-    val focusHolder = object : View(activity) {
+    val focusHolder: View = object : View(activity) {
         override fun onPointerCaptureChange(hasCapture: Boolean) {
             super.onPointerCaptureChange(hasCapture)
             captureChanged(hasCapture)
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (visibility == VISIBLE) poll() else removeCallbacks(poller)
         }
     }.apply {
         isFocusable = true
@@ -190,6 +195,7 @@ class KeyboardMouse(
 
     private fun poll() {
         focusHolder.removeCallbacks(poller)
+        if (focusHolder.windowVisibility != View.VISIBLE) return  // in the background the game has neither, and nothing changes
         if (keyboards.isNotEmpty() || mice.isNotEmpty() || padSteers) focusHolder.postDelayed(poller, POLL_MS)
     }
 
