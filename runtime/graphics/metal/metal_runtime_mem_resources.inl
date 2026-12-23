@@ -581,7 +581,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             unregister_buffer_range(d.buf.device_address, d.ticket.present, d.buf.size);
             g_stat_freed_buffer_bytes.fetch_add(d.buf.size, std::memory_order_relaxed);
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.buf.buffer));
-            const sharedmem::Table::Ptr shared = sharedmem::take(heapmem::handle_of(d.buf.buffer));
+            const sharedmem::Bound shared = sharedmem::take(heapmem::handle_of(d.buf.buffer));
             g_vk->destroy_buffer(d.buf);
             heapmem::give_back(placed);
             sharedmem::give_back(shared);
@@ -1039,7 +1039,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
         if (storage <= 1 && wc == 0 && !g_uncached_buffers.load(std::memory_order_relaxed)) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         // From -newBufferWithBytesNoCopy: for a program that shares its own memory (sharedmem): ordinary memory to its CPU.
         sharedmem::Want* const share = sharedmem::t_want;
-        const vk::MemoryPlacer share_placer{&sharedmem::place, &sharedmem::cancel, share, nullptr};
+        const vk::MemoryPlacer share_placer{&sharedmem::place, &sharedmem::cancel, share, &sharedmem::wants_pieces};
         if (share) mem |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         // From -[MTLHeap newBuffer...]: placed in the heap's memory (heapmem).
         const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap),

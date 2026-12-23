@@ -1350,6 +1350,17 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                      static_cast<unsigned long long>(region.origin.y), static_cast<unsigned long long>(bytes_per_row),
                      static_cast<unsigned long long>(bytes_per_image));
         }
+        // Said in a late frame's line and in "Texture uploads": a game may spend a whole frame in here.
+        struct Timed {
+            int64_t t0 = mono_now_ns();
+            uint64_t bytes = 0;
+            ~Timed() {
+                g_stat_upload_n.fetch_add(1, std::memory_order_relaxed);
+                g_stat_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                g_stat_upload_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);
+            }
+        } timed;
+        std::vector<vk::VkAllocatedBuffer> done;  // staging buffers of uploads this one covers
         // BC texture stored decoded (driver without BC, metal_runtime_bcn.inl): one staging buffer holds the blocks
         // and, after them, the decoded texels; the decode is recorded into the init batch now, its copy is queued
         // like every replaceRegion copy (the batch's pre-copy barrier orders the shader's writes before it).
@@ -1371,6 +1382,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 return;
             }
             std::memcpy(staging.mapped, bytes, static_cast<size_t>(in_bytes));
+            timed.bytes = in_bytes;
             job.src_addr = staging.device_address;
             job.dst_addr = staging.device_address + out_off;
             VkBufferImageCopy bic{};
@@ -1396,10 +1408,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 ++g_init_note.converted;
                 init_image_upload_locked(t->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, t->vk_img.mip_levels,
                                          t->vk_img.array_layers, layout_now(t->vk_img), tex_home_layout(t),
-                                         staging.buffer, bic);
+                                         staging.buffer, bic, /*sole=*/false, done);  // the decode reads and writes it
                 g_init_staging.push_back(staging);
                 set_layout(t->vk_img, tex_home_layout(t));
             }
+            for (auto& b : done) staging_recycle(b);
             bcn::note("replaceRegion", bk, job, in_bytes, out_bytes,
                       bcn::g_stat_replace.fetch_add(1, std::memory_order_relaxed) + 1);
             return;
@@ -1422,6 +1435,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         vk::VkAllocatedBuffer staging{};
         if (!staging_acquire(copy_bytes, staging)) return;
         std::memcpy(staging.mapped, bytes, static_cast<size_t>(copy_bytes));
+        timed.bytes = copy_bytes;
 
         VkBufferImageCopy bic{};
         bic.bufferOffset = 0;
@@ -1464,10 +1478,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             std::lock_guard init_lock(g_init_mtx);
             init_image_upload_locked(t->vk_img.image, bar_aspect, t->vk_img.mip_levels,
                                      t->vk_img.array_layers, layout_now(t->vk_img), tex_home_layout(t),
-                                     staging.buffer, bic);
+                                     staging.buffer, bic, /*sole=*/true, done);
             g_init_staging.push_back(staging);
             set_layout(t->vk_img, tex_home_layout(t));
         }
+        for (auto& b : done) staging_recycle(b);
 
         uint64_t uc = g_upload_log_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (uc <= 5) {
@@ -4101,13 +4116,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                                                       : 0u);
             }
         }));
-    // The size of a kernel's `threadgroup T* x [[threadgroup(n)]]`. Vulkan's threadgroup memory has the size the shader
-    // declares, so there is nothing to set; the size a game asks for is logged, as the only sign of such a kernel.
-    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, uint64_t bytes, uint64_t idx) {
-        static std::atomic<uint32_t> s_log{0};
-        if (bytes != 0 && s_log.load(std::memory_order_relaxed) < 8 && s_log.fetch_add(1, std::memory_order_relaxed) < 8) {
-            MLR_LOGI(kTag, "setThreadgroupMemoryLength: %llu bytes at index %llu (first 8 logged)",
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(idx));
+    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t length, uint64_t index) {
+        if (!enc) return;
+        if (index < kThreadgroupArgs) {
+            enc->threadgroup_words[index] = static_cast<uint32_t>((std::min<uint64_t>(length, kMaxThreadgroupBytes) + 3) / 4);
+            return;
+        }
+        static std::atomic<bool> s_said{false};
+        if (!s_said.exchange(true)) {
+            MLR_LOGW(kTag, "setThreadgroupMemoryLength: index %llu is past the %u this runtime keeps", static_cast<unsigned long long>(index),
+                     kThreadgroupArgs);
         }
     }));
     // Recorded by the next dispatch; a serial encoder's dispatches have a barrier each anyway.
@@ -4793,6 +4811,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     devextra::register_classes(resolver, nsobj);
     icb::register_classes(resolver, nsobj);
     meshdesc::register_classes(resolver, nsobj);
+    meshdesc::g_sampler_slot = +[](const objc::ObjcObject* s) -> uint32_t {
+        const uint64_t id = static_cast<const ExtraMetalTypes::SamplerState*>(s)->gpu_id;
+        return id >= 0x20000001ULL ? static_cast<uint32_t>(id - 0x20000001ULL) : 0u;
+    };
 
     // Autorelease is honoured for the Metal classes: their host code holds what it stores (functions, drawables,
     // events, encoders) and releases resources through the deferred queue, so an autoreleased instance can die

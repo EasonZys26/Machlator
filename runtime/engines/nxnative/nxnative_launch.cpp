@@ -340,6 +340,7 @@ LaunchPlan plan_launch(const std::string& contents, const std::string& home,
     p.metalfx = (says("DM_PRESENT_UPSCALE", {"metalfx", "1"}) || says("DM_UPSCALER", {"metalfx"})) &&
                 !says("MACHLATOR_METAL4_SCALER", {"0"});
     if (p.metalfx) vars.replace("DM_PSO_MTL4", "0");
+    p.dlss = !says("MACHLATOR_METAL4_DLSS", {"0"});
 
     vars.set("DM_ROOT", sup);
     vars.set("DM_ROMFS", romfs);

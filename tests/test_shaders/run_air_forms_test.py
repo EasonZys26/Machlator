@@ -74,6 +74,8 @@ INT_CASES = [  # with signedness in the name; the arguments are the words
 class Kernel:
     """Loads arguments from buffer 0, stores results in buffer 1, a slot each."""
 
+    group_words = ""  # lengths of the threadgroup memory parameters, in words
+
     def __init__(self):
         self.decls, self.body, self.n = {}, [], 0
         self.globals, self.in_space = "", 1
@@ -252,6 +254,8 @@ def atomic64_kernel() -> Kernel:
 class GroupArgument(Kernel):
     """`threadgroup Rec* tg [[threadgroup(0)]]` beside a device buffer 0, as SPIRV-Cross writes a hull kernel's gl_in: each
     thread leaves a record there, and after the barrier reads its neighbour's, the first one, and buffer 0, which nobody wrote."""
+
+    group_words = "256"  # setThreadgroupMemoryLength: 32 records of 32 bytes
 
     def __init__(self):
         super().__init__()
@@ -510,7 +514,7 @@ def run_kernel(exe: Path, work: Path, spv: Path, k: Kernel) -> list:
     image = (bytes(4096) + bytes(k.input)).ljust(out_at, b"\0") + bytes(len(k.want) * SLOT)
     (work / "mem.bin").write_bytes(image)
     r = subprocess.run([str(exe), str(spv), "32", "1", str(work / "mem.bin"), str(work / "out.bin"), "4096", str(out_at)],
-                       capture_output=True, text=True, timeout=60, env={**os.environ, "WAVE": "32"})
+                       capture_output=True, text=True, timeout=60, env={**os.environ, "WAVE": "32", "GROUP_WORDS": k.group_words})
     if r.returncode == 3:
         return None
     if r.returncode:

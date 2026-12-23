@@ -19,12 +19,15 @@
 #include "metal_runtime_heap_faults.hpp"
 #include "metal_runtime_heap_rules.hpp"
 #include "metal_runtime_icb_batches.hpp"
+#include "metal_runtime_memory_views.hpp"
+#include "metal_runtime_mesh_stages.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pass_overlap.hpp"
 #include "metal_runtime_program.hpp"
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_driver_crowd.hpp"
 #include "metal_runtime_present_pacing.hpp"
+#include "metal_runtime_queued_uploads.hpp"
 #include "metal_runtime_readback_run.hpp"
 #include "metal_runtime_span_index.hpp"
 #include "metal_runtime_staging_pool.hpp"
@@ -34,6 +37,8 @@
 #include "metal4_tables.hpp"
 #include "shared_memory_regions.hpp"
 #include "metal_runtime_scene_detail.hpp"
+#include "metal_runtime_mtl4_buffers.hpp"
+#include "metal_runtime_second_view.hpp"
 #include "metal_runtime_scene_rule.hpp"
 #include "bake_skip.hpp"
 #include "copy_wait.hpp"
@@ -70,6 +75,7 @@
 #include <vector>
 
 #include <climits>
+#include <fcntl.h>
 #include <malloc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -86,6 +92,7 @@
 #include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
 #include "../../game/memory_holders.hpp"
+#include "../../darwin/cold_memory.hpp"
 #include "../../darwin/darwin_abi.hpp"
 #include "../../darwin/thread_placement.hpp"
 #include "../../darwin/thread_policy.hpp"
@@ -872,6 +879,7 @@ void share_game_memory(bool on) {
         machlator::core::g_memory_unmap_hook.store(&sharedmem::before_unmap, std::memory_order_release);
         machlator::core::g_memory_protect_hook.store(&sharedmem::protect, std::memory_order_release);
         machlator::core::g_memory_keep_hook.store(&sharedmem::holds, std::memory_order_release);
+        machlator::core::g_memory_twice_hook.store(&sharedmem::show_twice, std::memory_order_release);
         MLR_LOGI(kTag, "Shared memory: buffers made over the program's own memory give the GPU that memory itself");
     }
     sharedmem::g_on.store(on, std::memory_order_release);
@@ -904,13 +912,14 @@ bool skip_startup_compiling() {
     int stage = 0;
     uint32_t done = 0, total = 0;
     get_startup_progress(stage, done, total);
-    const bool shaders = stage == static_cast<int>(StartupStage::WarmupShaders);
-    if (!shaders && stage != static_cast<int>(StartupStage::WarmupPipelines)) return false;
+    const bool shaders = stage == static_cast<int>(StartupStage::WarmupShaders), effects = stage == kStartupStageParticles;
+    if (!shaders && !effects && stage != static_cast<int>(StartupStage::WarmupPipelines)) return false;
     if (g_skip_compiling.exchange(true)) return false;
     MLR_LOGI(kTag, "Compiling before the start skipped by the player at %u of %u %s: what is in work is finished first", done, total,
-             shaders ? "shaders" : "pipelines");
+             shaders ? "shaders" : effects ? "effects" : "pipelines");
     return true;
 }
+uint32_t startup_seconds_left() { return particles::g_seconds_left.load(std::memory_order_relaxed); }
 
 uint32_t pipelines_holding_frame() {
     return g_pso_pool.stats.waiting.load(std::memory_order_relaxed) +
@@ -995,7 +1004,7 @@ namespace {
 // Indirect command buffers (render commands written by shaders): metal_runtime_icb.inl
 #include "metal_runtime_icb.inl"
 
-// Mesh pipelines: what a game gives them, until they are drawn: metal_runtime_mesh_desc.inl
+// Mesh pipelines (object and mesh functions, drawMesh...): metal_runtime_mesh_desc.inl
 #include "metal_runtime_mesh_desc.inl"
 
 // MetalFX classes, storage self-test, pipeline cache per driver: metal_runtime_setup_support.inl
@@ -1008,6 +1017,7 @@ namespace {
 #include "metal_runtime_mtl4.inl"
 void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
 void offer_metal4_scaler() { mtl4::turn_on_scaler(); }
+void offer_metal4_temporal_scaler() { mtl4::turn_on_temporal_scaler(); }
 void compile_shaders_ahead(bool on) { g_shaders_ahead_on.store(on, std::memory_order_relaxed); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
 void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }

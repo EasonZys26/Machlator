@@ -152,6 +152,12 @@ bool rt_import(AirModule& k, const MetallibFunction& fn, RtCallable& c,
         err = "linked function " + fn.name + ": " + err;
         return false;
     }
+    // What it calls in its own module (Metal Shader Converter's hull function and tessellator: Assassin's Creed Shadows'
+    // ground) becomes part of its body: only the body is copied.
+    if (!inline_module_functions(c.mod, fn, err)) {
+        err = "linked function " + fn.name + ": " + err;
+        return false;
+    }
     const AirModule& s = c.mod;
     c.name = fn.name;
     c.is_intersection = s.named_md.count("air.intersection") != 0;
@@ -192,6 +198,13 @@ bool rt_import(AirModule& k, const MetallibFunction& fn, RtCallable& c,
             nv.init_id = c.value_map[sv.init_id - 1] + 1;
         }
     }
+    // Its function constants, and the globals its static initializer fills.
+    const auto to_k = [&](uint32_t g) { return g < c.first_local ? c.value_map[g] : g; };
+    for (uint32_t g : s.fc_globals) k.fc_globals.insert(to_k(g));
+    for (uint32_t g : s.fc_defined) k.fc_defined.insert(to_k(g));
+    for (const auto& [g, words] : s.global_init_words) k.global_init_words[to_k(g)] = words;
+    for (const auto& [g, patches] : s.global_init_patches) k.global_init_patches[to_k(g)] = patches;
+    for (const auto& [g, from] : s.global_init_alias) k.global_init_alias[to_k(g)] = to_k(from);
     if (s.entry_fn_val_idx >= c.first_local) {
         err = "linked function " + fn.name + ": no function value";
         return false;
@@ -1108,81 +1121,6 @@ bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::stri
     return true;
 }
 
-void threadgroup_params_to_globals(AirModule& m, const std::string& fn_name) {
-    std::unordered_map<uint32_t, uint32_t> renamed;
-    std::vector<AirInst> head;
-    for (AirParamMeta& pm : m.param_meta) {
-        if (pm.semantic != "air.buffer") continue;
-        uint32_t param = ~0u;
-        for (uint32_t v = m.first_local_value; v < m.values.size() && param == ~0u; ++v) {
-            if (m.values[v].kind == AirValue::Param && m.values[v].param_idx == pm.arg_idx) param = v;
-        }
-        if (param == ~0u || m.values[param].type_id >= m.types.size()) continue;
-        const AirType pt = m.types[m.values[param].type_id];
-        if (pt.kind != AirType::Pointer || pt.addrspace != 3) continue;
-        // What it points to: the type of the pointer, or (opaque pointers) the one the code steps over it in, or reads it as.
-        uint32_t elem = pt.is_opaque_ptr ? ~0u : pt.pointee;
-        for (const uint32_t rec : {43u /* GEP */, 20u /* LOAD */}) {
-            for (const AirInst& in : m.insts) {
-                if (elem != ~0u || in.rec_code != rec || in.args.empty() || in.args[0] != param) continue;
-                if (pm.arg_size == 0 || air_type_byte_size(m, in.explicit_type) == pm.arg_size) elem = in.explicit_type;
-            }
-        }
-        if (elem >= m.types.size()) continue;
-        const uint64_t bytes = air_type_byte_size(m, elem);
-        if (bytes == 0) continue;
-        const bool record = m.types[elem].kind == AirType::Struct;
-        AirType list;
-        list.kind = AirType::Array;
-        // Never above Apple's 32 KiB of threadgroup memory: a pipeline that asks for more than the driver has is not made.
-        list.count = static_cast<uint32_t>(std::clamp<uint64_t>(32768 / bytes, 1, record ? 32 : std::max<uint64_t>(32, 8192 / bytes)));
-        list.elems = {elem};
-        const uint32_t t_list = rt_type(m, list);
-        const uint32_t t_i32 = rt_scalar(m, AirType::Int, 32);
-        auto add = [&](AirValue v) {
-            m.values.push_back(std::move(v));
-            return static_cast<uint32_t>(m.values.size() - 1);
-        };
-        AirValue undef, zero_v, g;
-        undef.type_id = t_list;
-        undef.is_undef = true;
-        zero_v.type_id = t_i32;
-        g.kind = AirValue::Global;
-        g.type_id = t_list;
-        g.addrspace = 3;
-        g.name = pm.arg_name;
-        g.init_id = add(std::move(undef)) + 1;
-        const uint32_t zero = add(std::move(zero_v)), global = add(std::move(g));
-        for (AirInst& in : m.insts) {
-            if (in.rec_code != 43 /* GEP */ || in.args.size() < 2 || in.args[0] != param || in.explicit_type != elem) continue;
-            AirInst at = in;
-            at.explicit_type = t_list;
-            at.args = {global, zero};
-            for (size_t k = 1; k < in.args.size(); ++k) at.args.push_back(in.args[k]);
-            in = std::move(at);
-        }
-        AirInst first;  // any other use is of the first element
-        first.rec_code = 43 /* GEP */;
-        first.op_kind = 1;
-        first.explicit_type = t_list;
-        first.args = {global, zero, zero};
-        AirValue at;
-        at.kind = AirValue::Inst;
-        at.type_id = m.values[param].type_id;
-        first.val_idx = add(std::move(at));
-        renamed[param] = first.val_idx;
-        head.push_back(std::move(first));
-        pm.semantic.clear();  // no buffer of the encoder's
-        pm.unused = true;
-        if (!record) {
-            MLR_LOGW("AIR2SPV", "%s: threadgroup memory %s given by the encoder: %u elements of %llu bytes are assumed", fn_name.c_str(),
-                     pm.arg_name.c_str(), list.count, static_cast<unsigned long long>(bytes));
-        }
-    }
-    if (renamed.empty()) return;
-    rename_values(m, renamed);
-    m.insts.insert(m.insts.begin(), std::make_move_iterator(head.begin()), std::make_move_iterator(head.end()));
-}
 void split_resource_array_params(AirModule& m) {
     std::vector<AirInst> head;
     std::unordered_map<uint32_t, uint32_t> renamed;

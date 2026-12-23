@@ -156,7 +156,10 @@
     <string name="switch_movie_network">Games packed by nxnative: movies go through the neural network that touches up every picture, as on the console. Slow on a phone (30 ms a picture and more); without it the decoded movie is shown as it is.</string>
     <string name="switch_shaders_ahead">Games packed by nxnative: a shader is compiled as soon as the game has loaded it, before anything is drawn with it. \"0\" = only at the first draw, and the picture waits for it.</string>
     <string name="switch_factory_objects">Games packed by nxnative: files, texts and shader descriptions the runtime has read for the game are freed after use. \"0\" = they stay in memory until the game ends.</string>
+    <string name="switch_mesh_shaders">On by default: what a game draws with mesh shaders (grass, leaves, ground in some games) is drawn, if the graphics driver offers VK_EXT_mesh_shader. \"0\" = those draws are left out, as up to 0.5.94.</string>
     <string name="switch_metal4_scaler">Games packed by nxnative whose settings ask for MetalFX: the picture is enlarged by MetalFX. \"0\" = the game does not find it and enlarges the picture its own way.</string>
+    <string name="switch_metal4_dlss">Switch 2 games packed by nxnative that use DLSS: the picture is enlarged by the chosen upscaler (FSR, SGSR). \"0\" = simple stretching, blurry but cheaper.</string>
+    <string name="switch_memory_twice">Games packed by nxnative: the same memory can stand at two places at once, for the game and the graphics chip, without copies. Many games with streamed textures need it. \"0\" = such a request is refused.</string>
     <string name="switch_icb_unpack">For comparing. Batches of draws the graphics chip makes itself (Assassin\'s Creed Shadows) go through a copy of the game\'s command buffer, as up to 0.5.88, and not straight from the game\'s tables.</string>
     <string name="switch_join_passes">Speed test: when a game goes on drawing into the same picture in a new step, the graphics chip stays in the same pass instead of writing the picture to memory and reading it back. Path of Exile 2 does this about ten times per frame. Compare the FPS in the same place with it and without it, and look at the edges of smoke, fog and water.</string>
     <string name="switch_pass_overlap">Speed test for Arm\'s Mali: the graphics chip works on the shapes of a render pass while it is still filling in the pixels of the pass before, where nothing the shapes need can come from there. Compare the FPS in the same place with it and without it, and look for shapes that flicker or are missing. Has no effect on other graphics chips.</string>
@@ -484,7 +487,6 @@
     <string name="fire_and_aim_rt">Fire and aim: RT</string>
     <string name="first_game_note">Download it from a store, unpack a .dmg image, choose a folder with a game or run one from a PC.</string>
     <string name="first_what_the_game_would_stand">First what the game would stand still for. Done once.</string>
-    <string name="five_minutes_per_start_at_most">" Five minutes per start at most, the rest later."</string>
     <string name="floating">Floating</string>
     <string name="floating_stick">Floating stick</string>
     <string name="floating_stick_with_run">Floating stick with run</string>
@@ -1653,6 +1655,7 @@
     <string name="the_screen_s_pass_is_cleared">The screen\'s pass is cleared magenta: what the game never draws over stays magenta.</string>
     <string name="the_shader_translator_s_warnings_in">The shader translator\'s warnings in the log, and each such shader\'s AIR and SPIR-V in the dump folder.</string>
     <string name="the_sign_in_was_not_confirmed">The sign-in was not confirmed</string>
+    <string name="the_start_waits_only_for_a">" The start waits only for a part of them, the rest is built while you play."</string>
     <string name="the_steam_account_of_the_stores">The Steam account of the Stores tab. Achievements, friends and online play work through it.</string>
     <string name="the_steam_client_is_not_downloaded">The Steam client is not downloaded.</string>
     <string name="the_steam_client_is_not_downloaded_2">The Steam client is not downloaded yet (Settings, Steam): until then the game starts offline.</string>

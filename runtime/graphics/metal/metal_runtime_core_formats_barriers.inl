@@ -437,7 +437,7 @@ void cmd_transition_image(
         bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | g_mesh_stages.load(std::memory_order_relaxed);
         bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_GENERAL) {
         src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -462,7 +462,7 @@ void cmd_transition_image(
         bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     } else if (new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | g_mesh_stages.load(std::memory_order_relaxed);
         bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     } else if (new_layout == VK_IMAGE_LAYOUT_GENERAL) {
         dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;

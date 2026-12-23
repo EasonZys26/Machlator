@@ -1341,11 +1341,23 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     const uint64_t pg = static_cast<uint64_t>(getpagesize());
     const size_t len = static_cast<size_t>((size + (src & (pg - 1)) + pg - 1) & ~(pg - 1));
     const uintptr_t src_page = static_cast<uintptr_t>(src & ~(pg - 1));
-    MapInfo mi;
-    if (!find_mapping(src_page, mi) || src_page + len > mi.hi) return kInvalidAddress;
     void* want = (flags & kAnywhere) ? nullptr : reinterpret_cast<void*>(*address);
     if (want && reinterpret_cast<uintptr_t>(want) < (uintptr_t{1} << 32)) return kNoSpace;  // ART's heap lives there
     (void)mask;
+    // A piece of the program's memory over a range it has reserved (a console game's virtual memory pool): memory shared with
+    // the GPU can be in two places. A second address anywhere is not worth that much: those callers have another way.
+    if (const auto twice = core::g_memory_twice_hook.load(std::memory_order_acquire); twice && !copy && want && (flags & kOverwrite)) {
+        cold::Change change(want, len);
+        if (twice(reinterpret_cast<void*>(src_page), len, want)) {
+            change.unmapped();
+            *address = reinterpret_cast<uint64_t>(want) + (src & (pg - 1));
+            if (cur_prot) *cur_prot = PROT_READ | PROT_WRITE;
+            if (max_prot) *max_prot = PROT_READ | PROT_WRITE;
+            return kKernSuccess;
+        }
+    }
+    MapInfo mi;
+    if (!find_mapping(src_page, mi) || src_page + len > mi.hi) return kInvalidAddress;
     void* dst = MAP_FAILED;
     if (want && (flags & kOverwrite) && (copy || mi.shared)) core::before_unmap(want, len);
     cold::Change change(want, want && (flags & kOverwrite) ? len : 0);

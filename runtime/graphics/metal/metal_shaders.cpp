@@ -1241,6 +1241,12 @@ FunctionKeys function_keys(const MetallibFunction& fn) {
     };
     const uint8_t st = static_cast<uint8_t>(fn.stage);
     add(&st, 1);
+    // MLR_MESH_BEGIN
+    if (fn.stage == ShaderStage::Mesh || fn.stage == ShaderStage::Object) {
+        const uint64_t id = mesh_translator_id();
+        add(reinterpret_cast<const uint8_t*>(&id), sizeof(id));
+    }
+    // MLR_MESH_END
     add(reinterpret_cast<const uint8_t*>(fn.name.data()), fn.name.size());
     add(fn.bitcode.data(), fn.bitcode.size());
     return {a ? a : 1, b};
@@ -1268,6 +1274,7 @@ std::atomic<bool> g_texel_writes{true};
 std::atomic<bool> g_rbuf_views{false};
 std::atomic<bool> g_image_atomic64{true};
 std::atomic<bool> g_buffer_atomic64{true};
+std::atomic<bool> g_fragment_barycentric{true};
 std::atomic<uint32_t> g_texbuf_slots{kMaxTexBufSlots};  // set_texture_buffer_slots
 std::atomic<bool> g_texel_read_check{false};
 std::atomic<bool> g_helper_texel_reads{false};  // set_helper_texel_reads
@@ -1285,7 +1292,8 @@ std::string disk_cache_variant_suffix() {
     // texel buffer views check the range themselves (texel_read_check, 2026-12-20), 65536 = helper invocations kept
     // through texel reads (helper_texel_reads, Turnip on Adreno 8xx, 2026-12-21), 32768 = the blocks of 16 bound at the
     // buffer's own address (ubo_cbuffers_exact, Mali, 2026-12-22), 131072 = no 64-bit atomics on buffers
-    // (buffer_atomic64, 2026-12-23), 262144 = constant loads stay where they are used (const_hoist, PanVK, 2026-12-23).
+    // (buffer_atomic64, 2026-12-23), 262144 = constant loads stay where they are used (const_hoist, PanVK, 2026-12-23), 524288 = no
+    // barycentric fragment inputs (fragment_barycentric).
     // No suffix = none of them (Turnip on Adreno 6xx / 7xx).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
@@ -1305,7 +1313,8 @@ std::string disk_cache_variant_suffix() {
                        (texel_views_complete() && texel_read_check() ? 8192 : 0) |
                        (helper_texel_reads() ? 65536 : 0) |
                        (buffer_atomic64() ? 0 : 131072) |
-                       (const_hoist() ? 0 : 262144);
+                       (const_hoist() ? 0 : 262144) |
+                       (fragment_barycentric() ? 0 : 524288);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed) & kTranslatorAbCacheBits;
@@ -1453,6 +1462,13 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn, const
 }  // namespace
 
 std::string shader_variant_suffix() { return disk_cache_variant_suffix(); }
+// MLR_MESH_BEGIN
+
+#ifndef MLR_MESH_TRANSLATOR_ID
+#define MLR_MESH_TRANSLATOR_ID 0ULL
+#endif
+uint64_t mesh_translator_id() { return MLR_MESH_TRANSLATOR_ID; }
+// MLR_MESH_END
 
 uint64_t shader_function_key(const MetallibFunction& fn) {
     return function_keys(fn).key;
@@ -1781,6 +1797,10 @@ bool texel_buffer_writes() { return texel_views_complete() && g_texel_writes.loa
 void set_rbuf_views(bool on) { g_rbuf_views.store(on, std::memory_order_relaxed); }
 
 bool rbuf_views() { return g_rbuf_views.load(std::memory_order_relaxed); }
+
+void set_fragment_barycentric(bool on) { g_fragment_barycentric.store(on, std::memory_order_relaxed); }
+
+bool fragment_barycentric() { return g_fragment_barycentric.load(std::memory_order_relaxed); }
 
 void set_image_atomic64(bool on) { g_image_atomic64.store(on, std::memory_order_relaxed); }
 
@@ -2672,6 +2692,12 @@ uint32_t SpirvBuilder::spec_const_u32(uint32_t type_id, uint32_t default_value, 
 uint32_t SpirvBuilder::spec_const_composite(uint32_t type_id, const std::vector<uint32_t>& constituents) {
     uint32_t id = alloc_id();
     push_joined(types_consts_, 51 /* OpSpecConstantComposite */, {type_id, id}, constituents);
+    return id;
+}
+
+uint32_t SpirvBuilder::spec_const_op(uint32_t type_id, uint32_t opcode, const std::vector<uint32_t>& operands) {
+    uint32_t id = alloc_id();
+    push_joined(types_consts_, 52 /* OpSpecConstantOp */, {type_id, id, opcode}, operands);
     return id;
 }
 

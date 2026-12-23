@@ -117,6 +117,7 @@ void writes_locked(MlrMTLRenderCommandEncoder* enc) {
 void before_draw_locked(MlrMTLRenderCommandEncoder* enc) {
     const MlrMTLRenderPipelineState* pso = enc->active_pso;
     if (!pso) return;
+    if (pso->mesh) return writes_locked(enc);  // object and mesh functions are not looked at
     if (((pass_overlap::fn_access(pso->vertex_fn) | pass_overlap::fn_access(pso->fragment_fn)) &
          machlator::gfx::metal::pass_overlap::kWritesMemory) != 0) {
         writes_locked(enc);

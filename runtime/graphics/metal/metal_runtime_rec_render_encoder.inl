@@ -116,6 +116,7 @@ void drop_postponed(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_post
 namespace icb {
 void drop_put_off(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_icb.inl
 }
+namespace meshdesc { void encoder_gone(MlrMTLRenderCommandEncoder* enc); }  // metal_runtime_mesh_desc.inl
 
 // Object destructor of an encoder that took its command buffer's query pool or has put draws off: runs when its last
 // reference goes, which the command buffer holds until the GPU completed it (or until it dies uncommitted), so the pool
@@ -124,6 +125,7 @@ void render_encoder_dtor(objc::ObjcObject* o) {
     auto* enc = static_cast<MlrMTLRenderCommandEncoder*>(o);
     drop_postponed(enc);
     icb::drop_put_off(enc);
+    if (enc->mesh) meshdesc::encoder_gone(enc);
     std::lock_guard lock(g_vis_mtx);
     if (enc->vis_pool && enc->vis_pool_owner) g_vis_pool_free.push_back(enc->vis_pool);
     enc->vis_pool = nullptr;
@@ -1345,7 +1347,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     uint32_t n_deps = 2;
     if (g_split_wait) deps[n_deps++] = kSplitSelfDep;  // barriers between indexed draw chunks
     if (sig.fetch) deps[n_deps++] = kFetchSelfDep;     // by-region barriers between fetch draws
-    if (g_metal4_family.load(std::memory_order_relaxed)) deps[n_deps++] = kOrderSelfDep;
+    if (g_metal4_family.load(std::memory_order_relaxed)) deps[n_deps++] = order_self_dep();
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
     // Vertex shaders write too (storage buffers): an earlier pass's vertex-shader writes are a source, and data
@@ -1376,6 +1378,11 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     deps[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const VkPipelineStageFlags mesh_stages = g_mesh_stages.load(std::memory_order_relaxed);  // part of the cache key
+    deps[0].srcStageMask |= mesh_stages;
+    deps[0].dstStageMask |= mesh_stages;
+    deps[1].srcStageMask |= mesh_stages;
+    deps[1].dstStageMask |= mesh_stages;
     // Only the attachments this pass has (0.2.60): without a depth/stencil attachment the pass's own depth tests are no
     // destination of deps[0] and write nothing deps[1] has to make visible; without colour attachments the same for the
     // colour output. Earlier passes' writes of either kind stay sources of deps[0] (this pass may sample them), and
@@ -1433,11 +1440,11 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             // and copies before this pass's fragment work and attachments only.
             VkSubpassDependency& late = own[rpci.dependencyCount++];
             late = own[0];
-            own[0].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            own[0].srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | mesh_stages;
             own[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            late.srcStageMask &= ~(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            late.srcStageMask &= ~(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | mesh_stages);
             late.dstStageMask &= ~(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
-                                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+                                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | mesh_stages);
             late.dstAccessMask &= ~(VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
                                     VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
         }
@@ -1445,7 +1452,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         rp_key.clear();
         rp_key.reserve(1 + 2 * n_color + ads.size() * 7);
         rp_key.push_back(n_color | (sig.fetch ? 0x80000000u : 0u) | (overlapping ? 0x40000000u : 0u) |
-                         (resolves_inside ? 0x20000000u : 0u) | (sig.samples << 8));
+                         (resolves_inside ? 0x20000000u : 0u) | (mesh_stages ? 0x10000000u : 0u) | (sig.samples << 8));
         for (uint32_t i = 0; i < n_color; ++i) rp_key.push_back(crefs[i].attachment);
         for (uint32_t i = 0; i < n_color && resolves_inside; ++i) rp_key.push_back(rrefs[i].attachment);
         for (const auto& ad : ads) {

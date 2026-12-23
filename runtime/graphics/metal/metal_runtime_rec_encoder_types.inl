@@ -257,6 +257,8 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // holds them, as Metal 4 asks) and the version of each this encoder has copied.
     void* m4_table[2]{};
     uint64_t m4_version[2]{};
+    mtl4::KeptBuffer<MlrMTLBuffer> m4_indices{};  // until the encoder ends
+    meshdesc::EncoderState* mesh = nullptr;  // arguments of the object and mesh stages; null: none were set
     MlrMTLTexture* bg3_copy_src = nullptr;  // bg3fx: the pass's only draw was left out; copied into fg_color0 at its end
     // Phase 2 item 4 (docs/runtime-audit.md). Zero (calloc) = nothing pending / nothing known.
     // R10: g_pass_trace has an entry for this encoder (written by cb_render_encoder_impl or enc_set_pso; a sub-encoder
@@ -335,6 +337,7 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     // setStageInRegion: the size of the region (0 = never set). A dispatchThreadgroups of a pipeline with a stage-in
     // descriptor runs only the threads inside it (cenc_dispatch).
     uint32_t stage_in_grid[3]{};
+    uint32_t threadgroup_words[kThreadgroupArgs]{};  // setThreadgroupMemoryLength:atIndex:, in 32-bit words (0 = never set)
     uint64_t cs_buf_base[32]{};
     uint64_t cs_span[32]{};  // the handle of a buffer that spans a sparse heap (heapmem::back_bound), else 0
     UboSlot cs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)

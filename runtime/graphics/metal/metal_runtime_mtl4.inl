@@ -5,7 +5,7 @@
 // and without MTLGPUFamilyMetal4 it stops at its first texture ("has no Metal 4, which the NVN layer needs", log of
 // 2026-12-22 131300). Off for every other program (offer_metal4): a game that finds Metal 4 may choose it over the
 // Metal it runs well with here, and this is not all of it. Not there: MTL4Compiler (the program then builds its
-// pipelines through the MTLDevice; there is one for MetalFX alone, turn_on_scaler), mesh draws, colour attachment maps,
+// pipelines through the MTLDevice; there is one for MetalFX alone, turn_on_scaler), colour attachment maps,
 // depth bounds, vertex amplification, sparse textures, tensors, timestamps (a counter heap exists and holds zeros).
 //
 // Every object works through the runtime's Metal 3 one:
@@ -43,8 +43,9 @@ void release(void* o) {
 }
 
 // --- Buffers by address ------------------------------------------------------------------------------------------------
-// +1; null when no live buffer holds the address. `off`: where in the buffer it lies.
-MlrMTLBuffer* buffer_at_address(uint64_t addr, uint64_t len, uint64_t& off) {
+// +1; null when no live buffer holds the address. `off`: where in the buffer it lies. `size`: the buffer's, `gen`: the
+// state of the table it was found in.
+MlrMTLBuffer* buffer_at_address(uint64_t addr, uint64_t len, uint64_t& off, uint64_t* size = nullptr, uint64_t* gen = nullptr) {
     if (addr == 0) return nullptr;
     std::lock_guard lock(g_buf_range_mtx);
     const auto it = range_holding(g_buf_ranges, addr, len);
@@ -52,17 +53,21 @@ MlrMTLBuffer* buffer_at_address(uint64_t addr, uint64_t len, uint64_t& off) {
     auto* b = static_cast<MlrMTLBuffer*>(it->second.obj);
     if (!objc::try_retain_object(b)) return nullptr;  // its last release has begun
     off = addr - it->first;
+    if (size) *size = it->second.size;
+    if (gen) *gen = g_buf_range_gen.load(std::memory_order_acquire);  // changes only under the lock
     return b;
+}
+void no_buffer_for(const char* what, uint64_t addr, uint64_t len) {
+    static std::atomic<uint32_t> s_warn{0};
+    if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW(kTag, "Metal 4: no buffer holds the %s at 0x%llx (%llu bytes): the command is left out", what,
+                 static_cast<unsigned long long>(addr), static_cast<unsigned long long>(len));
+    }
 }
 struct HeldBuffer : HeldAt<MlrMTLBuffer, &release> {
     HeldBuffer(uint64_t addr, uint64_t len, const char* what)
         : HeldAt([&](uint64_t& at) { return buffer_at_address(addr, len, at); }) {
-        if (buf) return;
-        static std::atomic<uint32_t> s_warn{0};
-        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
-            MLR_LOGW(kTag, "Metal 4: no buffer holds the %s at 0x%llx (%llu bytes): the command is left out", what,
-                     static_cast<unsigned long long>(addr), static_cast<unsigned long long>(len));
-        }
+        if (!buf) no_buffer_for(what, addr, len);
     }
 };
 
@@ -134,6 +139,19 @@ void before_draw(MlrMTLRenderCommandEncoder* enc) {
         }
     }
 }
+// The same for a draw with a mesh pipeline, whose object and mesh functions have tables of their own.
+void before_mesh_draw(MlrMTLRenderCommandEncoder* enc) {
+    before_draw(enc);
+    if (!enc->mesh) return;
+    for (int s = 0; s < 2; ++s) {
+        auto* t = static_cast<ArgumentTable*>(enc->mesh->m4_table[s]);
+        if (!t || enc->mesh->m4_version[s] == t->st.version) continue;
+        enc->mesh->m4_version[s] = t->st.version;
+        // The object function has no buffer addresses in the push constants (meshdesc::put_address).
+        if (copy_table(t->st, enc->mesh->args[s], s == meshdesc::kObject ? 0 : kPcInlineBufs)) enc->mesh->dirty[s] = true;
+        note_high_textures(t->st);
+    }
+}
 uint64_t index_bytes(uint64_t count, uint64_t type) { return count * (type == 0 ? 2 : 4); }
 
 void renc_draw(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t prim, uint64_t start, uint64_t count) {
@@ -157,11 +175,21 @@ void renc_draw_indirect(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t prim, uin
 }
 void draw_indexed(MlrMTLRenderCommandEncoder* enc, uint64_t prim, uint64_t count, uint64_t type, uint64_t addr, uint64_t len,
                   uint64_t inst, int64_t base_vertex, uint64_t base_inst) {
-    if (count == 0 || inst == 0) return;
-    const HeldBuffer ib(addr, std::min(len, index_bytes(count, type)), "index buffer");
-    if (!ib.buf) return;
+    if (!enc || count == 0 || inst == 0) return;
+    const uint64_t bytes = std::min(len, index_bytes(count, type));
+    auto& ib = enc->m4_indices;
+    if (!ib.holds(addr, bytes, g_buf_range_gen.load(std::memory_order_acquire))) {
+        uint64_t off = 0, size = 0, gen = 0;
+        MlrMTLBuffer* const b = buffer_at_address(addr, bytes, off, &size, &gen);
+        if (!b) return no_buffer_for("index buffer", addr, bytes);
+        ib.keep(b, addr - off, size, gen, &release);
+    }
     before_draw(enc);
-    enc_draw_indexed_impl(enc, prim, count, type, ib.buf, ib.off, inst, base_vertex, base_inst);
+    enc_draw_indexed_impl(enc, prim, count, type, ib.buf, addr - ib.base, inst, base_vertex, base_inst);
+}
+void renc_end(MlrMTLRenderCommandEncoder* enc, SEL s) {
+    enc_end_encoding(enc, s);
+    if (enc) enc->m4_indices.drop(&release);
 }
 void renc_indexed(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t prim, uint64_t count, uint64_t type, uint64_t addr,
                   uint64_t len) {
@@ -189,27 +217,50 @@ void renc_set_table(MlrMTLRenderCommandEncoder* enc, SEL, ArgumentTable* t, uint
         enc->m4_table[s] = t;
         enc->m4_version[s] = 0;
     }
+    for (int s = 0; s < 2; ++s) {  // MTLRenderStageObject 8, Mesh 16
+        if (!(stages & (8ull << s)) || (enc->mesh ? enc->mesh->m4_table[s] : nullptr) == t) continue;
+        meshdesc::EncoderState* m = meshdesc::state_of(enc);
+        m->m4_table[s] = t;
+        m->m4_version[s] = 0;
+    }
+}
+void renc_mesh_groups(MlrMTLRenderCommandEncoder* enc, SEL, MTLSize groups, MTLSize per_object, MTLSize per_mesh) {
+    before_mesh_draw(enc);
+    meshdesc::draw(enc, "drawMeshThreadgroups", {.size = groups}, per_object, per_mesh);
+}
+void renc_mesh_threads(MlrMTLRenderCommandEncoder* enc, SEL, MTLSize threads, MTLSize per_object, MTLSize per_mesh) {
+    before_mesh_draw(enc);
+    meshdesc::draw(enc, "drawMeshThreads", {.size = threads, .threads = true}, per_object, per_mesh);
+}
+void renc_mesh_indirect(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t args, MTLSize per_object, MTLSize per_mesh) {
+    const HeldBuffer a(args, 12, "arguments of an indirect mesh draw");
+    if (!a.buf) return;
+    before_mesh_draw(enc);
+    meshdesc::draw(enc, "drawMeshThreadgroupsIndirect", {.args = a.buf, .args_at = a.off}, per_object, per_mesh);
 }
 
-// Draws whose vertex shader writes after or before other draws of the same pass. MTLStages: vertex 1, object 4, mesh 8.
+// Draws whose vertex (object, mesh) shader writes after or before other draws of the same pass. MTLStages has the numbers of
+// MTLRenderStages: vertex 1, object 8, mesh 16.
 void renc_order_draws(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t after, uint64_t, uint64_t) {
     if (!enc || !enc->rec || !enc->in_render_pass || enc->rec->cmd == VK_NULL_HANDLE) return;  // no draw before it
-    if (!(after & 1)) {
+    if (!(after & (1 | 8 | 16))) {
         missing("order", "a barrier inside a pass after another stage than the vertex stage: left out");
         return;
     }
     record_postponed(enc);  // the draws put off so far are among those the barrier follows
+    const VkSubpassDependency dep = order_self_dep();
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = kOrderSelfDep.srcAccessMask;
-    mb.dstAccessMask = kOrderSelfDep.dstAccessMask;
+    mb.srcAccessMask = dep.srcAccessMask;
+    mb.dstAccessMask = dep.dstAccessMask;
     RecGuard rg(enc->rec);
-    vkCmdPipelineBarrier(enc->rec->cmd, kOrderSelfDep.srcStageMask, kOrderSelfDep.dstStageMask, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    vkCmdPipelineBarrier(enc->rec->cmd, dep.srcStageMask, dep.dstStageMask, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 void register_render_encoder() {
     g_cls_renc = objc::register_class("MlrMTL4RenderCommandEncoder", g_cls_render_enc, sizeof(MlrMTLRenderCommandEncoder));
     const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_renc, sel, reinterpret_cast<IMP>(fn)); };
     on("setArgumentTable:atStages:", &renc_set_table);
+    on("endEncoding", &renc_end);
     on("drawPrimitives:vertexStart:vertexCount:", &renc_draw);
     on("drawPrimitives:vertexStart:vertexCount:instanceCount:", &renc_draw_inst);
     on("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", &renc_draw_base);
@@ -241,9 +292,9 @@ void register_render_encoder() {
         if (map) missing("map", "a colour attachment map: the shader's outputs go to the attachments of their own numbers");
     });
     on("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-       +[](void*, SEL, MTLSize, MTLSize, MTLSize) { missing("mesh", "a draw with a mesh shader: left out"); });
-    on("drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-       +[](void*, SEL, uint64_t, MTLSize, MTLSize) { missing("mesh", "a draw with a mesh shader: left out"); });
+       &renc_mesh_groups);
+    on("drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &renc_mesh_threads);
+    on("drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &renc_mesh_indirect);
 }
 
 // --- MTL4ComputeCommandEncoder -----------------------------------------------------------------------------------------
@@ -709,6 +760,64 @@ void function_desc_property(objc::ObjcClass* c, const char* getter, const char* 
     }));
 }
 
+// MTL4MeshRenderPipelineDescriptor: the attachments and formats are the Metal 3 descriptor's.
+struct MeshPipelineValues {
+    uint64_t payload, max_object, max_mesh, max_groups;
+    MTLSize required_object, required_mesh;
+    bool whole_object, whole_mesh, link_object, link_mesh, link_fragment;
+    int64_t mapping, indirect;
+};
+struct MeshPipelineDesc : MlrMTLRenderPipelineDescriptor {
+    void* part[6] = {};  // +1: the descriptors of the functions and of what is linked to them
+    MeshPipelineValues v{};
+};
+void mesh_desc_drop(MeshPipelineDesc* d) {
+    for (void*& p : d->part) release(std::exchange(p, nullptr));
+}
+void* mesh_desc_init(MeshPipelineDesc* d, SEL s) {
+    if (!d || !psodesc_init(d, s)) return nullptr;
+    for (void*& p : d->part) p = nullptr;
+    d->v = {};
+    objc::set_object_dtor(d, +[](objc::ObjcObject* o) {
+        mesh_desc_drop(static_cast<MeshPipelineDesc*>(o));
+        psodesc_dtor(o);
+    });
+    return d;
+}
+void* mesh_desc_copy(MeshPipelineDesc* s, SEL sel, void*) {
+    auto* d = static_cast<MeshPipelineDesc*>(mesh_desc_init(static_cast<MeshPipelineDesc*>(objc::alloc_object(s->isa, sizeof(MeshPipelineDesc))), sel));
+    for (size_t i = 0; s->color_attachments && i < d->color_attachments->atts.size(); ++i) {
+        auto *to = d->color_attachments->atts[i], *from = s->color_attachments->atts[i];
+        if (!from) continue;
+        const objc::ObjcObject head = *static_cast<objc::ObjcObject*>(to);
+        *to = *from;
+        *static_cast<objc::ObjcObject*>(to) = head;
+    }
+    d->depth_pixel_format = s->depth_pixel_format;
+    d->stencil_pixel_format = s->stencil_pixel_format;
+    d->sample_count = s->sample_count;
+    d->rasterization_enabled = s->rasterization_enabled;
+    d->alpha_to_coverage = s->alpha_to_coverage;
+    d->alpha_to_one = s->alpha_to_one;
+    d->v = s->v;
+    for (size_t i = 0; i < std::size(d->part); ++i) d->part[i] = s->part[i] ? send(s->part[i], "copy") : nullptr;
+    return d;
+}
+template <int I>
+void mesh_desc_part(objc::ObjcClass* c, const char* getter, const char* setter) {
+    objc::register_method(c, getter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL) -> void* { return d ? d->part[I] : nullptr; }));
+    objc::register_method(c, setter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL, void* v) {
+        if (!d || d->part[I] == v) return;
+        release(std::exchange(d->part[I], v ? send(v, "copy") : nullptr));
+    }));
+}
+template <auto Field>
+void mesh_desc_value(objc::ObjcClass* c, const char* getter, const char* setter) {
+    using V = std::remove_reference_t<decltype(std::declval<MeshPipelineValues&>().*Field)>;
+    objc::register_method(c, getter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL) -> V { return d ? d->v.*Field : V{}; }));
+    objc::register_method(c, setter, reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL, V v) { if (d) d->v.*Field = v; }));
+}
+
 void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     const auto reg = [&](const char* name, objc::ObjcClass* super, size_t size) {
         objc::ObjcClass* c = objc::register_class(name, super, size);
@@ -789,6 +898,38 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
     }));
     Prop<&ComputeDesc::max_threads>::add(cp, "maxTotalThreadsPerThreadgroup", "setMaxTotalThreadsPerThreadgroup:");
     Prop<&ComputeDesc::multiple>::add(cp, "threadGroupSizeIsMultipleOfThreadExecutionWidth", "setThreadGroupSizeIsMultipleOfThreadExecutionWidth:");
+
+    // A mesh pipeline for a compiler of Metal 4: kept and read back, as the compute one.
+    objc::ObjcClass* mp = reg("MTL4MeshRenderPipelineDescriptor", g_cls_pso_desc, sizeof(MeshPipelineDesc));
+    objc::register_method(mp, "init", reinterpret_cast<IMP>(&mesh_desc_init));
+    objc::register_method(mp, "reset", reinterpret_cast<IMP>(+[](MeshPipelineDesc* d, SEL s) {
+        if (!d) return;
+        mesh_desc_drop(d);
+        psodesc_reset(d, s);
+        d->v = {};
+    }));
+    objc::register_method(mp, "copyWithZone:", reinterpret_cast<IMP>(&mesh_desc_copy));
+    mesh_desc_part<0>(mp, "objectFunctionDescriptor", "setObjectFunctionDescriptor:");
+    mesh_desc_part<1>(mp, "meshFunctionDescriptor", "setMeshFunctionDescriptor:");
+    mesh_desc_part<2>(mp, "fragmentFunctionDescriptor", "setFragmentFunctionDescriptor:");
+    mesh_desc_part<3>(mp, "objectStaticLinkingDescriptor", "setObjectStaticLinkingDescriptor:");
+    mesh_desc_part<4>(mp, "meshStaticLinkingDescriptor", "setMeshStaticLinkingDescriptor:");
+    mesh_desc_part<5>(mp, "fragmentStaticLinkingDescriptor", "setFragmentStaticLinkingDescriptor:");
+    mesh_desc_value<&MeshPipelineValues::payload>(mp, "payloadMemoryLength", "setPayloadMemoryLength:");
+    mesh_desc_value<&MeshPipelineValues::max_object>(mp, "maxTotalThreadsPerObjectThreadgroup", "setMaxTotalThreadsPerObjectThreadgroup:");
+    mesh_desc_value<&MeshPipelineValues::max_mesh>(mp, "maxTotalThreadsPerMeshThreadgroup", "setMaxTotalThreadsPerMeshThreadgroup:");
+    mesh_desc_value<&MeshPipelineValues::max_groups>(mp, "maxTotalThreadgroupsPerMeshGrid", "setMaxTotalThreadgroupsPerMeshGrid:");
+    mesh_desc_value<&MeshPipelineValues::required_object>(mp, "requiredThreadsPerObjectThreadgroup", "setRequiredThreadsPerObjectThreadgroup:");
+    mesh_desc_value<&MeshPipelineValues::required_mesh>(mp, "requiredThreadsPerMeshThreadgroup", "setRequiredThreadsPerMeshThreadgroup:");
+    mesh_desc_value<&MeshPipelineValues::whole_object>(mp, "objectThreadgroupSizeIsMultipleOfThreadExecutionWidth",
+                                                       "setObjectThreadgroupSizeIsMultipleOfThreadExecutionWidth:");
+    mesh_desc_value<&MeshPipelineValues::whole_mesh>(mp, "meshThreadgroupSizeIsMultipleOfThreadExecutionWidth",
+                                                     "setMeshThreadgroupSizeIsMultipleOfThreadExecutionWidth:");
+    mesh_desc_value<&MeshPipelineValues::link_object>(mp, "supportObjectBinaryLinking", "setSupportObjectBinaryLinking:");
+    mesh_desc_value<&MeshPipelineValues::link_mesh>(mp, "supportMeshBinaryLinking", "setSupportMeshBinaryLinking:");
+    mesh_desc_value<&MeshPipelineValues::link_fragment>(mp, "supportFragmentBinaryLinking", "setSupportFragmentBinaryLinking:");
+    mesh_desc_value<&MeshPipelineValues::mapping>(mp, "colorAttachmentMappingState", "setColorAttachmentMappingState:");
+    mesh_desc_value<&MeshPipelineValues::indirect>(mp, "supportIndirectCommandBuffers", "setSupportIndirectCommandBuffers:");
 
     // The attachments, sizes and the visibility buffer are the Metal 3 descriptor's.
     objc::ObjcClass* rp = reg("MTL4RenderPassDescriptor", g_cls_rp_desc, sizeof(MlrMTLRenderPassDescriptor));
@@ -907,13 +1048,11 @@ void turn_on(loader::SymbolResolver& resolver) {
     MLR_LOGI(kTag, "Metal 4: on for this program (the part it draws with, metal_runtime_mtl4.inl)");
 }
 
-// MetalFX's spatial scaler with Metal 4 command buffers (offer_metal4_scaler). A program makes one with
-// newSpatialScalerWithDevice:compiler:, and none without an MTL4Compiler. The object given for it makes no pipeline: the
-// scaler's are the runtime's own.
-void turn_on_scaler() {
-    objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
-    if (!g_on.load(std::memory_order_acquire) || !nsobj || g_fx_metal4_spatial.load(std::memory_order_relaxed)) return;
-    static objc::ObjcClass* const s_compiler = objc::register_class("MlrMTL4ScalerCompiler", nsobj, sizeof(objc::ObjcObject));
+// MetalFX's scalers with Metal 4 command buffers. A program makes one with new...ScalerWithDevice:compiler:, and none
+// without an MTL4Compiler. The object given for it makes no pipeline: the scaler's are the runtime's own.
+void register_scaler_compiler() {
+    static objc::ObjcClass* const s_compiler =
+        objc::register_class("MlrMTL4ScalerCompiler", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
     objc::register_method(s_compiler, "device", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return g_default_device; }));
     objc::register_method(s_compiler, "label", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_device, "newCompilerWithDescriptor:error:",
@@ -921,8 +1060,11 @@ void turn_on_scaler() {
                               if (err) *err = nullptr;
                               return objc::alloc_object(s_compiler, sizeof(objc::ObjcObject));
                           }));
-    // The classic command buffer behind a Metal 4 one is what the scaler records into; a classic one is taken as before.
-    objc::register_method(g_cls_fx_spatial, "encodeToCommandBuffer:",
+}
+
+// The classic command buffer behind a Metal 4 one is what the scaler records into; a classic one is taken as before.
+void register_scaler_encode(objc::ObjcClass* scaler) {
+    objc::register_method(scaler, "encodeToCommandBuffer:",
                           reinterpret_cast<IMP>(+[](MlrMTLFXScaler* s, SEL, objc::ObjcObject* to) {
                               if (!s || !to) return;
                               auto* cb = to->isa == g_cls_cb ? static_cast<CommandBuffer*>(to)->cb
@@ -934,8 +1076,34 @@ void turn_on_scaler() {
                               note_other_work(cb);
                               mtlfx::encode(s, cb);
                           }));
+}
+
+// offer_metal4_scaler.
+void turn_on_scaler() {
+    if (!g_on.load(std::memory_order_acquire) || g_fx_metal4_spatial.load(std::memory_order_relaxed)) return;
+    register_scaler_compiler();
+    register_scaler_encode(g_cls_fx_spatial);
     g_fx_metal4_spatial.store(true, std::memory_order_relaxed);
     MLR_LOGI(kTag, "Metal 4: MetalFX's spatial scaler is offered to this program");
+}
+
+// offer_metal4_temporal_scaler. The device has no compiler until the program asks how far the temporal scaler reaches, which
+// it does before it makes its first one: a program that looked for a compiler to build its pipelines with, at its start,
+// has found none by then and goes on without.
+void turn_on_temporal_scaler() {
+    if (!g_on.load(std::memory_order_acquire) || g_fx_metal4_temporal.load(std::memory_order_relaxed)) return;
+    register_scaler_encode(g_cls_fx_temporal);
+    objc::register_class_method(g_cls_fx_temporal_desc, "supportedInputContentMinScaleForDevice:",
+                                reinterpret_cast<IMP>(+[](objc::ObjcClass*, SEL, void*) -> float {
+                                    static std::once_flag s_once;
+                                    std::call_once(s_once, [] {
+                                        register_scaler_compiler();
+                                        MLR_LOGI(kTag, "Metal 4: the program is about to use MetalFX's temporal scaler (DLSS of a Switch 2 game)");
+                                    });
+                                    return kFxSupportedMinScale;
+                                }));
+    g_fx_metal4_temporal.store(true, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "Metal 4: MetalFX's temporal scaler is offered to this program");
 }
 
 }  // namespace mtl4

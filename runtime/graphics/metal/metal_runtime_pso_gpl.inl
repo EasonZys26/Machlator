@@ -627,7 +627,7 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                           return true;
                                       });
     const VaryingLink link = fn_varying_link(vs_fn, fs_fn);
-    const std::string pr_key = "P|" + gpl_fn_key(vs_fn) + "|" + rpb + (depth_clamp ? "|c" : "") + (link.moved ? "|" + link.key() : "");
+    const std::string pr_key = "P|" + gpl_fn_key(vs_fn) + "|" + rpb + (depth_clamp ? "|c" : "") + (link.changes_module() ? "|" + link.key() : "");
     const auto make_pr = [&] {
         return gpl_lib(pr_key, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT, vs_fn,
                                       [&](VkGraphicsPipelineCreateInfo& g, std::vector<VkShaderModule>& temp,
@@ -637,7 +637,7 @@ VkPipeline gpl_link(MlrMTLFunction* vs_fn, MlrMTLFunction* fs_fn, bool raster, c
                                           s = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
                                           s.stage = VK_SHADER_STAGE_VERTEX_BIT;
                                           s.pName = "main";
-                                          by_id = by_id && !link.moved && fn_has_identifier(vs_fn);
+                                          by_id = by_id && !link.changes_module() && fn_has_identifier(vs_fn);
                                           if (by_id) {
                                               fn_stage_by_identifier(vs_fn, s, idci);
                                           } else {

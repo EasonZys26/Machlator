@@ -63,7 +63,8 @@ struct VkAllocatedBuffer {
     uint32_t mem_type = UINT32_MAX;
     // A sparse placement heap's buffer (MemoryPlacement::sparse): every such buffer has device addresses of its own over
     // the memory it shares with the heap's others. alias_addr names its first byte by heap and offset instead, so
-    // overlaps between them can be told (0: device_address does). sparse_span: it is the heap's own buffer over the
+    // overlaps between them can be told (0: device_address does); buffers over the program's own memory have one too, by
+    // allocation and offset. sparse_span: it is the heap's own buffer over the
     // whole of it (metal_runtime_heap_rules.hpp) and backs nothing itself, so what the GPU is to write through it needs memory first (heapmem::back_range).
     uint64_t alias_addr = 0;
     bool sparse_span = false;
@@ -99,6 +100,8 @@ struct MemoryPlacement {
     uint64_t alias_addr = 0;   // ... VkAllocatedBuffer::alias_addr
     bool sparse_span = false;  // ... VkAllocatedBuffer::sparse_span
 };
+// alias_addr of a buffer put together from several memory objects: it may share bytes with any other buffer.
+inline constexpr uint64_t kAliasUnknown = ~uint64_t{0};
 struct MemoryPlaceRequest {
     uint64_t handle = 0;  // the new VkBuffer / VkImage
     VkMemoryRequirements req{};
@@ -270,6 +273,9 @@ public:
     // MACHLATOR_SPARSE_HEAPS=1, read in init()): on when the driver offers sparse buffers with aliased residency on the
     // graphics queue and placed memory maps (VK_EXT_map_memory_placed); its features are enabled only then.
     bool sparse_heaps() const { return sparse_heaps_; }
+    // With placed maps for a program that shares its memory (set_placed_maps_requested): a buffer may be put together from
+    // pieces of several allocations (bind_sparse_buffers). Off with MACHLATOR_MEMORY_TWICE=0.
+    bool sparse_pieces() const { return sparse_pieces_; }
     // Alignment of an address map_block_at() may map at (minPlacedMemoryMapAlignment).
     VkDeviceSize placed_map_alignment() const { return placed_map_align_; }
     // Maps the whole of `mem` at `addr` (MAP_FIXED over what is there, e.g. an anonymous reservation of the caller).
@@ -510,6 +516,13 @@ public:
     bool depth_clamp_enabled() const { return has_depth_clamp_; }
     // tessellationShader feature (enabled whenever offered): Metal drawPatches pipelines (metal_tess.hpp).
     bool tessellation_enabled() const { return has_tessellation_; }
+    // VK_EXT_mesh_shader with taskShader and meshShader (metal_runtime_mesh_desc.inl), its limits, its two draw calls, and
+    // why it is not there (null when it is).
+    bool mesh_shaders_enabled() const { return has_mesh_shaders_; }
+    const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_shader_props() const { return mesh_props_; }
+    PFN_vkCmdDrawMeshTasksEXT draw_mesh_tasks() const { return draw_mesh_tasks_; }
+    PFN_vkCmdDrawMeshTasksIndirectEXT draw_mesh_tasks_indirect() const { return draw_mesh_tasks_indirect_; }
+    const char* mesh_shaders_off_reason() const { return mesh_off_reason_; }
     // VK_EXT_rasterization_order_attachment_access (or the ARM one) with rasterizationOrderColorAttachmentAccess:
     // framebuffer fetch reads attachments in primitive order (metal runtime kFetchSet).
     bool raster_order_color_enabled() const { return has_raster_order_color_; }
@@ -539,6 +552,8 @@ public:
     // VK_EXT_shader_image_atomic_int64 enabled with shaderImageInt64Atomics, and R64_UINT storage images take atomics
     // (Metal ulong texture atomics through R64_UINT views, metal_shaders.hpp kR64Binding).
     bool image_atomic_int64() const { return has_image_atomic64_; }
+    // VK_KHR_fragment_shader_barycentric enabled ([[barycentric_coord]]).
+    bool fragment_barycentric() const { return has_barycentric_; }
     // shaderBufferInt64Atomics enabled (with shaderInt64): 64-bit atomics on buffers.
     bool buffer_atomic_int64() const { return has_buffer_atomic64_; }
     // pipelineCreationCacheControl (Vulkan 1.3): VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks the
@@ -710,6 +725,11 @@ private:
     bool has_depth_bias_clamp_ = false;
     bool has_depth_clamp_ = false;
     bool has_tessellation_ = false;
+    bool has_mesh_shaders_ = false;
+    const char* mesh_off_reason_ = nullptr;
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props_{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+    PFN_vkCmdDrawMeshTasksEXT draw_mesh_tasks_ = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectEXT draw_mesh_tasks_indirect_ = nullptr;
     bool has_raster_order_color_ = false;
     bool swapchain_input_attachment_ = false;
     bool has_occlusion_precise_ = false;
@@ -743,10 +763,12 @@ private:
     bool has_exec_props_ = false;
     bool has_gpl_ = false;
     bool has_image_atomic64_ = false;
+    bool has_barycentric_ = false;
     bool has_buffer_atomic64_ = false;
     bool has_dmabuf_export_ = false;
     bool has_memory_fd_ = false;  // VK_KHR_external_memory_fd is enabled
     bool sparse_heaps_ = false;              // see sparse_heaps()
+    bool sparse_pieces_ = false;             // see sparse_pieces()
     bool placed_maps_requested_ = false;
     bool placed_maps_ = false;               // see placed_maps(); always on with sparse_heaps_
     VkDeviceSize placed_map_align_ = 4096;   // see placed_map_alignment()

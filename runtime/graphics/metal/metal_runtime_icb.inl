@@ -648,11 +648,12 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
 }
 
 // -[MTLRenderCommandEncoder memoryBarrierWithScope:afterStages:beforeStages:] (and ...WithResources:): a barrier inside
-// the pass, only in processes that made an ICB (the executions above have barriers of their own; other games ran
+// the pass, only in processes that made an ICB or a mesh pipeline (the executions above have barriers of their own; other games ran
 // without this one so far, and it stays so for them). MTLRenderStages: Vertex 1, Fragment 2, Tile 4, Object 8, Mesh
 // 16; MTLBarrierScope: Buffers 1, Textures 2, RenderTargets 4.
 void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint64_t after, uint64_t before) {
-    if (g_made.load(std::memory_order_relaxed) == 0) return;
+    const VkPipelineStageFlags mesh = g_mesh_stages.load(std::memory_order_relaxed);
+    if (g_made.load(std::memory_order_relaxed) == 0 && mesh == 0) return;
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
     // The barrier after an encoding draw that has been put off: recorded with it, if ever.
     if (enc->icb_work && !enc->rec->vertex_writes && std::exchange(enc->icb_work->barrier_due, false)) return;
@@ -660,6 +661,8 @@ void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint
     VkPipelineStageFlags src = 0, dst = 0;
     VkAccessFlags sa = VK_ACCESS_SHADER_WRITE_BIT, da = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     if (after & (1 | 8 | 16)) src |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    if (after & (8 | 16)) src |= mesh;
+    if (before & (8 | 16)) dst |= mesh;
     if (after & (2 | 4)) src |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     if (before & (1 | 8 | 16)) {
         dst |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;

@@ -154,7 +154,10 @@
     <string name="switch_movie_network">Juegos empaquetados por nxnative: los vídeos pasan por la red neuronal que retoca cada imagen, como en la consola. Lento en un teléfono (30 ms por imagen o más); sin ella se muestra el vídeo decodificado tal cual.</string>
     <string name="switch_shaders_ahead">Juegos empaquetados por nxnative: un sombreador se compila en cuanto el juego lo ha cargado, antes de dibujar con él. \"0\" = solo en el primer dibujo, y la imagen lo espera.</string>
     <string name="switch_factory_objects">Juegos empaquetados por nxnative: los archivos, textos y descripciones de sombreadores leídos para el juego se liberan tras usarlos. \"0\" = quedan en memoria hasta que termina el juego.</string>
+    <string name="switch_mesh_shaders">Activado por defecto: lo que un juego dibuja con mesh shaders (hierba, hojas, el suelo en algunos juegos) se dibuja si el controlador gráfico ofrece VK_EXT_mesh_shader. \"0\" = esos dibujos se omiten, como hasta la 0.5.94.</string>
     <string name="switch_metal4_scaler">Juegos empaquetados por nxnative con MetalFX elegido en sus ajustes: MetalFX amplía la imagen. \"0\" = el juego no lo encuentra y amplía la imagen a su manera.</string>
+    <string name="switch_metal4_dlss">Juegos de Switch 2 empaquetados por nxnative que usan DLSS: la imagen la amplía el escalador elegido (FSR, SGSR). \"0\" = un estirado simple, borroso pero más barato.</string>
+    <string name="switch_memory_twice">Juegos empaquetados por nxnative: la misma memoria puede estar en dos sitios a la vez, para el juego y para el chip gráfico, sin copias. Muchos juegos con texturas cargadas sobre la marcha la necesitan. \"0\" = se rechaza esa petición.</string>
     <string name="switch_icb_unpack">Para comparar. Los lotes de dibujos que prepara el propio chip gráfico (Assassin\'s Creed Shadows) pasan por una copia del búfer de comandos del juego, como hasta la 0.5.88, y no directamente desde las tablas del juego.</string>
     <string name="switch_join_passes">Prueba de velocidad: cuando un juego sigue dibujando en la misma imagen en un paso nuevo, el chip gráfico continúa en la misma pasada en vez de escribir la imagen en la memoria y volver a leerla. Path of Exile 2 lo hace unas diez veces por fotograma. Compare los FPS en el mismo lugar con ella y sin ella, y fíjese en los bordes del humo, la niebla y el agua.</string>
     <string name="switch_pass_overlap">Prueba de velocidad para Mali de Arm: el chip gráfico procesa las formas de una pasada mientras todavía rellena los píxeles de la anterior, allí donde nada de lo que necesitan puede venir de ella. Compare los FPS en el mismo lugar con ella y sin ella, y fíjese en si hay formas que parpadean o faltan. No tiene efecto en otros chips gráficos.</string>
@@ -484,7 +487,6 @@
     <string name="fire_and_aim_rt">Disparar y apuntar: RT</string>
     <string name="first_game_note">Descárgalo de una tienda, extrae una imagen .dmg, elige una carpeta con un juego o ejecuta uno desde un PC.</string>
     <string name="first_what_the_game_would_stand">Primero, aquello por lo que el juego se detendría. Se hace una vez.</string>
-    <string name="five_minutes_per_start_at_most">" Cinco minutos por inicio como máximo, el resto después."</string>
     <string name="floating">Flotante</string>
     <string name="floating_stick">Joystick flotante</string>
     <string name="floating_stick_with_run">Joystick flotante con carrera</string>
@@ -1616,6 +1618,7 @@
     <string name="the_screen_s_pass_is_cleared">La pasada de la pantalla se rellena de magenta: lo que el juego nunca cubre al dibujar sigue magenta.</string>
     <string name="the_shader_translator_s_warnings_in">Las advertencias del traductor de sombreadores en el registro, y el AIR y el SPIR-V de cada uno de esos sombreadores en la carpeta de volcados.</string>
     <string name="the_sign_in_was_not_confirmed">El inicio de sesión no fue confirmado</string>
+    <string name="the_start_waits_only_for_a">" El inicio solo espera una parte, el resto se prepara mientras juegas."</string>
     <string name="the_steam_account_of_the_stores">La cuenta de Steam de la pestaña Tiendas. Los logros, los amigos y el juego en línea funcionan a través de ella.</string>
     <string name="the_steam_client_is_not_downloaded">El cliente Steam no está descargado.</string>
     <string name="the_steam_client_is_not_downloaded_2">El cliente Steam aún no se ha descargado (Configuración, Steam): hasta entonces, el juego comienza sin conexión.</string>

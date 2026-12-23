@@ -702,7 +702,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var storeSigningIn = false
     /** "Start without Steam" pressed while the Steam host signs in. */
     @Volatile private var steamSkipped = false
-    private val startupProgress = IntArray(4)  // stage, done, total, compile heat level
+    private val startupProgress = IntArray(5)  // stage, done, total, compile heat level, seconds the effects have left
     private var startupSinceMs = 0L
     private var gfxApplied = false
 
@@ -764,7 +764,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val secs = (SystemClock.elapsedRealtime() - startupSinceMs) / 1000
         MachlatorJni.nativeGetStartupProgress(startupProgress)
         val (stage, done, total) = startupProgress
-        loadingView.set(stage, done, total, secs, startupProgress[3],
+        loadingView.set(stage, done, total, secs, startupProgress[3], startupProgress[4],
             skip = if (psoWarmupOnly) null else ({ MachlatorJni.nativeSkipStartupCompiling() }))
     }
 

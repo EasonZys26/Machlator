@@ -5,7 +5,8 @@
 // From the .metallib files in the game's bundle (Unreal Engine) and from the PSO library (the others), those that are not
 // built yet:
 //   * before the game starts, on all the compile threads and with a count on the start screen, those the game would stand
-//     still for: what many effects share, and what it has made a function of before. After kMaxWaitNs it starts all the same;
+//     still for: what many effects share, and what it has made a function of before. After kMaxWaitNs it starts all the same,
+//     after kMaxWaitUnsureNs if what is left will most likely not be needed (use_is_unsure), and when the player says so;
 //   * while it runs, on one thread at the lowest priority and only while nothing the game waits for is being built, the
 //     simulations it has never made: the first dispatches of one that is not there are left out (simulation_may_wait).
 //     Where they cannot be, the start waits for these too;
@@ -15,11 +16,10 @@
 
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
                                    const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE,
-                                   bool* not_cached = nullptr);
+                                   bool* not_cached = nullptr, const uint32_t* threadgroup_words = nullptr);
 
 namespace particles {
 
-constexpr int64_t kMaxWaitNs = 300'000'000'000;         // a start with a game waits for them no longer than that
 constexpr size_t kMaxInGame = 500;                      // of those, once the game runs: they wait in memory, 20 KiB each
 constexpr size_t kMaxInGameBytes = 12u << 20;           // or 50 KiB, of Apple's shader converter
 constexpr uint64_t kMaxPackBytes = 400ull << 20;        // about 100 KiB each
@@ -160,6 +160,7 @@ struct Work {
 };
 std::mutex g_work_mtx;
 std::shared_ptr<Work> g_work;  // guarded by g_work_mtx
+std::atomic<uint32_t> g_seconds_left{0};  // startup_seconds_left()
 
 // --- A build that does not end ---
 // The last resort. A thread inside the driver's compiler cannot be stopped, so all that can be done about a kernel whose
@@ -730,17 +731,25 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
     const auto total = static_cast<uint32_t>(work->first);
     const uint32_t threads = std::clamp(total, 1u, compile_gov::pool_threads());
     work->threads = threads;
-    work->in_game = total == 0;
+    work->in_game = total == 0 || (game_follows && g_skip_compiling);
+    const auto sure = static_cast<uint32_t>(std::count_if(work->kernels.begin(), work->kernels.begin() + total,
+                                                          [](const Kernel& k) { return !use_is_unsure(k.kind); }));
     if (total) set_startup_stage(static_cast<StartupStage>(kStartupStageParticles), 0, total);
     for (uint32_t i = 0; i < threads; ++i) std::thread(worker, work, i).detach();
     std::unique_lock lock(work->mtx);
     const int64_t began = steady_now_ns();
-    int64_t last_log = began;
+    int64_t last_log = began, only_unsure = 0;
     while (work->threads != 0 && !work->in_game) {
         work->cv.wait_for(lock, std::chrono::milliseconds(200));
         // A thread that stands in the driver with the last of them is not waited for once the time is up.
         if (work->first < work->kernels.size() && work->done >= work->first) work->in_game = true;
-        if (game_follows && steady_now_ns() - began > kMaxWaitNs) work->in_game = true;
+        if (game_follows) {
+            const int64_t now = steady_now_ns();
+            if (!only_unsure && sure < total && work->done >= sure) only_unsure = now;
+            const int64_t left = start_wait_left(now - began, only_unsure ? now - only_unsure : -1);
+            if (left == 0 || g_skip_compiling) work->in_game = true;
+            g_seconds_left = std::max(1u, static_cast<uint32_t>(left / 1'000'000'000));
+        }
         set_startup_stage(static_cast<StartupStage>(kStartupStageParticles), work->done, total);
         if (steady_now_ns() - last_log > 5'000'000'000) {
             last_log = steady_now_ns();
@@ -759,7 +768,12 @@ void prepare(const std::vector<std::string>& files, bool game_follows) {
         work->cv.notify_all();
         MLR_LOGI(kTag, "Particle kernels: the game starts with %u of %u built; one thread goes on with up to %zu while it runs",
                  work->done, total, work->kernels.size() - work->next);
+        if (sure < total && !g_skip_compiling && work->done < total) {
+            MLR_LOGI(kTag, "Particle kernels: %u of them belong to effects the game may never show: the start waits %lld s for those, "
+                     "all are built by the launcher's \"Compile now\"", total - sure, static_cast<long long>(kMaxWaitUnsureNs / 1'000'000'000));
+        }
     }
+    g_seconds_left = 0;
     set_startup_stage(StartupStage::LoadingGame);
 }
 

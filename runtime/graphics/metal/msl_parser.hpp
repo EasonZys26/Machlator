@@ -6,7 +6,8 @@
 // casts), if / else, while, do / while, for, switch / case / default, break / continue / return, blocks. Templates
 // appear as texture types (texture2d<float, access::sample>), as `vec<T, N>` and as helper function templates with
 // type and integer parameters, a type parameter pack included, and as struct templates whose operator[] indexes a member
-// (SPIRV-Cross's spvUnsafeArray). Anything else is a parse error at its line:column -- nothing is skipped silently.
+// (SPIRV-Cross's spvUnsafeArray). Structs may have member functions. Anything else is a parse error at its line:column --
+// nothing is skipped silently.
 // Part of the MSL -> AIR compiler (msl_to_air.hpp).
 
 #pragma once
@@ -112,27 +113,18 @@ struct StructMember {
     std::vector<Attr> attrs;
 };
 
-struct StructDecl {
-    SrcLoc loc;
-    std::string name;
-    std::vector<StructMember> members;
-    // `template <typename T, uint N> struct S { T elements[N]; ... };` (SPIRV-Cross's spvUnsafeArray): the parameters in
-    // order, name and whether it is a type. S<float, 4> is made where it is named.
-    std::vector<std::pair<std::string, bool>> tmpl;
-    std::string index_member;  // the member its `operator[]` indexes ("" = no operator[])
-};
-
 struct Param {
     SrcLoc loc;
     TypeRef type;
     std::string name;
     std::vector<Attr> attrs;
+    ExprP array_size;      // `thread T (&x)[N]`, a reference to an array (type: a reference to T)
     bool is_pack = false;  // `A... a` of a `typename... A` template: every further argument (the last parameter)
 };
 
 struct FunctionDecl {
     SrcLoc loc;
-    std::string qualifier;  // "vertex", "fragment", "kernel" or "" (a helper function)
+    std::string qualifier;  // "vertex", "fragment", "kernel", "mesh", "object" or "" (a helper function)
     TypeRef ret;
     std::string name;
     std::vector<Param> params;
@@ -143,6 +135,19 @@ struct FunctionDecl {
                                        // of a `vec<T, N>` argument (HLSLcc's bitFieldInsert / bitFieldExtract*)
     std::vector<std::pair<std::string, bool>> torder;  // both in the order written, name and whether it is a type: for
                                                        // a call that names them, `spvMulExtended<S, uint>(a, b)`
+};
+
+struct StructDecl {
+    SrcLoc loc;
+    std::string name;
+    std::vector<StructMember> members;
+    // `template <typename T, uint N> struct S { T elements[N]; ... };` (SPIRV-Cross's spvUnsafeArray): the parameters in
+    // order, name and whether it is a type. S<float, 4> is made where it is named.
+    std::vector<std::pair<std::string, bool>> tmpl;
+    std::string index_member;  // the member its `operator[]` indexes ("" = no operator[])
+    // Its other member functions, `operator[]` with another body among them (name "operator[]"): inlined where they are
+    // called, with the object's members in scope.
+    std::vector<FunctionDecl> methods;
 };
 
 // A struct template that wraps one texture (Civilization VI 1.4.6's texture-buffer emulation):

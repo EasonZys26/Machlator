@@ -351,24 +351,35 @@ bool AirLowering::begin() {
     }
     if (prebuilt != nullptr) {
         mod = *prebuilt;  // compiled from MSL source (msl_to_air.hpp): no bitcode to decode
+        // MLR_MESH_BEGIN
+        if (mesh_kind != MeshKind::None) mod.stage = ShaderStage::Compute;  // as mesh_decode
+        // MLR_MESH_END
+    // MLR_MESH_BEGIN
+    } else if (mesh_kind != MeshKind::None) {
+        if (!mesh_decode()) return false;
+    // MLR_MESH_END
     } else {
         if (!decode_air_module(fn, mod, out_error)) return false;
         split_resource_array_params(mod);
         if (!inline_module_functions(mod, fn, out_error)) return false;
     }
     if (fn.stage == ShaderStage::Compute) {
-        threadgroup_params_to_globals(mod, fn.name);
         static const std::vector<const MetallibFunction*> kNoLinked;
         if (!rt_link(mod, linked ? *linked : kNoLinked, out_error, linked_uses)) return false;
     } else if (fn.stage == ShaderStage::Vertex && linked != nullptr) {
         // A Metal Shader Converter vertex function and the stage-in function its pipeline links (air_rt_link.cpp).
         if (!stage_in_link(mod, *linked, out_error, linked_uses)) return false;
     }
+    if (fn.stage == ShaderStage::Compute && mesh_kind == MeshKind::None) threadgroup_params_to_globals();
     canonical_calls(mod);
     join_split_arrays(mod);
     retype_scratch_allocas(mod);
     promote_const_buffer_allocas(mod, fn.name);
     hoist_uniform_constant_loads(mod, fn.name);
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None && !mesh_plan()) return false;
+    if (mesh_kind != MeshKind::None) lp_inst_of_val.clear();  // def_of: the plan moved the instructions
+    // MLR_MESH_END
     spv.add_capability(kSpvCapShader);
     spv.add_capability(kSpvCapInt64);
     spv.add_capability(kSpvCapInt16);
@@ -381,6 +392,120 @@ bool AirLowering::begin() {
     glsl_ext = spv.import_ext_inst("GLSL.std.450");
     spv.set_memory_model(kSpvAddrPhysicalStorageBuffer64, kSpvMemGLSL450);
     return true;
+}
+
+// A kernel's `threadgroup T* p [[threadgroup(n)]]`: memory of the length the encoder gives (-setThreadgroupMemoryLength:
+// atIndex:). It becomes a threadgroup array like the ones a kernel declares itself, whose length is a specialization
+// constant (declare_globals); in AIR its type says the most there can be, what indices are clamped to.
+void AirLowering::threadgroup_params_to_globals() {
+    for (AirParamMeta& pm : mod.param_meta) {
+        if (pm.semantic != "air.buffer" || pm.location_idx >= kThreadgroupArgs) continue;
+        uint32_t param = ~0u;
+        for (uint32_t v = mod.first_local_value; v < mod.values.size() && param == ~0u; ++v) {
+            if (mod.values[v].kind == AirValue::Param && mod.values[v].param_idx == pm.arg_idx) param = v;
+        }
+        if (param == ~0u || mod.values[param].type_id >= mod.types.size()) continue;
+        const AirType& pt = mod.types[mod.values[param].type_id];
+        if (pt.kind != AirType::Pointer || pt.addrspace != 3) continue;
+        pm.semantic.clear();  // no [[buffer(n)]]
+        pm.unused = true;
+        // What it points at: the source type of the address calculations on it, or what is loaded and stored there.
+        uint32_t elem = ~0u;
+        bool mixed = false, used = false;
+        for (const AirInst& in : mod.insts) {
+            for (size_t k = 0; k < in.args.size(); ++k) {
+                if (in.args[k] != param) continue;
+                used = true;
+                if (in.rec_code != 43 /* GEP */ || k != 0) continue;
+                mixed = mixed || (elem != ~0u && elem != in.explicit_type);
+                elem = in.explicit_type;
+            }
+        }
+        if (!used) continue;
+        for (const AirInst& in : mod.insts) {
+            if (elem != ~0u || in.args.empty() || in.args[0] != param) continue;
+            if (in.rec_code == 20 /* LOAD */) elem = in.explicit_type;
+            if (in.rec_code == 44 /* STORE */ && in.args.size() > 1 && in.args[1] < mod.values.size()) elem = mod.values[in.args[1]].type_id;
+        }
+        const uint64_t size = elem < mod.types.size() ? air_type_byte_size(mod, elem) : 0;
+        if (mixed || size == 0 || size > kMaxThreadgroupBytes) {
+            MLR_LOGW("AIR2SPV", "%s: [[threadgroup(%u)]] parameter of %s: reads as 0", fn.name.c_str(), pm.location_idx,
+                     mixed ? "several types" : "an unknown type");
+            continue;
+        }
+        AirType arr;
+        arr.kind = AirType::Array;
+        arr.count = static_cast<uint32_t>(kMaxThreadgroupBytes / size);
+        arr.elems = {elem};
+        const uint32_t arr_t = static_cast<uint32_t>(mod.types.size());
+        mod.types.push_back(std::move(arr));
+        AirValue none;
+        none.kind = AirValue::Const;
+        none.type_id = arr_t;
+        none.is_undef = true;
+        mod.values.push_back(std::move(none));
+        AirValue g;
+        g.kind = AirValue::Global;
+        g.type_id = arr_t;
+        g.addrspace = 3;
+        g.name = "threadgroup" + std::to_string(pm.location_idx);
+        g.init_id = static_cast<uint32_t>(mod.values.size());  // 1-based: the undefined value above
+        const uint32_t global = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(std::move(g));
+        AirValue zero;
+        zero.kind = AirValue::Const;
+        uint32_t i32 = 0;
+        while (i32 < mod.types.size() && (mod.types[i32].kind != AirType::Int || mod.types[i32].bits != 32)) ++i32;
+        if (i32 == mod.types.size()) {
+            AirType t;
+            t.kind = AirType::Int;
+            t.bits = 32;
+            mod.types.push_back(std::move(t));
+        }
+        zero.type_id = i32;
+        const uint32_t zero_v = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(std::move(zero));
+        wg_args[global] = {pm.location_idx, elem, static_cast<uint32_t>(size)};
+        uint32_t first = ~0u;  // the pointer to the first element, for every other use
+        for (AirInst& in : mod.insts) {
+            if (in.rec_code == 43 /* GEP */ && !in.args.empty() && in.args[0] == param) {
+                AirInst n = in;
+                n.args.clear();
+                n.args.push_back(global);
+                n.args.push_back(zero_v);
+                for (size_t k = 1; k < in.args.size(); ++k) n.args.push_back(in.args[k]);
+                n.explicit_type = arr_t;
+                in = std::move(n);
+            }
+            const auto whole = [&] {
+                if (first == ~0u) {
+                    first = static_cast<uint32_t>(mod.values.size());
+                    AirValue p;
+                    p.kind = AirValue::Inst;
+                    p.type_id = mod.values[param].type_id;
+                    mod.values.push_back(std::move(p));
+                }
+                return first;
+            };
+            for (size_t k = 0; k < in.args.size(); ++k) {
+                if (in.args[k] == param) in.args[k] = whole();
+            }
+            for (auto& inc : in.phi_incoming) {
+                if (inc.first == static_cast<int64_t>(param)) inc.first = whole();
+            }
+        }
+        if (first != ~0u) {
+            AirInst n;
+            n.bb_idx = mod.insts.front().bb_idx;
+            n.val_idx = first;
+            n.rec_code = 43 /* GEP */;
+            n.explicit_type = arr_t;
+            n.args.push_back(global);
+            n.args.push_back(zero_v);
+            n.args.push_back(zero_v);
+            mod.insts.insert(mod.insts.begin(), std::move(n));
+        }
+    }
 }
 
 // Common types, push constants and the bindless texture / sampler arrays.
@@ -494,6 +619,9 @@ void AirLowering::declare_globals() {
         if (gv.kind != AirValue::Global) continue;
         if (gv.name == "llvm.used" || gv.name == "llvm.compiler.used") continue;
         if (gv.type_id >= mod.types.size() || mod.types[gv.type_id].kind == AirType::Function) continue;
+        // MLR_MESH_BEGIN
+        if (mesh_bytes.count(gidx)) continue;  // declared in mesh_declare
+        // MLR_MESH_END
         const bool copied = mod.global_init_alias.count(gidx) != 0;
         if ((gv.init_id == 0 || gv.init_id - 1 >= mod.values.size()) && !copied) continue;
         if (gv.addrspace == 2 && gv.name.rfind("__air_sampler_state", 0) == 0) {
@@ -671,6 +799,18 @@ void AirLowering::declare_globals() {
                 spv_elem_ty = spv.type_array(t_u32, spv.const_u32(it->second));
                 wg_u32_spv_arr_types.insert(spv_elem_ty);
             }
+            if (auto it = wg_args.find(gidx); it != wg_args.end()) {
+                // (words * 4 + size - 1) / size elements; bytes changed by atomics are kept in words.
+                uint32_t n = spv.spec_const_u32(t_u32, kThreadgroupArgWords, kThreadgroupSpecBase + it->second.index);
+                const bool words = wg_u32_words.count(gidx) != 0;
+                if (!words && it->second.size != 4) {
+                    n = spv.spec_const_op(t_u32, 132 /* OpIMul */, {n, spv.const_u32(4)});
+                    n = spv.spec_const_op(t_u32, 128 /* OpIAdd */, {n, spv.const_u32(it->second.size - 1)});
+                    n = spv.spec_const_op(t_u32, 134 /* OpUDiv */, {n, spv.const_u32(it->second.size)});
+                }
+                spv_elem_ty = spv.type_array(words ? t_u32 : map_type(it->second.elem), n);
+                if (words) wg_u32_spv_arr_types.insert(spv_elem_ty);
+            }
             // Threadgroup memory is shared by the workgroup: Workgroup storage, no initializer.
             uint32_t wvar = spv.add_variable(spv.type_pointer(kSpvStorageWorkgroup, spv_elem_ty), kSpvStorageWorkgroup);
             global_priv_vars[gidx] = wvar;
@@ -717,6 +857,9 @@ void AirLowering::begin_entry_function() {
     main_id = spv.alloc_id();
     exec_model = (fn.stage == ShaderStage::Vertex) ? (tess_eval ? 2u /* TessellationEvaluation */ : 0u)
                                                    : (fn.stage == ShaderStage::Fragment ? 4u : 5u);
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) exec_model = mesh_kind == MeshKind::Mesh ? 5365u /* MeshEXT */ : 5364u /* TaskEXT */;
+    // MLR_MESH_END
     spv.add_entry_point(exec_model, main_id, "main", iface_vars);
     // The domain is the function's; spacing and winding are pipeline state (MTLRenderPipelineDescriptor) and go
     // into the generated control stage (metal_tess.cpp).
@@ -737,12 +880,18 @@ void AirLowering::begin_entry_function() {
         }
     }
     if (fn.stage == ShaderStage::Compute) spv.add_execution_mode(main_id, 17 /* LocalSize */, {8, 8, 1});
+    // MLR_MESH_BEGIN
+    mesh_execution_modes();
+    // MLR_MESH_END
     t_fn = spv.type_function(t_void, {});
     spv.begin_function(t_void, main_id, t_fn);
     entry_lbl = spv.add_label();
     (void)entry_lbl;
     for (const auto& inst : mod.insts) {
         if (inst.rec_code == 19 /* ALLOCA */ && inst.val_idx != ~0u) {
+            // MLR_MESH_BEGIN
+            if (mesh_bytes.count(inst.val_idx)) continue;  // declared in mesh_declare
+            // MLR_MESH_END
             uint32_t air_et = mod.values[inst.val_idx].local_alloca_elem_air_type;
             uint32_t spv_et = map_type(air_et);
             uint32_t var_id = spv.alloc_id();
@@ -832,6 +981,9 @@ void AirLowering::emit_instructions() {
             }
             if (!fail_reason.empty()) break;
         }
+        // MLR_MESH_BEGIN
+        if (mesh_kind != MeshKind::None && mesh_lower_inst(inst)) rc = 1000;  // done: no case below has this number
+        // MLR_MESH_END
         switch (rc) {
             case 19: /* ALLOCA */
                 break;
@@ -1011,6 +1163,13 @@ namespace machlator::gfx::metal {
 bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv,
                                 std::string& out_error, const std::vector<const MetallibFunction*>* linked,
                                 std::vector<uint32_t>* linked_uses) {
+    // MLR_MESH_BEGIN
+    if (fn.stage == ShaderStage::Mesh || fn.stage == ShaderStage::Object) {
+        if (!lower_mesh_function_to_spirv(fn, out_spirv, out_error, linked, linked_uses)) return false;
+        merge_image_fences_spirv(out_spirv);
+        return true;
+    }
+    // MLR_MESH_END
     if (!air::AirLowering(fn, out_spirv, out_error, linked, linked_uses).run()) return false;
     merge_image_fences_spirv(out_spirv);
     if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) keep_helpers_through_reads(out_spirv);
@@ -1019,6 +1178,17 @@ bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t
 
 bool lower_air_module_to_spirv(const MetallibFunction& fn, const air::AirModule& mod, std::vector<uint32_t>& out_spirv,
                                std::string& out_error) {
+    // MLR_MESH_BEGIN
+    if (fn.stage == ShaderStage::Mesh || fn.stage == ShaderStage::Object) {
+        MetallibFunction as_compute;  // as in lower_mesh_function_to_spirv
+        as_compute.name = fn.name;
+        as_compute.stage = ShaderStage::Compute;
+        as_compute.hash = fn.hash;
+        air::AirLowering lowering(as_compute, mod, out_spirv, out_error);
+        lowering.set_mesh(fn);
+        return lowering.run();
+    }
+    // MLR_MESH_END
     return air::AirLowering(fn, mod, out_spirv, out_error).run();
 }
 

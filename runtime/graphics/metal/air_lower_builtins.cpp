@@ -140,6 +140,9 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
 
 // Appends `void demote_if(bool c) { if (c) demote; }` after the entry function.
 void AirLowering::emit_aux_functions() {
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) mesh_emit_functions();
+    // MLR_MESH_END
     for (uint32_t k = 0; k < 3; ++k) {
         if (tb_fetch_fn[k] != 0) emit_tb_fetch_fn(k);
     }
@@ -213,6 +216,9 @@ uint32_t AirLowering::sg_ballot_word(uint32_t pred) {
     const uint32_t t_v4u = spv.type_vector(t_u32, 4);
     uint32_t bal = spv.alloc_id();
     spv.emit_op(339 /* OpGroupNonUniformBallot */, {t_v4u, bal, spv.const_u32(3 /* Subgroup */), pred});
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return mesh_ballot_word(bal);
+    // MLR_MESH_END
     uint32_t wx = spv.alloc_id(), wy = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, wx, bal, 0});
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, wy, bal, 1});
@@ -302,6 +308,9 @@ uint32_t AirLowering::sg_ballot_vec(uint32_t pred) {
 // (waterfall loops over its light lists) 31-40 ms per frame in 0.1.76 instead of ~3 ms. Two broadcasts with
 // uniform ids and a select stay loop-free.
 uint32_t AirLowering::sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t c0, uint32_t c1) {
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return mesh_group_read(val, rt, air_t, c0);
+    // MLR_MESH_END
     uint32_t id1 = spv.alloc_id();
     spv.emit_op(197 /* OpBitwiseOr */, {t_u32, id1, sg_and(c1, 31u), spv.const_u32(32)});
     const uint32_t v0 = sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, sg_and(c0, 31u));
@@ -315,6 +324,9 @@ uint32_t AirLowering::sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t,
 
 // Value of `val` in the first lane of each cluster whose bit is set in the wave ballot `bal` (uvec4).
 uint32_t AirLowering::sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal) {
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return mesh_group_first(val, rt, air_t, bal);
+    // MLR_MESH_END
     uint32_t w0 = spv.alloc_id(), w1 = spv.alloc_id(), f0 = spv.alloc_id(), f1 = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w0, bal, 0});
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w1, bal, 1});
@@ -2222,6 +2234,9 @@ bool AirLowering::call_barrier(const AirInst& inst, const std::string& cname) {
     if (flags & 2u) sem |= 0x100;  // WorkgroupMemory
     if (flags & 4u) sem |= 0x800;  // ImageMemory
     if (sem) sem |= 0x8;           // AcquireRelease
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) sem |= 0x108;  // the payload too (mem_flags::mem_object_data)
+    // MLR_MESH_END
     bool simd = cname.rfind("air.simdgroup.barrier", 0) == 0;
     if (fn.stage == ShaderStage::Compute) {
         uint32_t exec_scope = simd ? 3u /* Subgroup */ : 2u /* Workgroup */;

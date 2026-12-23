@@ -1896,7 +1896,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         "air.patch_control_point_input", "air.position_in_patch", "air.patch_id", "air.stage_in",
                         // Fragment [[sample_mask]] input (SV_Coverage; Control's materialPS, 133 shaders in the
                         // 0.1.94 log): BuiltIn SampleMask since 0.1.96, read as 0 before (A/B legacy_sample_mask).
-                        "air.sample_mask_in",
+                        "air.sample_mask_in", "air.barycentric_coord",
                         // Mesh and object functions: the mesh being written, the payload, the grid of mesh threadgroups.
                         "air.mesh", "air.payload", "air.mesh_grid_properties"};
                     auto known = [](const std::string& s) {

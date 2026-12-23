@@ -19,7 +19,11 @@ bool is_builtin_type_name(const std::string& n) {
                                 "texture2d_array", "texturecube_array", "depthcube_array", "texture_buffer",
                                 "depth2d_ms", "texture2d_ms_array",
                                 // atomics in device / threadgroup memory
-                                "atomic_uint", "atomic_int",
+                                "atomic_uint", "atomic_int", "atomic_float",
+                                // mesh and object functions: the mesh being written, the grid of mesh threadgroups
+                                "mesh", "mesh_grid_properties",
+                                // SIMD-group matrices
+                                "simdgroup_half8x8", "simdgroup_float8x8",
                                 // variable rasterization rate (an identity map here: msl_to_air.cpp)
                                 "rasterization_rate_map_decoder", "rasterization_rate_map_data",
                                 // tessellation: factor buffer records, post-tessellation control points
@@ -59,7 +63,19 @@ struct ParseError {
 
 bool is_qualifier(const std::string& s) {
     return s == "const" || s == "constexpr" || s == "static" || s == "constant" || s == "device" || s == "thread" ||
-           s == "threadgroup" || s == "volatile" || s == "inline";
+           s == "threadgroup" || s == "object_data" || s == "volatile" || s == "inline";
+}
+
+// What a function of the pipeline is called: `vertex T f(...)` or, the only spelling of the last two, `[[mesh]] T f(...)`.
+bool is_stage(const std::string& s) {
+    return s == "vertex" || s == "fragment" || s == "kernel" || s == "mesh" || s == "object";
+}
+
+// Ray tracing (<metal_raytracing>) is not translated from source: these names say so instead of "unknown type".
+bool is_raytracing_name(const std::string& n) {
+    return n == "raytracing" || n == "acceleration_structure" || n == "instance_acceleration_structure" ||
+           n == "primitive_acceleration_structure" || n == "intersection_query" || n == "intersector" ||
+           n == "intersection_function_table" || n == "visible_function_table";
 }
 
 class Parser {
@@ -573,6 +589,7 @@ public:
                 }
                 expect_ident("namespace");
                 ident();
+                while (accept("::")) ident();  // using namespace metal::raytracing;
                 expect(";");
                 continue;
             }
@@ -626,7 +643,8 @@ public:
                         next();  // `template<typename T, access a> struct ...`: struct templates only
                         aparams.push_back(ident());
                     } else if (is_ident("int") || is_ident("uint") || is_ident("short") || is_ident("ushort") ||
-                               is_ident("uchar") || is_ident("char")) {
+                               is_ident("uchar") || is_ident("char") || is_ident("ulong") || is_ident("long") ||
+                               is_ident("bool")) {
                         next();  // `template <int N>`: an integer parameter
                         vparams.push_back(ident());
                         order.push_back({vparams.back(), false});
@@ -757,6 +775,9 @@ private:
 
     bool is_type_name(const std::string& n) const { return is_builtin_type_name(n) || struct_names_.count(n) != 0; }
 
+    // `mesh` k tokens on: the type template of a mesh function's output, which is also a likely name of a variable.
+    bool names_mesh(size_t k) const { return peek(k).text == "mesh" && struct_names_.count("mesh") == 0; }
+
     // A declaration starts here: qualifiers, or a type name followed by a declarator / template / & / *.
     bool is_decl_start() const {
         if (cur().kind != Token::Ident) return false;
@@ -766,6 +787,7 @@ private:
         while (peek(k).kind == Token::Ident && namespaces_.count(peek(k).text) && peek_is(k + 1, "::")) k += 2;
         if (peek(k).kind != Token::Ident || !is_type_name(peek(k).text)) return false;
         const Token& n = peek(k + 1);
+        if (names_mesh(k)) return n.kind == Token::Punct && n.text == "<";  // also a likely name of a variable
         return n.kind == Token::Ident || (n.kind == Token::Punct && (n.text == "<" || n.text == "&" || n.text == "*"));
     }
 
@@ -800,6 +822,9 @@ private:
         t.loc = cur().loc;
         t.name = ident();
         if (!is_type_name(t.name)) {
+            if (is_raytracing_name(t.name)) {
+                throw ParseError{t.loc, "ray tracing is not supported in Metal source ('" + t.name + "')"};
+            }
             throw ParseError{t.loc, "unknown type '" + t.name + "'"};
         }
         if (is("<")) {
@@ -828,7 +853,7 @@ private:
                 next();
             } else if (cur().kind == Token::Ident &&
                        (cur().text == "constant" || cur().text == "device" || cur().text == "thread" ||
-                        cur().text == "threadgroup")) {
+                        cur().text == "threadgroup" || cur().text == "object_data")) {
                 t.addrspace = cur().text;
                 next();
             } else {
@@ -873,9 +898,9 @@ private:
     }
 
     // `T& operator[](size_t pos) const { return member[pos]; }` in one address space or another, the cursor at
-    // `operator`: which member it indexes. Another operator or another body is an error.
+    // `operator`: which member it indexes. "" for another body, which method() then reads (the cursor stays).
     std::string index_operator() {
-        const SrcLoc l = cur().loc;
+        const size_t start = pos_;
         next();
         if (!is("[")) error("only operator[] is supported in a struct");
         next();
@@ -885,16 +910,40 @@ private:
         const std::string pos = ident();
         expect(")");
         while (cur().kind == Token::Ident && is_qualifier(cur().text)) next();
-        expect("{");
-        expect_ident("return");
-        std::string member = ident();
-        expect("[");
-        const bool plain = ident() == pos;
-        expect("]");
-        expect(";");
-        expect("}");
-        if (!plain) throw ParseError{l, "operator[] must return one element of a member"};
-        return member;
+        if (is("{") && peek(1).text == "return" && peek(2).kind == Token::Ident && peek_is(3, "[") &&
+            peek(4).kind == Token::Ident && peek(4).text == pos && peek_is(5, "]") && peek_is(6, ";") && peek_is(7, "}")) {
+            std::string member = peek(2).text;
+            for (int k = 0; k < 8; ++k) next();
+            return member;
+        }
+        pos_ = start;
+        return "";
+    }
+
+    // A member function, the cursor at its name or at `operator`: `T operator[](uint i) const thread { ... }`,
+    // `uint size() const { ... }`. The compiler inlines it with the object's members in scope (Compiler::inline_method).
+    void method(StructDecl& s, const TypeRef& ret) {
+        FunctionDecl f;
+        f.loc = cur().loc;
+        f.ret = ret;
+        if (ret.is_static) error("static member functions are not supported");
+        const bool op = is_ident("operator");
+        if (op) {
+            next();
+            expect("[");
+            expect("]");
+            toks_[--pos_].kind = Token::Ident;  // the name parse_function_rest reads
+            toks_[pos_].text = "operator[]";
+        }
+        parse_function_rest(f, /*method=*/true);
+        if (op && f.params.size() != 1) throw ParseError{f.loc, "operator[] takes one argument"};
+        // The same function for other address spaces of the object: the first is enough if it can write.
+        for (FunctionDecl& g : s.methods) {
+            if (g.name != f.name || g.params.size() != f.params.size()) continue;
+            if (f.ret.is_ref && !f.ret.is_const && (!g.ret.is_ref || g.ret.is_const)) g = std::move(f);
+            return;
+        }
+        s.methods.push_back(std::move(f));
     }
 
     void parse_struct(const std::vector<std::pair<std::string, bool>>& tmpl = {}) {
@@ -915,8 +964,18 @@ private:
             TypeRef t = parse_type();
             if (is_ident("operator")) {
                 const std::string m = index_operator();
+                if (m.empty()) {
+                    method(s, t);
+                    accept(";");
+                    continue;
+                }
                 if (!s.index_member.empty() && s.index_member != m) error("two operators [] of different members");
                 s.index_member = m;
+                continue;
+            }
+            if (cur().kind == Token::Ident && peek_is(1, "(")) {
+                method(s, t);
+                accept(";");
                 continue;
             }
             for (;;) {
@@ -949,18 +1008,28 @@ private:
 
     void parse_global() {
         std::vector<Attr> lead = parse_attrs();
-        if (cur().kind == Token::Ident &&
-            (cur().text == "vertex" || cur().text == "fragment" || cur().text == "kernel")) {
+        // `[[mesh]] void f(...)`; Metal 3 and later take [[vertex]], [[fragment]] and [[kernel]] too.
+        const auto stage = std::find_if(lead.begin(), lead.end(), [](const Attr& a) { return a.args.empty() && is_stage(a.name); });
+        const bool word = cur().kind == Token::Ident && cur().text != "mesh" && cur().text != "object" && is_stage(cur().text);
+        if (word || stage != lead.end()) {
             FunctionDecl f;
             f.loc = cur().loc;
-            f.qualifier = cur().text;
+            f.qualifier = word ? cur().text : stage->name;
+            if (stage != lead.end()) lead.erase(stage);
             f.attrs = std::move(lead);
-            next();
+            if (word) next();
             f.ret = parse_type();
             parse_function_rest(f);
             return;
         }
-        if (!lead.empty()) error("attributes before a declaration that is not a function");
+        // [[clang::optnone]], [[clang::noinline]], [[gnu::always_inline]], [[maybe_unused]]: about the optimizer or the
+        // compiler's warnings, nothing in what the function computes.
+        for (const Attr& a : lead) {
+            if (a.name.rfind("clang::", 0) != 0 && a.name.rfind("gnu::", 0) != 0 && a.name != "maybe_unused" &&
+                a.name != "nodiscard" && a.name != "noinline") {
+                throw ParseError{a.loc, "attribute [[" + a.name + "]] is not supported before a declaration"};
+            }
+        }
         TypeRef t = parse_type();
         // Function: `T name(` followed by a parameter type or ')'.
         if (cur().kind == Token::Ident && peek_is(1, "(")) {
@@ -1106,6 +1175,19 @@ private:
                     p.loc = cur().loc;
                     p.type = parse_type();
                     p.is_pack = accept("...");
+                    if (is("(") && peek_is(1, "&") && peek_is(3, ")") && peek_is(4, "[") && !p.type.is_ref && !p.type.is_ptr) {
+                        next();
+                        next();
+                        p.type.is_ref = true;
+                        p.name = ident();
+                        expect(")");
+                        expect("[");
+                        p.array_size = ternary();
+                        expect("]");
+                        f.params.push_back(std::move(p));
+                        if (!accept(",")) break;
+                        continue;
+                    }
                     p.name = ident();
                     if (p.is_pack && !is(")")) error("a parameter pack must be the last parameter");
                     // An array parameter is a pointer to its first element, as in C++: `constant float4 cb[2]`.
@@ -1123,7 +1205,7 @@ private:
         }
         expect(")");
         if (method) {
-            if (is_ident("const")) next();
+            while (cur().kind == Token::Ident && is_qualifier(cur().text)) next();  // const, and the object's address space
             if (!is("{")) error("expected the body of " + f.name);
             f.body = block();
             return;
@@ -1417,6 +1499,7 @@ private:
         const Token& t = peek(k);
         if (t.kind != Token::Ident || !is_type_name(t.text)) return false;
         const Token& a = peek(k + 1);
+        if (names_mesh(k)) return false;
         return a.kind == Token::Punct && (a.text == ")" || a.text == "<" || a.text == "*" || a.text == "&");
     }
 
@@ -1554,7 +1637,7 @@ private:
                 e->cast_type = parse_type();
                 return e;
             }
-            if (peek_is(1, "<") && template_fns_.count(t.text)) {  // f<S, uint>(...): the callee keeps the arguments
+            if (peek_is(1, "<") && (template_fns_.count(t.text) || t.text == "make_filled_simdgroup_matrix")) {  // f<S, uint>(...): the callee keeps the arguments
                 auto e = make(Expr::Ident, t.loc);
                 e->name = t.text;
                 const bool fresh = struct_names_.insert(e->name).second;
@@ -1579,6 +1662,9 @@ private:
             if (namespaces_.count(t.text) && peek_is(1, "::")) {  // aspyr::helper(...) -> helper(...)
                 skip_own_namespace_prefix();
                 return primary();
+            }
+            if (t.text == "raytracing" && peek_is(1, "::")) {
+                error("ray tracing is not supported in Metal source ('raytracing::" + peek(2).text + "')");
             }
             auto e = make(Expr::Ident, t.loc);
             e->name = t.text;

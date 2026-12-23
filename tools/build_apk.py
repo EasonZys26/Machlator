@@ -25,7 +25,7 @@ import host_load  # noqa: E402
 import launcher_strings  # noqa: E402
 import steam_libs  # noqa: E402
 import toolchain  # noqa: E402
-from translator_id import translator_id  # noqa: E402
+from translator_id import mesh_translator_id, translator_id  # noqa: E402
 import zink_libs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -546,7 +546,8 @@ def main() -> int:
         # The translator id (hash of the AIR -> SPIR-V sources) goes to metal_shaders.cpp only: a changed translator
         # empties the shader / pipeline cache by itself (0.1.78), no kShaderCacheVersion bump or "clear cache" needed.
         {"game_runner.cpp": [f"-DMLR_BUILD_VERSION_RAW={version_name}"],
-         "metal_shaders.cpp": [f"-DMLR_TRANSLATOR_ID=0x{translator_id()}ULL"]},
+         "metal_shaders.cpp": [f"-DMLR_TRANSLATOR_ID=0x{translator_id()}ULL",
+                               f"-DMLR_MESH_TRANSLATOR_ID=0x{mesh_translator_id()}ULL"]},
         "machlator",
     )
     link_and_strip(

@@ -298,11 +298,6 @@ bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::stri
 // per slot, stored in a local array at the start of the function.
 void split_resource_array_params(AirModule& m);
 
-// A kernel's `threadgroup T* x [[threadgroup(n)]]`: memory whose size the encoder gives (setThreadgroupMemoryLength:atIndex:).
-// AIR lists it as an "air.buffer" at location n, told from the device buffer n only by the pointer's address space 3. It
-// becomes a threadgroup variable of the module, an array of T: 32 of a struct (SPIRV-Cross's hull kernels keep the patch's
-// control points there, one a thread, and a patch has at most 32), 8 KiB of anything else.
-void threadgroup_params_to_globals(AirModule& m, const std::string& fn_name);
 // air.sample_depth_2d / air.gather_depth_2d / air.read_depth_2d (and _array) become the calls of the colour texture functions: the same
 // arguments but the i32 before the coordinate, the depth in the red channel.
 // air.simd_broadcast.* is air.simd_shuffle.* (every thread names the same lane).

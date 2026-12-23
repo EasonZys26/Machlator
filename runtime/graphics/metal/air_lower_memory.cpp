@@ -3196,6 +3196,9 @@ void AirLowering::setup_memory_guard() {
     entry_var_pos = spv.function_words();
     // Load StageArgs base BDA from Push Constants
     pc_member = (fn.stage == ShaderStage::Vertex) ? 0u : (fn.stage == ShaderStage::Fragment ? 1u : 2u);
+    // MLR_MESH_BEGIN
+    if (mesh_kind == MeshKind::Mesh) pc_member = 0;  // a mesh pipeline has no vertex function; the object function has 2
+    // MLR_MESH_END
     pc_ptr = spv.alloc_id();
     spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStoragePushConstant, t_u64), pc_ptr, var_pc, spv.const_u32(pc_member)});
     stage_args_bda = spv.alloc_id();

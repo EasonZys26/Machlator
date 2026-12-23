@@ -493,6 +493,39 @@ static void test_window_queries() {
     CHECK(msg<uint64_t>(msg(app, "orderedWindows"), "count") == before);
 }
 
+static void test_ordered_set() {
+    void* const pool = msg(cls("NSMutableOrderedSet"), "orderedSet");
+    void* set = msg(pool, "retain");
+    void *a = msg(msg(cls("NSObject"), "alloc"), "init"), *b = str("b"), *c = msg(msg(cls("NSObject"), "alloc"), "init");
+    for (void* o : {a, b, a, c, str("b")}) msg<void>(set, "addObject:", o);
+    CHECK(msg<uint64_t>(set, "count") == 3);
+    CHECK(msg(set, "objectAtIndexedSubscript:", uint64_t{0}) == a && msg(set, "objectAtIndex:", uint64_t{2}) == c);
+    CHECK(msg(set, "objectAtIndex:", uint64_t{3}) == nullptr);
+    CHECK(msg<uint64_t>(set, "indexOfObject:", c) == 2 && msg<bool>(set, "containsObject:", str("b")));
+    void* all = msg(msg(set, "array"), "arrayByAddingObjectsFromArray:", msg(msg(cls("NSMutableOrderedSet"), "orderedSet"), "array"));
+    CHECK(msg<uint64_t>(all, "count") == 3 && msg(all, "objectAtIndex:", uint64_t{2}) == c);
+    void* copy = msg(set, "copy");
+    msg<void>(set, "removeObject:", a);
+    CHECK(msg<uint64_t>(set, "count") == 2 && msg(set, "firstObject") == b);
+    CHECK(msg<uint64_t>(copy, "count") == 3 && !msg<bool>(copy, "isEqual:", set));
+    struct {
+        unsigned long state;
+        void** items;
+        unsigned long* mutations;
+        unsigned long extra[5];
+    } st{};
+    void* room[2];
+    CHECK(msg<uint64_t>(copy, "countByEnumeratingWithState:objects:count:", &st, room, uint64_t{2}) == 2 && st.items[0] == a);
+    CHECK(msg<uint64_t>(copy, "countByEnumeratingWithState:objects:count:", &st, room, uint64_t{2}) == 1 && st.items[0] == c);
+    CHECK(msg<uint64_t>(copy, "countByEnumeratingWithState:objects:count:", &st, room, uint64_t{2}) == 0);
+    msg<void>(set, "removeAllObjects");
+    CHECK(msg<uint64_t>(set, "count") == 0);
+    msg<void>(set, "release");
+    msg<void>(copy, "release");
+    // Every reference it took is given back.
+    CHECK(msg<uint64_t>(a, "retainCount") <= 2);
+}
+
 static void test_sizes() {
     const auto file = [](int64_t n) { return text(msg(cls("NSByteCountFormatter"), "stringFromByteCount:countStyle:", n, int64_t{0})); };
     CHECK_TEXT(file(0), "Zero KB");
@@ -1767,6 +1800,7 @@ int main(int argc, char** argv) {
     test_live_pad_input();
     test_view_frames();
     test_window_queries();
+    test_ordered_set();
     test_wait_for_events();
     test_secure_transport();
     test_arc_program(std::string(argv[1]) + "/..");

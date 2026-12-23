@@ -1329,7 +1329,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetAdpf(JNIEnv* /*env*/, jclass /*c
     machlator::gfx::vk::perf_hint::configure(mode > 0, mode == 2);
 }
 
-// The start screen's "Skip compiling" (metal_runtime_particles.hpp). Nothing outside the stages 1 and 2, nor twice.
+// The start screen's "Skip compiling" (metal_runtime_particles.hpp). Nothing outside the stages 1, 2 and 5, nor twice.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSkipStartupCompiling(JNIEnv* /*env*/, jclass /*clazz*/) {
     machlator::gfx::metal::skip_startup_compiling();
@@ -1343,10 +1343,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetStartupProgress(JNIEnv* env, jcl
     int stage = 0;
     uint32_t done = 0, total = 0;
     machlator::gfx::metal::get_startup_progress(stage, done, total);
-    // [3]: the compile governor's heat level (0 cool .. 4 hot) when the array has room for it.
-    const jint vals[4] = {stage, static_cast<jint>(done), static_cast<jint>(total),
-                          machlator::gfx::metal::compile_gov::level()};
-    env->SetIntArrayRegion(out, 0, env->GetArrayLength(out) >= 4 ? 4 : 3, vals);
+    // When the array has room for them, [3]: the compile governor's heat level (0 cool .. 4 hot), [4]: seconds after which
+    // stage 5 ends at the latest, 0 = with the last of them.
+    const jint vals[5] = {stage, static_cast<jint>(done), static_cast<jint>(total), machlator::gfx::metal::compile_gov::level(),
+                          static_cast<jint>(machlator::gfx::metal::startup_seconds_left())};
+    env->SetIntArrayRegion(out, 0, std::min<jsize>(env->GetArrayLength(out), 5), vals);
 }
 
 extern "C" JNIEXPORT void JNICALL
