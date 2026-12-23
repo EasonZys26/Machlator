@@ -57,6 +57,7 @@ def main() -> int:
         ROOT / "runtime" / "loader" / "dyld_compat.cpp",
         ROOT / "runtime" / "darwin" / "darwin_errno_fs.cpp",
         ROOT / "runtime" / "darwin" / "darwin_memory.cpp",
+    ROOT / "runtime" / "darwin" / "cold_memory.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
         ROOT / "runtime" / "darwin" / "thread_placement.cpp",
         ROOT / "runtime" / "darwin" / "darwin_dispatch.cpp",

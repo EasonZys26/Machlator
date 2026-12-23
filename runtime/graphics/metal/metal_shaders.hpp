@@ -14,12 +14,15 @@
 
 namespace machlator::gfx::metal {
 
+// The byte a .metallib keeps with each function (its TYPE field).
 enum class ShaderStage : uint8_t {
     Vertex = 0,
     Fragment = 1,
     Compute = 2,
-    Mesh = 4,
-    Visible = 6,
+    Visible = 4,
+    Intersection = 6,
+    Mesh = 7,
+    Object = 8,
     Unknown = 255,
 };
 
@@ -708,6 +711,7 @@ struct BitcodeRecord {
     uint32_t rec_code = 0;
     const std::vector<uint64_t>* ops = nullptr;
     const std::vector<uint8_t>* blob = nullptr;
+    bool* skip_block = nullptr;  // EnterSubblock: set it to go on after the block; it gives no EndBlock then
 };
 
 // Shared LLVM Bitcode bitstream walker used by both summary inspection and AIR->SPIR-V lowering.

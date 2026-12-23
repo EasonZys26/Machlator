@@ -239,6 +239,8 @@ static ShaderStage stage_from_name(const std::string& n) {
     if (n.find("_vs_") != std::string::npos) return ShaderStage::Vertex;
     if (n.find("_fs_") != std::string::npos) return ShaderStage::Fragment;
     if (n.find("_cs_") != std::string::npos) return ShaderStage::Compute;
+    if (n.find("_ms_") != std::string::npos) return ShaderStage::Mesh;
+    if (n.find("_os_") != std::string::npos) return ShaderStage::Object;
     return ShaderStage::Unknown;
 }
 
@@ -247,6 +249,8 @@ static const char* stage_tag(ShaderStage s) {
         case ShaderStage::Vertex: return "vs";
         case ShaderStage::Fragment: return "fs";
         case ShaderStage::Compute: return "cs";
+        case ShaderStage::Mesh: return "ms";
+        case ShaderStage::Object: return "os";
         default: return "other";
     }
 }
@@ -471,7 +475,7 @@ int main(int argc, char** argv) {
     }
     std::sort(files.begin(), files.end());
 
-    size_t ok = 0, fail = 0;
+    size_t ok = 0, fail = 0, wrong_declarations = 0;
     for (const auto& p : files) {
         std::string n = p.filename().string();
         std::ifstream f(p, std::ios::binary);
@@ -511,6 +515,30 @@ int main(int argc, char** argv) {
             }
         }
 
+        // MLR_CORPUS_DECLARATIONS=1: the parameters and outputs read without the code must be those read with it.
+        if (std::getenv("MLR_CORPUS_DECLARATIONS")) {
+            namespace air = machlator::gfx::metal::air;
+            air::AirModule whole, decl;
+            std::string e1, e2;
+            const auto text = [](const air::AirModule& m) {
+                std::string s = std::to_string(m.entry_fn_val_idx) + " " + std::to_string(m.patch_type) + " " +
+                                std::to_string(m.patch_cps) + (m.early_fragment_tests ? " early" : "");
+                for (const auto& p : m.param_meta) {
+                    s += "|" + std::to_string(p.arg_idx) + p.semantic + std::to_string(p.location_idx) + "x" +
+                         std::to_string(p.location_count) + (p.unused ? "-" : "+") + p.arg_name + ":" + p.type_name + p.user_name +
+                         std::to_string(p.arg_size) + "," + std::to_string(p.arg_align) + p.access;
+                    for (const auto& a : p.arg_members) s += "/" + a.name + std::to_string(a.offset) + a.kind + std::to_string(a.id);
+                }
+                for (const auto& o : m.output_meta) s += "|" + o.semantic + std::to_string(o.render_target) + o.type_name + o.user_name;
+                return s;
+            };
+            const bool a = air::decode_air_module(fn, whole, e1), b = air::decode_air_declarations(fn, decl, e2);
+            if (a && (!b || text(whole) != text(decl))) {
+                std::fprintf(stderr, "DECLARATIONS %s differ (%s)\n", n.c_str(), e2.c_str());
+                ++wrong_declarations;
+            }
+        }
+
         std::vector<uint32_t> words;
         std::string err;
         bool good = false;
@@ -534,5 +562,5 @@ int main(int argc, char** argv) {
         }
     }
     std::fprintf(stderr, "translated=%zu failed=%zu\n", ok, fail);
-    return 0;
+    return wrong_declarations ? 1 : 0;
 }

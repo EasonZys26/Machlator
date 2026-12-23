@@ -1316,6 +1316,7 @@ void present_after_commit(const PendingPresent& pp) {
             last_frames = fnum;
             last_draws = cur_d;
             last_fps_ns.store(now_ns, std::memory_order_relaxed);
+            msl::forget_old_checked_functions();
         }
         note_frame_gap(now_ns, g_last_present_ns.load(std::memory_order_relaxed), fnum);  // pso_compile_pool.inl
         g_last_present_ns.store(now_ns, std::memory_order_relaxed);

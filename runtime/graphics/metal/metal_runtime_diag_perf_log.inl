@@ -1013,9 +1013,98 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
              static_cast<unsigned long long>(d.sims));
 }
 
+// What the runtime holds on the GPU, by kind (the "GPU memory" line).
+void log_gpu_memory(long mem_avail) {
+    if (!g_vk) return;
+    const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
+    size_t args_chunks = 0;
+    {
+        std::lock_guard block(g_bindless_mtx);
+        args_chunks = g_args_chunks.empty() ? 1 : g_args_chunks.size();
+    }
+    // Images by what the game made them for (g_img_bytes_by_kind): render targets vs the streamed textures that
+    // the launcher's "Memory for the game" mip floor shrinks. The rest of "images" is the runtime's own
+    // (MetalFX / SGSR 2 / frame generation targets, the present path).
+    const auto kind_mib = [](int k) {
+        return static_cast<unsigned long long>(g_img_bytes_by_kind[k].load(std::memory_order_relaxed) >> 20);
+    };
+    const auto kind_n = [](int k) {
+        return static_cast<unsigned long long>(g_img_count_by_kind[k].load(std::memory_order_relaxed));
+    };
+    MLR_LOGI(kTag, "GPU memory: buffers %llu MiB (%llu MiB of them mapped; args ring %zu MiB) + images %llu MiB "
+             "(game render targets %llu MiB in %llu, game textures %llu MiB in %llu) + "
+             "MTLHeap + texture pool blocks %llu MiB (%llu MiB mapped) + free space in GPU allocator blocks "
+             "%llu MiB (blocks %llu MiB, used %llu MiB) = %llu MiB allocated by the runtime | system "
+             "MemAvailable %ld MiB",
+             static_cast<unsigned long long>(ms.buffers >> 20),
+             static_cast<unsigned long long>(ms.buffers_mapped >> 20),
+             args_chunks * static_cast<size_t>(kArgsRingBytes >> 20),
+             static_cast<unsigned long long>(ms.images >> 20), kind_mib(1), kind_n(1), kind_mib(2), kind_n(2),
+             static_cast<unsigned long long>(ms.heaps >> 20),
+             static_cast<unsigned long long>(ms.heaps_mapped >> 20),
+             static_cast<unsigned long long>((ms.device_total() - ms.buffers - ms.images - ms.heaps) >> 20),
+             static_cast<unsigned long long>(ms.pool_blocks >> 20),
+             static_cast<unsigned long long>(ms.pool_used >> 20),
+             static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
+#if defined(__ANDROID__)
+    if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
+        MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP=0 turns it off): %llu MiB in use, %llu MiB at most, %llu MiB of "
+                 "addresses, %llu threads", static_cast<unsigned long long>(dh.live_bytes >> 20),
+                 static_cast<unsigned long long>(dh.peak_bytes >> 20),
+                 static_cast<unsigned long long>(dh.reach_bytes >> 20),
+                 static_cast<unsigned long long>(dh.thread_heaps));
+    }
+#endif
+    if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
+        MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles of the game's queues waited for "
+                 "their turn, %.1f s in all (up to %u at once now)", dc.inside, dc.most,
+                 static_cast<unsigned long long>(dc.waited_count), static_cast<double>(dc.waited_ns) * 1e-9, dc.limit);
+    }
+}
+
+// MemAvailable in KiB, -1 = not known.
+long system_memory_left() {
+    long left = -1;
+    if (FILE* f = std::fopen("/proc/meminfo", "re")) {
+        char line[160];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %ld", &left) == 1) break;
+        }
+        std::fclose(f);
+    }
+    return left;
+}
+
+// The reports above come with frames. A game that loads for half a minute without one could fill the phone's memory and be
+// ended with nothing said about it (Rust, 2026-12-23: the GPU's part grew from 0.9 to 2.5 GB after the last report): while
+// no frame comes and little is left, a thread says every few seconds what the memory is made of.
+void memory_watch_main() {
+    ::pthread_setname_np(::pthread_self(), "mlr-memory-watch");
+    uint64_t frame = 0;
+    int still = 0, next = 3;
+    for (int reports = 0; reports < 40;) {
+        ::sleep(1);
+        const uint64_t now = g_present_count.load(std::memory_order_relaxed);
+        still = now == frame ? still + 1 : 0;
+        frame = now;
+        if (still == 0) next = 3;
+        if (still < next) continue;
+        const long left = system_memory_left();
+        if (left < 0 || left > (1536L << 10)) continue;
+        next = still + 4;
+        MLR_LOGI(kTag, "No frame for %d s and %ld MiB left in the system: what the memory is made of (report %d)", still, left >> 10,
+                 ++reports);
+        log_gpu_memory(left);
+        log_memory_census();
+        darwin_log_memory_owners();
+    }
+}
+
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
 // present_after_commit).
 void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
+    static std::once_flag s_watch;
+    std::call_once(s_watch, [] { std::thread(memory_watch_main).detach(); });
     struct Snap {
         int64_t ns = 0;
         uint64_t frames = 0, draws = 0, busy = 0, cbs = 0, wc = 0, wc_ns = 0, h = 0, sh = 0, ph = 0, l = 0, sig = 0;
@@ -1279,61 +1368,10 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         }
         // What the system has left and what the runtime holds on the GPU (not all of it is in RSS): the vendor's
         // memory manager kills by the sum.
-        long mem_avail = -1;
-        if (FILE* f = std::fopen("/proc/meminfo", "re")) {
-            char line[160];
-            while (std::fgets(line, sizeof(line), f)) {
-                long v = 0;
-                if (std::sscanf(line, "MemAvailable: %ld", &v) == 1) {
-                    mem_avail = v;
-                    break;
-                }
-            }
-            std::fclose(f);
-        }
+        const long mem_avail = system_memory_left();
         // Little left: the freed memory malloc still keeps goes back to the system (purge_malloc_heap).
         if (mem_avail >= 0 && mem_avail < (1024L << 10)) purge_malloc_heap("MemAvailable under 1 GiB", mem_avail >> 10);
-        if (g_vk) {
-            const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
-            size_t args_chunks = 0;
-            {
-                std::lock_guard block(g_bindless_mtx);
-                args_chunks = g_args_chunks.empty() ? 1 : g_args_chunks.size();
-            }
-            // Images by what the game made them for (g_img_bytes_by_kind): render targets vs the streamed textures that
-            // the launcher's "Memory for the game" mip floor shrinks. The rest of "images" is the runtime's own
-            // (MetalFX / SGSR 2 / frame generation targets, the present path).
-            const auto kind_mib = [](int k) {
-                return static_cast<unsigned long long>(g_img_bytes_by_kind[k].load(std::memory_order_relaxed) >> 20);
-            };
-            const auto kind_n = [](int k) {
-                return static_cast<unsigned long long>(g_img_count_by_kind[k].load(std::memory_order_relaxed));
-            };
-            MLR_LOGI(kTag, "GPU memory: buffers %llu MiB (%llu MiB of them mapped; args ring %zu MiB) + images %llu MiB "
-                     "(game render targets %llu MiB in %llu, game textures %llu MiB in %llu) + "
-                     "MTLHeap + texture pool blocks %llu MiB (%llu MiB mapped) + free space in GPU allocator blocks "
-                     "%llu MiB (blocks %llu MiB, used %llu MiB) = %llu MiB allocated by the runtime | system "
-                     "MemAvailable %ld MiB",
-                     static_cast<unsigned long long>(ms.buffers >> 20),
-                     static_cast<unsigned long long>(ms.buffers_mapped >> 20),
-                     args_chunks * static_cast<size_t>(kArgsRingBytes >> 20),
-                     static_cast<unsigned long long>(ms.images >> 20), kind_mib(1), kind_n(1), kind_mib(2), kind_n(2),
-                     static_cast<unsigned long long>(ms.heaps >> 20),
-                     static_cast<unsigned long long>(ms.heaps_mapped >> 20),
-                     static_cast<unsigned long long>((ms.device_total() - ms.buffers - ms.images - ms.heaps) >> 20),
-                     static_cast<unsigned long long>(ms.pool_blocks >> 20),
-                     static_cast<unsigned long long>(ms.pool_used >> 20),
-                     static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
-#if defined(__ANDROID__)
-            if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
-                MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP=0 turns it off): %llu MiB in use, %llu MiB at most, %llu MiB of "
-                         "addresses, %llu threads", static_cast<unsigned long long>(dh.live_bytes >> 20),
-                         static_cast<unsigned long long>(dh.peak_bytes >> 20),
-                         static_cast<unsigned long long>(dh.reach_bytes >> 20),
-                         static_cast<unsigned long long>(dh.thread_heaps));
-            }
-#endif
-        }
+        log_gpu_memory(mem_avail);
         static uint64_t s_prev_tlv = 0;
         static uint64_t s_prev_big_n = 0, s_prev_big_bytes = 0;
         const loader::TlvStats tlv = loader::tlv_stats();

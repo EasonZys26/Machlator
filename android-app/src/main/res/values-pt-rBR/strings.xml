@@ -150,6 +150,9 @@
     <string name="best">Melhor</string>
     <string name="beta">Beta</string>
     <string name="blending_off_a_draw_whose_alpha">Mistura desligada: um desenho com alfa 0 ainda aparece.</string>
+    <string name="switch_movie_network">Jogos empacotados pelo nxnative: os vídeos passam pela rede neural que retoca cada imagem, como no console. Lento em um celular (30 ms por imagem ou mais); sem ela o vídeo decodificado é mostrado como está.</string>
+    <string name="switch_shaders_ahead">Jogos empacotados pelo nxnative: um shader é compilado assim que o jogo o carrega, antes de desenhar com ele. \"0\" = só no primeiro desenho, e a imagem espera por ele.</string>
+    <string name="switch_factory_objects">Jogos empacotados pelo nxnative: arquivos, textos e descrições de shaders lidos para o jogo são liberados após o uso. \"0\" = ficam na memória até o jogo terminar.</string>
     <string name="blue">Azul</string>
     <string name="bottom_menu">Menu inferior</string>
     <string name="bottom_menu_note">O fixo ocupa toda a borda da tela. Com o celular deitado, o menu fica à esquerda.</string>
@@ -917,6 +920,8 @@
     <string name="memory">Memória</string>
     <string name="memory_for_the_game">Memória para o jogo</string>
     <string name="memory_only_where_it_is_used">Memória apenas onde é usada</string>
+    <string name="cold_memory">Memória sem uso no armazenamento</string>
+    <string name="cold_memory_hint">Experimental. O que o jogo não usa há algum tempo vai para um arquivo no armazenamento do telefone; caso contrário, fica comprimido na RAM. Para jogos que fecham sozinhos por falta de memória. Precisa de vários GB livres e grava mais no armazenamento; o que volta a ser necessário retorna com um pequeno atraso. Aplicado quando o jogo inicia.</string>
     <string name="memory_told_to_the_game">Memória informada ao jogo</string>
     <string name="menu_fixed">Fixo</string>
     <string name="menu_floating">Flutuante</string>
@@ -1618,7 +1623,7 @@
     <string name="this_game_carries_no_publisher_s">Este jogo não traz a assinatura do editor. Antes de a imagem ser consumida, ela é verificada apenas contra a própria soma de verificação: não é possível verificar com antecedência se os arquivos ficarão dispostos corretamente. Se a imagem for difícil de conseguir de novo, guarde-a.</string>
     <string name="this_game_has_one_layout_add">Este jogo tem um layout. Adicione outro nas configurações</string>
     <string name="this_game_lives_on_a_pc">Este jogo está em um PC com o qual este telefone não está mais pareado. Remova o jogo e adicione-o de novo a partir do PC.</string>
-    <string name="this_game_needs_a_lot_of">Este jogo precisa de muita memória. Em telefones com 12 GB de RAM ou menos, a economia de memória é ativada sozinha; as duas configurações podem ser alteradas aqui.</string>
+    <string name="this_game_needs_a_lot_of">Este jogo precisa de muita memória. Em telefones com 12 GB de RAM ou menos, a economia de memória é ativada sozinha; as configurações podem ser alteradas aqui.</string>
     <string name="this_game_needs_a_lot_of_2">Este jogo precisa de muita memória. Este telefone tem o suficiente para iniciar sem a economia; se mesmo assim o jogo fechar sozinho, ative a economia aqui.</string>
     <string name="this_game_s_mac_build_is">A versão Mac deste jogo usa um formato antigo que esta versão ainda não consegue ler.</string>
     <string name="this_game_will_not_run">Este jogo não será executado</string>

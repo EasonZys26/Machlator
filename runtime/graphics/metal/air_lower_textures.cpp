@@ -704,7 +704,8 @@ bool AirLowering::call_sample_depth_cube(const AirInst& inst, const std::string&
 // air.sample_compare_depth_cube.f32 (Lies of P / UE4 shadow cube maps, 152 calls in the global metallib, all
 // one form): (depthcube tex, smp, i32 1, float3 dir, float ref, i1 is_level = true, float level = 0, i32 0).
 // Cube-array view of binding 4 as a Depth=1 image, compare sampler of binding 7, layer 0, explicit Lod 0 (as the
-// 2D compare above). Any other level / bias form fails the translation.
+// 2D compare above). The other forms (is_level = false: the level from the derivatives and a bias; a level above 0) through
+// sample_lod, as there.
 // air.sample_compare_depth_cube_array.f32 (UE5 point / rect light shadows: MainOnePassPointLightPS, InjectMainPS; 131
 // RoboCop shaders were stubs up to 0.4.7): the same with a uint layer after the direction,
 // (tex, smp, i32 1, float3 dir, uint layer, float ref, i1 is_level, float level, [float min_lod,] i32), the layer
@@ -723,10 +724,6 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
     if (ri >= inst.args.size() || kind_of(inst.args[ri]) != static_cast<int>(AirType::Float) ||
         (is_arr && kind_of(inst.args[li]) != static_cast<int>(AirType::Int))) {
         fail_reason = "Unsupported sample_compare_depth_cube argument layout: " + cname;
-        return true;
-    }
-    if (ri + 2 < inst.args.size() && !(const_flag(inst.args[ri + 1]) == 1 && const_is_zero(inst.args[ri + 2]))) {
-        fail_reason = "sample_compare_depth_cube with a bias or a level above 0: " + cname;
         return true;
     }
     uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
@@ -766,9 +763,19 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
     }
     uint32_t coord = spv.alloc_id();
     spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, coord, c[0], c[1], c[2], layer_f});
+    SampleLod lod;
+    lod.opcode = 88;
+    lod.ops = {0x2 /* Lod */, spv.const_f32(0.0f)};
+    if (ri + 2 < inst.args.size()) {
+        // A min_lod only where one more float follows the level.
+        const bool min_lod = ri + 3 < inst.args.size() && kind_of(inst.args[ri + 3]) == static_cast<int>(AirType::Float);
+        lod = sample_lod(inst, cname, static_cast<uint32_t>(ri + 1), static_cast<uint32_t>(ri + 2), ~0u, ~0u,
+                         min_lod ? static_cast<uint32_t>(ri + 3) : ~0u);
+    }
     uint32_t res = spv.alloc_id();
-    spv.emit_op(90 /* OpImageSampleDrefExplicitLod */,
-                {t_f32, res, si, coord, get_val(inst.args[ri]), 0x2 /* Lod */, spv.const_f32(0.0f)});
+    Words dop{t_f32, res, si, coord, get_val(inst.args[ri])};
+    dop.insert(dop.end(), lod.ops.begin(), lod.ops.end());
+    spv.emit_op(lod.opcode == 87 ? 89 /* OpImageSampleDrefImplicitLod */ : 90 /* OpImageSampleDrefExplicitLod */, dop);
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
         const auto& st = mod.types[inst.explicit_type];
         uint32_t ret_st = map_type(inst.explicit_type);
@@ -1454,7 +1461,9 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
 bool AirLowering::call_fence_texture(const AirInst& /*inst*/, const std::string& cname) {
     if (!(cname.rfind("air.fence_texture", 0) == 0)) return false;
     // Read-write texture fence: order UAV image writes/atomics and reads in UCHE across device scope.
-    spv.emit_op(225 /* OpMemoryBarrier */, {spv.const_u32(1 /* Device */), spv.const_u32(0x800 | 0x8)});
+    // A texture buffer may be read and written through its device address: its fence orders buffer memory (0x40) as well.
+    const uint32_t memory = cname.rfind("air.fence_texture_buffer", 0) == 0 ? 0x840 : 0x800;
+    spv.emit_op(225 /* OpMemoryBarrier */, {spv.const_u32(1 /* Device */), spv.const_u32(memory | 0x8)});
     return true;
 }
 
@@ -2580,7 +2589,7 @@ void AirLowering::declare_images() {
         const std::string& n = mod.values[ins.callee_val_idx].name;
         if (n.rfind("air.fence_texture", 0) == 0) {
             has_tex_fence = true;
-            rw_tex_vals.insert(ins.args[0]);
+            if (n.rfind("air.fence_texture_buffer", 0) != 0) rw_tex_vals.insert(ins.args[0]);
         } else if (n.rfind("air.write_texture_2d", 0) == 0 || n.rfind("air.write_texture_3d", 0) == 0 ||
                    n.rfind("air.write_texture_1d", 0) == 0 ||
                    (n.rfind("air.atomic_", 0) == 0 && (n.find("_explicit_texture_2d") != std::string::npos ||

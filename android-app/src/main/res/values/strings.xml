@@ -153,6 +153,9 @@
     <string name="best">Best</string>
     <string name="beta">Beta</string>
     <string name="blending_off_a_draw_whose_alpha">Blending off: a draw whose alpha is 0 still shows.</string>
+    <string name="switch_movie_network">Games packed by nxnative: movies go through the neural network that touches up every picture, as on the console. Slow on a phone (30 ms a picture and more); without it the decoded movie is shown as it is.</string>
+    <string name="switch_shaders_ahead">Games packed by nxnative: a shader is compiled as soon as the game has loaded it, before anything is drawn with it. \"0\" = only at the first draw, and the picture waits for it.</string>
+    <string name="switch_factory_objects">Games packed by nxnative: files, texts and shader descriptions the runtime has read for the game are freed after use. \"0\" = they stay in memory until the game ends.</string>
     <string name="blue">Blue</string>
     <string name="bottom_menu">Bottom menu</string>
     <string name="bottom_menu_note">A fixed one takes the whole edge of the screen. With the phone on its side the menu is at the left.</string>
@@ -939,6 +942,8 @@
     <string name="memory">Memory</string>
     <string name="memory_for_the_game">Memory for the game</string>
     <string name="memory_only_where_it_is_used">Memory only where it is used</string>
+    <string name="cold_memory">Unused memory to storage</string>
+    <string name="cold_memory_hint">Experimental. What the game has not touched for a while goes to a file on the phone\'s storage; otherwise it stays compressed in RAM. For games that close by themselves for lack of memory. Needs several GB of free storage and writes to it more; what is needed again comes back with a short delay. Applies when the game starts.</string>
     <string name="memory_told_to_the_game">Memory told to the game</string>
     <string name="menu">Menu</string>
     <string name="menu_fixed">Fixed</string>
@@ -1659,7 +1664,7 @@
     <string name="this_game_carries_no_publisher_s">This game carries no publisher\'s signature. Before the image is used up it is checked against its own checksum only: that the files will be laid out right cannot be checked beforehand. If the image is hard to get again, keep it.</string>
     <string name="this_game_has_one_layout_add">This game has one layout: add another in the settings</string>
     <string name="this_game_lives_on_a_pc">This game lives on a PC this phone is no longer paired with. Remove the game and add it again from the PC.</string>
-    <string name="this_game_needs_a_lot_of">This game needs a lot of memory. On phones with 12 GB of RAM or less, memory saving turns on by itself; both settings can be changed here.</string>
+    <string name="this_game_needs_a_lot_of">This game needs a lot of memory. On phones with 12 GB of RAM or less, memory saving turns on by itself; the settings can be changed here.</string>
     <string name="this_game_needs_a_lot_of_2">This game needs a lot of memory. This phone has enough to start without saving; if the game still closes by itself, turn the saving on here.</string>
     <string name="this_game_s_mac_build_is">This game\'s Mac build is described in an old form this version cannot read yet.</string>
     <string name="this_game_will_not_run">This game will not run</string>

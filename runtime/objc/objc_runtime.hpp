@@ -236,6 +236,14 @@ bool arc_program();
 // For a factory of ours that made `obj` for this very call and keeps no pointer to it: released with the pool in an ARC
 // program (set_arc_program), as autorelease_object says otherwise. Returns obj.
 ObjcObject* autorelease_made(ObjcObject* obj);
+// The same for what else our factories make for the call: data, the contents of a file or a folder, the tree out of a JSON
+// text, a string made of another one. Up to 0.5.82 each kept its one reference for good (Hogwarts Legacy, 2026-12-23: 2.1
+// million objects after five minutes, most of them the trees that describe its shaders). A switch of its own, because host
+// code that kept one of them by plain pointer would only now be left with a dead one. On unless told otherwise, and only
+// in an ARC program: in any other autorelease_fresh is autorelease_object.
+void set_fresh_objects_freed(bool on);
+bool fresh_objects_freed();
+ObjcObject* autorelease_fresh(ObjcObject* obj);
 
 // --- Objects in memory of the game's own allocator (0.5.28) ---------------------------------------------------------
 // An engine may place the instances of its classes itself: Unreal's FApplePlatformObject takes memory from the engine's

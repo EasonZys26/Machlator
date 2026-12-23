@@ -541,7 +541,7 @@ bool build(Work& w, Kernel&& k) {
     GroupSize group;
     if (k.kind == KernelKind::GraphStep || k.kind == KernelKind::GraphOther) {
         air::AirModule mod;  // its AIR says it; its group arrays have several elements per thread
-        if (std::string why; air::decode_air_module(fn->meta, mod, why)) group = usual_group(group_class_of(mod));
+        if (std::string why; air::decode_air_declarations(fn->meta, mod, why)) group = usual_group(group_class_of(mod));
         if (!group) return give_up("its AIR does not tell its group size");
         threads = group.x * group.y * group.z;
     }

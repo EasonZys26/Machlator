@@ -511,6 +511,15 @@ T* at_plus_0(T* r) {
     if (r && objc::arc_program()) objc::autorelease_made(r);
     return r;
 }
+// An empty array for objects made on the spot, each put in with the +1 it has. In an ARC program that reference is the
+// array's and the array is the pool's; elsewhere both stay, as they always have.
+CFArrayObj* array_of_made() {
+    auto* const a = new_array();
+    if (!objc::fresh_objects_freed()) return a;
+    make_owning_array(a);
+    objc::autorelease_fresh(a);
+    return a;
+}
 template <typename T>
 T* own_if_mutable(T* r) {
     if constexpr (std::is_same_v<T, CFArrayObj>) {
@@ -1707,7 +1716,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(s, "componentsSeparatedByString:", +[](void* self, SEL, void* sep_obj) -> void* {
         const std::string t = cf_string_utf8(self), sep = cf_string_utf8(sep_obj);
-        auto* a = new_array();
+        auto* a = array_of_made();
         if (sep.empty()) {
             a->items.push_back(make_nsstring(t));
             return a;
@@ -1727,7 +1736,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         if (!from.empty()) {
             for (size_t pos = 0; (pos = t.find(from, pos)) != std::string::npos; pos += to.size()) t.replace(pos, from.size(), to);
         }
-        return make_nsstring(t);
+        return made_string(t);
     });
     struct NSRange64 {
         uint64_t location, length;
@@ -1752,11 +1761,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(s, "rangeOfString:options:", +[](void* self, SEL, void* n, uint64_t o) -> NSRange64 { return range_of(self, n, o); });
     M(s, "substringFromIndex:", +[](void* self, SEL, uint64_t i) -> void* {
         const std::u16string u = cf_string_utf16(self);
-        return make_nsstring(i < u.size() ? utf16_to_utf8(u.data() + i, u.size() - i) : std::string());
+        return made_string(i < u.size() ? utf16_to_utf8(u.data() + i, u.size() - i) : std::string());
     });
     M(s, "substringToIndex:", +[](void* self, SEL, uint64_t i) -> void* {
         const std::u16string u = cf_string_utf16(self);
-        return make_nsstring(utf16_to_utf8(u.data(), std::min<size_t>(i, u.size())));
+        return made_string(utf16_to_utf8(u.data(), std::min<size_t>(i, u.size())));
     });
     M(s, "compare:", +[](void* self, SEL, void* o) -> int64_t {
         const int c = cf_string_utf8(self).compare(cf_string_utf8(o));
@@ -1769,12 +1778,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(s, "lowercaseString", +[](void* self, SEL) -> void* {
         std::string t = cf_string_utf8(self);
         for (auto& c : t) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-        return make_nsstring(t);
+        return made_string(t);
     });
     M(s, "uppercaseString", +[](void* self, SEL) -> void* {
         std::string t = cf_string_utf8(self);
         for (auto& c : t) if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
-        return make_nsstring(t);
+        return made_string(t);
     });
     M(s, "intValue", +[](void* self, SEL) -> int { return std::atoi(cf_string_utf8(self).c_str()); });
     M(s, "integerValue", +[](void* self, SEL) -> int64_t { return std::atoll(cf_string_utf8(self).c_str()); });
@@ -2010,7 +2019,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         std::string out;
         const std::string sp = cf_string_utf8(sep);
         for (size_t i = 0; self && i < self->items.size(); ++i) out += (i ? sp : "") + ns_describe(self->items[i]);
-        return make_nsstring(out);
+        return made_string(out);
     });
     M(a, "isEqualToArray:", +[](CFArrayObj* self, SEL, CFArrayObj* o) -> bool {
         if (!self || !o || self->items.size() != o->items.size()) return self == o;
@@ -2144,7 +2153,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(d, "allKeys", +[](CFDictObj* self, SEL) -> void* {
         auto* r = new_array();
         if (self) for (auto& [k, v] : self->kv) r->items.push_back(key_object(self->kv, k));
-        return at_plus_0(r);
+        at_plus_0(r);
+        if (objc::fresh_objects_freed() && r->owns_values) {  // a key made for the array is the array's alone
+            for (void* k : r->items) if (key_is_made(k)) objc::release_object(static_cast<objc::ObjcObject*>(k));
+        }
+        return r;
     });
     // The array retains the values (Foundation; see NSArray -copy): a game takes this snapshot to walk it while it
     // removes entries from the dictionary, and until 2026-12-21 a value the dictionary let go was gone in the snapshot.
@@ -2216,7 +2229,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             set_file_error_out(err, *darwin::darwin_errno_ptr(), false, "cannot list " + host_path(p));
             return nullptr;
         }
-        auto* r = new_array();
+        auto* r = array_of_made();
         while (darwin::DarwinDirent* e = darwin_readdir(dir)) {
             const std::string nm = e->d_name;
             if (nm != "." && nm != "..") r->items.push_back(make_nsstring(nm));
@@ -4091,7 +4104,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     if (g_cls_nsdata) {
         CM(g_cls_nsdata, "data", +[](ObjcClass* c, SEL) -> void* {
             auto* d = static_cast<CFDataObj*>(objc::alloc_object(c ? c : g_cls_nsdata, sizeof(CFDataObj)));
-            return objc::autorelease_object(init_data_buf(d, 0, 0));
+            return objc::autorelease_fresh(init_data_buf(d, 0, 0));
         });
         M(g_cls_nsdata, "init", +[](CFDataObj* self, SEL) -> void* {
             return init_data_buf(self, 0, 0);
@@ -4195,11 +4208,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     if (g_cls_nsmutable_data) {
         CM(g_cls_nsmutable_data, "dataWithLength:", +[](ObjcClass* c, SEL, size_t len) -> void* {
             auto* d = static_cast<CFDataObj*>(objc::alloc_object(c ? c : g_cls_nsmutable_data, sizeof(CFDataObj)));
-            return objc::autorelease_object(init_data_buf(d, len, 0));
+            return objc::autorelease_fresh(init_data_buf(d, len, 0));
         });
         CM(g_cls_nsmutable_data, "dataWithCapacity:", +[](ObjcClass* c, SEL, size_t cap) -> void* {
             auto* d = static_cast<CFDataObj*>(objc::alloc_object(c ? c : g_cls_nsmutable_data, sizeof(CFDataObj)));
-            return objc::autorelease_object(init_data_buf(d, 0, cap));
+            return objc::autorelease_fresh(init_data_buf(d, 0, cap));
         });
         M(g_cls_nsmutable_data, "initWithLength:", +[](CFDataObj* self, SEL, size_t len) -> void* {
             return init_data_buf(self, len, 0);
@@ -4534,7 +4547,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 d->bytes.resize(got);
             }
             std::fclose(fp);
-            return objc::autorelease_object(d);
+            return objc::autorelease_fresh(d);
         });
         M(g_cls_nsdata, "subdataWithRange:", +[](CFDataObj* self, SEL, uint64_t loc, uint64_t len) -> void* {
             auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
@@ -4544,7 +4557,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 const auto from = self->bytes.begin() + static_cast<ptrdiff_t>(loc);
                 d->bytes.assign(from, from + static_cast<ptrdiff_t>(std::min<uint64_t>(self->bytes.size() - loc, len)));
             }
-            return objc::autorelease_object(d);
+            return objc::autorelease_fresh(d);
         });
     }
 

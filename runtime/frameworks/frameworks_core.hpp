@@ -182,6 +182,20 @@ using FilePanelSink = bool (*)(const FilePanelRequest& request);
 void set_file_panel_sink(FilePanelSink sink);
 // What the player chose, as paths the game can open; none = cancelled. `note` goes to the log. Any thread.
 void file_panel_answer(int id, std::vector<std::string> paths, const std::string& note);
+// An NSAlert with a text field in it, a program's "type a name": the Android side shows a dialog with a field and answers
+// with text_prompt_answer(id, ...), once.
+struct TextPromptRequest {
+    int id = 0;
+    std::string title, message;        // -messageText, -informativeText
+    std::string text, hint;            // what the field holds, and shows while it is empty
+    bool secure = false;               // NSSecureTextField
+    std::vector<std::string> buttons;  // in the order added, at least one
+};
+// true = the dialog is shown and an answer will come. Set before the game starts; nullptr (the default) = no alert is shown.
+using TextPromptSink = bool (*)(const TextPromptRequest& request);
+void set_text_prompt_sink(TextPromptSink sink);
+// The button the player chose (its index) and the field's text. Any thread.
+void text_prompt_answer(int id, int button, const std::string& text);
 // The game's .app folder (set_app_paths).
 const std::string& app_bundle_dir();
 // GCDeviceHaptics, CHHapticEngine, CHHapticPattern, CHHapticEvent, the parameters and pattern players, played on the

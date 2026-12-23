@@ -55,6 +55,7 @@
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
+#include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/playfab_party_stub.hpp"
 #include "../darwin/darwin_crt.hpp"
@@ -71,6 +72,7 @@
 #include "../frameworks/steam_cloud.hpp"
 #include "../graphics/gl/gl_api.hpp"
 #include "../graphics/metal/metal_api.hpp"
+#include "../graphics/metal/metal_runtime_program.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
@@ -700,6 +702,11 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
             errno = saved_errno;
             return;
         }
+        // Memory on its way to storage (cold_memory.hpp): the write waited.
+        if (darwin::cold::on_fault(info->si_addr)) {
+            errno = saved_errno;
+            return;
+        }
     }
     // The program's memory on its way into GPU memory: the access waited, now it runs again.
     if ((sig == SIGSEGV || sig == SIGBUS) && info) {
@@ -1162,7 +1169,11 @@ void start_stall_sampler(bool short_pauses) {
     }
     struct sigaction sa{};
     sa.sa_sigaction = &sample_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    // SA_ONSTACK is a must for a signal that interrupts a game's thread at any instruction: code built for macOS keeps
+    // values in the 128 bytes below sp, which macOS leaves alone, while Linux puts the signal's frame right there on
+    // arm64. Without the flag (up to 0.5.81) a sample could change two registers of the game: Zelda's sound thread got its
+    // frame pointer as a sample count and crashed 13 ms later (2026-12-23).
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     if (sigaction(sample_signal(), &sa, nullptr) != 0) {
         MLR_LOGW(kTag, "Frame-stall sampler disabled: sigaction(%d) failed (errno=%d)", sample_signal(), errno);
@@ -3075,7 +3086,15 @@ int run_game(const RunnerConfig& cfg) {
         enter_exec_program(exec, cfg, profile, paths, resolver, dyld, engine);
         gfx::metal::share_game_memory(first.gpu_in_game_memory);
         if (first.metal4) gfx::metal::offer_metal4(resolver);
+        gfx::metal::compile_shaders_ahead(first.shaders_ahead);
         if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
+        gfx::metal::set_library_stand_in(first.library_stand_in);
+        gfx::metal::set_pipelines_made_for_draws(first.pipelines_for_draws);
+    }
+    if (const char* v = std::getenv("MACHLATOR_COLD_MEMORY"); v && std::strcmp(v, "1") == 0) {
+        // Pages the GPU reads where the program has them must stay where they are.
+        if (first.gpu_in_game_memory) MLR_LOGI(kTag, "MACHLATOR_COLD_MEMORY=1 is not for this program: its memory is the GPU's too");
+        else darwin::start_cold_memory(cfg.data_dir);
     }
     for (bool by_exec = other_first;; by_exec = true) {
         loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);

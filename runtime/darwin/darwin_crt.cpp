@@ -1,4 +1,5 @@
 #include "darwin_crt.hpp"
+#include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
@@ -178,6 +179,14 @@ int darwin_renamex_np(const char*, const char*, unsigned);
 int darwin_unlinkat(int, const char*, int);
 int darwin_chmod(const char*, mode_t);
 int darwin_fchmodat(int, const char*, mode_t, int);
+int darwin_utimensat(int, const char*, const DarwinTimespec*, int);
+int darwin_mkdirat(int, const char*, mode_t);
+int darwin_renameat(int, const char*, int, const char*);
+int darwin_faccessat(int, const char*, int, int);
+ssize_t darwin_readlinkat(int, const char*, char*, size_t);
+int darwin_symlinkat(const char*, int, const char*);
+int darwin_linkat(int, const char*, int, const char*, int);
+int darwin_fchownat(int, const char*, uid_t, gid_t, int);
 int darwin_fsync(int);
 int darwin_ftruncate(int, off_t);
 int darwin_truncate(const char*, off_t);
@@ -951,6 +960,7 @@ constexpr auto errno_synced = &ErrnoSync<Fn, M>::call;
 size_t darwin_fread(void* ptr, size_t size, size_t n, FILE* f) {
     size_t bytes = 0;
     if (f && !__builtin_mul_overflow(size, n, &bytes)) sd_reads_before_fread(f, bytes);
+    const machlator::darwin::cold::KernelWrite kernel_write(ptr, bytes);  // a large read goes past the stream's buffer
     errno = 0;
     size_t r = std::fread(ptr, size, n, f);
     if (r < n && errno != 0) sync_darwin_errno_from_host();
@@ -1770,6 +1780,14 @@ void register_darwin_symbols(
     reg("_unlinkat", &darwin_unlinkat);
     reg("_chmod", &darwin_chmod);
     reg("_fchmodat", &darwin_fchmodat);
+    reg("_utimensat", &darwin_utimensat);
+    reg("_mkdirat", &darwin_mkdirat);
+    reg("_renameat", &darwin_renameat);
+    reg("_faccessat", &darwin_faccessat);
+    reg("_readlinkat", &darwin_readlinkat);
+    reg("_symlinkat", &darwin_symlinkat);
+    reg("_linkat", &darwin_linkat);
+    reg("_fchownat", &darwin_fchownat);
     reg("_fsync", &darwin_fsync);
     reg("_ftruncate", &darwin_ftruncate);
     reg("_truncate", &darwin_truncate);

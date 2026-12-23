@@ -285,6 +285,9 @@ struct MlrMTLLibrary : objc::ObjcObject {  // objc::make_object: `parsed` and `f
     // Set: `parsed` holds no bitcode (parse_metallib copy_bitcode false); a function's bytes are read from here when
     // the game creates it (function_with_bitcode).
     std::shared_ptr<const MappedMetallib> file;
+    // Made from a source with several functions: their names, and which of them the game took (msl::EntryHabit).
+    std::vector<std::string> source_entries;
+    uint64_t entries_taken = 0;
 };
 
 struct MlrMTLRenderPassColorAttachment : objc::ObjcObject {

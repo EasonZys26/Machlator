@@ -147,15 +147,24 @@ void render_pso_dtor(objc::ObjcObject* o) {
 
 // "Do not wait for shader compiles": why a draw with `pso` cannot be left out while its pipeline is being built, or kNo
 // when it can. Left out only where the missing draw mends itself: a pass that draws the same scene again in the next
-// frame (PassHistory).
+// frame (PassHistory). Asked for every draw whose pipeline is missing, with the depth and stencil state it is made with.
 DrawWait draw_waits_because(const MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPipelineState* pso) {
     if (!gfx_no_wait()) return DrawWait::kSwitch;
     if (pso->fetch) return DrawWait::kFetch;
     if (!pso->rasterization_enabled) return DrawWait::kBuffersOnly;
     if (enc->is_swapchain_pass) return DrawWait::kScreen;
     if (enc->active_sig.ds == VK_FORMAT_UNDEFINED) return DrawWait::kNoDepth;
-    if (!enc->pass_redrawn) return DrawWait::kKept;
-    return DrawWait::kNo;
+    const DepthStencilValues& ds = enc->raster.ds;
+    // A draw that writes the depth without looking at it, into a depth buffer the pass has not cleared, is what clears or
+    // fills it (note_depth_filled): everything drawn after it would be measured by the depth of an earlier frame.
+    const bool fills = enc->pass_depth_kept && ds.depth_write && ds.depth_cmp == 7;
+    if (enc->pass_redrawn && !fills) return DrawWait::kNo;
+    const auto marks = [](const StencilFace& f) {
+        return StencilUse{f.cmp, f.fail, f.depth_fail, f.pass, f.write_mask}.writes();
+    };
+    const bool lasts = ds.depth_write || (vk_format_has_stencil(enc->active_sig.ds) && (marks(ds.front) || marks(ds.back)));
+    if (enc->pass_recoloured && !lasts) return DrawWait::kNo;
+    return DrawWait::kKept;
 }
 
 void note_draw_wait(const MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPipelineState* pso, DrawWait why, int64_t ns,
@@ -170,11 +179,22 @@ void note_draw_wait(const MlrMTLRenderCommandEncoder* enc, const MlrMTLRenderPip
     const RtSignature& sig = enc->active_sig;
     char put_off[64] = "";
     if (draws) std::snprintf(put_off, sizeof(put_off), ", with %zu draws put off to its end", draws);
+    char kept[224] = "";  // what the rule went by
+    if (why == DrawWait::kKept) {
+        const PassHistory::Look l =
+            g_pass_history.look(g_present_count.load(std::memory_order_relaxed), enc->att_hash, enc->pass_depth);
+        char age[40] = "never";
+        if (l.depth_age >= 0) std::snprintf(age, sizeof(age), "%lld frame(s) ago", static_cast<long long>(l.depth_age));
+        std::snprintf(kept, sizeof(kept), " | seen in %u%s frame(s), %s, depth %s, started anew: %s, colours cleared in every "
+                      "frame: %s; the draw's depth test %u, writes depth: %s", l.frames, l.frames >= 3 ? " or more" : "",
+                      enc->pass_view ? "the view's shape" : "another shape", enc->pass_depth_kept ? "loaded" : "cleared", age,
+                      enc->pass_recoloured ? "yes" : "no", enc->raster.ds.depth_cmp, enc->raster.ds.depth_write ? "yes" : "no");
+    }
     MLR_LOGW(kTag, "A %s waited %.0f ms for %zu pipeline(s) (#%llu)%s: %s | pass %ux%u, %u colours (first format %d), depth "
-             "format %d, vs=%s fs=%s", draws ? "pass" : "draw", static_cast<double>(ns) * 1e-6, pipelines,
+             "format %d, vs=%s fs=%s%s", draws ? "pass" : "draw", static_cast<double>(ns) * 1e-6, pipelines,
              static_cast<unsigned long long>(n), put_off, kDrawWaitWhy[i], enc->pass_w, enc->pass_h, sig.color_count(),
              static_cast<int>(sig.color[0]), static_cast<int>(sig.ds), pso ? fn_name_or(pso->vertex_fn, "-") : "-",
-             pso ? fn_name_or(pso->fragment_fn, "-") : "-");
+             pso ? fn_name_or(pso->fragment_fn, "-") : "-", kept);
 }
 
 // The PSO's pipeline for its own formats (gfx_slot_pipeline). Free when it is built.

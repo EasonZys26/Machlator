@@ -6,13 +6,18 @@
 #include "constexpr_sampler.hpp"
 #include "draw_trail.hpp"
 #include "indexed_draw_split.hpp"
+#include "metal_runtime_msl_entries.hpp"
+#include "metal_runtime_msl_known.hpp"
+#include "metal_runtime_shaders_ahead.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
 #include "metal_runtime_particles.hpp"
+#include "metal_runtime_program.hpp"
 #include "metal_runtime_pso_wait.hpp"
+#include "metal_runtime_driver_crowd.hpp"
 #include "metal_runtime_present_pacing.hpp"
 #include "metal_runtime_readback_run.hpp"
 #include "metal_runtime_span_index.hpp"
@@ -108,6 +113,7 @@ extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void* darwin_dispatch_queue_create(const char* label, void* attr);
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
+extern "C" bool darwin_dispatch_on_concurrent_worker();
 // Blocking dispatch_semaphore_wait calls and time (darwin_dispatch.cpp), for the frame pacing log.
 extern "C" void darwin_dispatch_semaphore_stats(uint64_t* blocked_waits, uint64_t* blocked_ns);
 extern "C" bool darwin_dispatch_data_get(void* data, const uint8_t** out_bytes, size_t* out_size);
@@ -815,6 +821,8 @@ void set_render_pipelines_no_wait(bool on) {
     }
 }
 
+void set_pipelines_made_for_draws(bool on) { g_pso_for_draws.store(on, std::memory_order_relaxed); }
+
 void set_low_latency(bool on) {
     if (on) {
         // Switched on while the game runs: the learned delay starts from zero again (frame_start_delay treats a
@@ -969,6 +977,8 @@ namespace {
 // The part of Metal 4 a program can draw with (off unless asked for): metal_runtime_mtl4.inl
 #include "metal_runtime_mtl4.inl"
 void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
+void compile_shaders_ahead(bool on) { g_shaders_ahead_on.store(on, std::memory_order_relaxed); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
+void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }
 
 }  // namespace machlator::gfx::metal

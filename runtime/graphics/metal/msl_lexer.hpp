@@ -1,6 +1,6 @@
 // MSL source compiler, step 2: tokens of the preprocessed source (msl_preprocess.hpp).
 //
-// Identifiers / keywords, integer literals (decimal, hex, octal; u suffix), floating literals (f / h suffix; an
+// Identifiers / keywords, integer literals (decimal, hex, octal; u, l and ul suffixes), floating literals (f / h suffix; an
 // unsuffixed one is a float, Metal has no double), punctuators. Every token keeps the line:column it starts at.
 // `]]` is never one token: `a[b[c]]` is two closing brackets, the parser recognises `[[ attr ]]` from two `[`.
 // Part of the MSL -> AIR compiler (msl_to_air.hpp).
@@ -25,6 +25,7 @@ struct Token {
     SrcLoc loc;
     uint64_t int_value = 0;   // IntLit
     bool is_unsigned = false; // IntLit: u suffix, or a hex / octal value that only fits an unsigned int
+    bool is_long = false;     // IntLit: l suffix, or a value that does not fit 32 bits
     double float_value = 0;   // FloatLit
     char float_suffix = 0;    // FloatLit: 'f', 'h' or 0
 };

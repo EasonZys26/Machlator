@@ -531,9 +531,11 @@ void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name
     }
     for (const auto& f : lib->parsed.functions) {
         if (f.name == target || only_one) {
+            note_function_taken(lib, f);
             MetallibFunction tmp;
             auto* fn_obj = make_function_object(function_with_bitcode(lib, f, tmp));
             if (!fn_obj) return nullptr;
+            shader_made(fn_obj);
             if (fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
                 std::lock_guard lock(g_dump_mtx);
                 dump_function_locked(fn_obj, "fallback");
@@ -639,6 +641,7 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
     const std::string target(name_c);
     for (const auto& lib_f : lib->parsed.functions) {
         if (lib_f.name != target && lib->parsed.functions.size() != 1) continue;
+        note_function_taken(lib, lib_f);
         MetallibFunction tmp;
         const MetallibFunction& f = function_with_bitcode(lib, lib_f, tmp);
         MetallibFunction spec;
@@ -651,6 +654,7 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
                      shader_hash_hex(f, 6).c_str(), fn_const_values_text(*vals).c_str());
         }
         auto* fn_obj = make_function_object(spec);
+        shader_made(fn_obj);
         if (fn_obj && fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
             std::lock_guard lock(g_dump_mtx);
             dump_function_locked(fn_obj, "fallback");

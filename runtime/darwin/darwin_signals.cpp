@@ -555,6 +555,7 @@ FaultRange g_fault_ranges[64];
 std::mutex g_fault_ranges_mtx;
 std::atomic<bool> g_guest_takes_page_faults{false};
 std::atomic<void (*)(void*, size_t)> g_exec_memory_hook{nullptr};
+std::atomic<void (*)(void*, size_t, bool)> g_code_room_hook{nullptr};
 
 // Faults whose guest handler is running, for a handler that ends the process instead of coming back
 // (report_fault_being_handled). Taken and left by the faulting thread alone.
@@ -637,7 +638,12 @@ void set_guest_takes_page_faults(bool on) {
     MLR_LOGI(kTag, "Refused memory accesses go to the program's own handler first: %s", on ? "yes" : "no");
 }
 
-void set_exec_memory_hook(void (*hook)(void*, size_t)) { g_exec_memory_hook.store(hook, std::memory_order_release); }
+void set_exec_memory_hook(void (*hook)(void*, size_t), void (*room)(void*, size_t, bool)) {
+    g_code_room_hook.store(room, std::memory_order_release);
+    g_exec_memory_hook.store(hook, std::memory_order_release);
+}
+
+void (*code_room_hook())(void*, size_t, bool) { return g_code_room_hook.load(std::memory_order_acquire); }
 
 void before_memory_becomes_executable(void* addr, size_t len, int prot) {
     auto* const hook = g_exec_memory_hook.load(std::memory_order_acquire);

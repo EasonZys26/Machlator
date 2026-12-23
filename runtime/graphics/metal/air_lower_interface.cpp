@@ -23,7 +23,7 @@ bool AirLowering::is_compute_builtin(const std::string& s) {
         "air.thread_position_in_grid", "air.thread_position_in_threadgroup", "air.threadgroup_position_in_grid",
         "air.thread_index_in_threadgroup", "air.threads_per_threadgroup", "air.threadgroups_per_grid",
         "air.threads_per_grid", "air.thread_index_in_simdgroup", "air.simdgroup_index_in_threadgroup",
-        "air.thread_index_in_quadgroup", "air.threads_per_simdgroup"};
+        "air.thread_index_in_quadgroup", "air.threads_per_simdgroup", "air.simdgroups_per_threadgroup"};
     for (const char* n : kNames) {
         if (s == n) return true;
     }
@@ -91,6 +91,18 @@ uint32_t AirLowering::load_compute_builtin_u3(const std::string& s) {
         id = splat_x(r);
     } else if (s == "air.threads_per_simdgroup" && in_sg_lane) {
         id = splat_x(spv.const_u32(32));
+    } else if (s == "air.simdgroups_per_threadgroup") {
+        // Threads of the threadgroup / 32, rounded up. Until 2026-12-23 the parameter was not known and read as 0.
+        uint32_t c[3], xy = spv.alloc_id(), all = spv.alloc_id(), up = spv.alloc_id(), n = spv.alloc_id();
+        for (uint32_t k = 0; k < 3; ++k) {
+            c[k] = spv.alloc_id();
+            spv.emit_op(81 /* OpCompositeExtract */, {t_u32, c[k], wg_size_const, k});
+        }
+        spv.emit_op(132 /* OpIMul */, {t_u32, xy, c[0], c[1]});
+        spv.emit_op(132 /* OpIMul */, {t_u32, all, xy, c[2]});
+        spv.emit_op(128 /* OpIAdd */, {t_u32, up, all, spv.const_u32(31)});
+        spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, n, up, spv.const_u32(5)});
+        id = splat_x(n);
     } else if (s == "air.thread_index_in_quadgroup" && in_sg_lane) {
         uint32_t q = spv.alloc_id();
         spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, q, load_u32_builtin(in_sg_lane), spv.const_u32(3)});

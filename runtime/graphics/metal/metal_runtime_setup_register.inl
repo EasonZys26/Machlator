@@ -71,6 +71,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     if (g_vk && !g_debug_opts.pipeline_cache_path.empty()) {
         open_pipeline_cache();
         open_function_index();
+        open_known_sources();
         if (g_perf_diag && g_vk->supports_executable_stats()) load_hot_pipelines();
     }
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
@@ -1585,6 +1586,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (f->meta.stage == ShaderStage::Vertex) return 1;
         if (f->meta.stage == ShaderStage::Fragment) return 2;
         if (f->meta.stage == ShaderStage::Compute) return 3;
+        if (f->meta.stage == ShaderStage::Mesh) return 7;
+        if (f->meta.stage == ShaderStage::Object) return 8;
         return 1;
     }));
     // -vertexAttributes (vertex functions; nil for the others, as Metal answers): one MTLVertexAttribute per
@@ -2111,6 +2114,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         sub->draws_wait = root->draws_wait;
         sub->pass_w = root->pass_w;
         sub->pass_h = root->pass_h;
+        sub->pass_depth = root->pass_depth;
+        sub->pass_view = root->pass_view;
+        sub->pass_depth_kept = root->pass_depth_kept;
+        sub->pass_recoloured = root->pass_recoloured;
+        sub->att_hash = root->att_hash;
         sub->shadow_map = root->shadow_map;
         note_pass_thread();
         sub->cur_vp = root->cur_vp;
@@ -3289,6 +3297,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     if (!ic.extent.width || !ic.extent.height) continue;
                 }
                 vkCmdCopyImage(cmd, si.image, src_xfer, di.image, dst_xfer, 1, &ic);
+                if (d_depth && gfx_no_wait() && !ic.dstOffset.x && !ic.dstOffset.y && ic.extent.width >= lvl(di.width, dm) &&
+                    ic.extent.height >= lvl(di.height, dm)) {
+                    for (uint32_t k = 0; k < scnt; ++k) {
+                        g_pass_history.depth_started(g_present_count.load(std::memory_order_relaxed),
+                                                     target_key(di.image, dm, dlayer + k));
+                    }
+                }
                 trace_copy(be->cmd_buf, "texcopy", ic.extent.width, ic.extent.height, di.width, di.height,
                            static_cast<int>(di.format));
                 g_stat_tex_copy[kTcLevels].fetch_add(1, std::memory_order_relaxed);

@@ -13,7 +13,8 @@
 //   2. newRenderPipelineState still returns a finished pipeline as long as frames keep coming, as the game expects of
 //      it: the loading threads of a game create pipelines ahead of their use. It returns early when the frame waits for
 //      it, and while the game loads when a thread is free for the build (PsoCreateWait). Returning early always was tried
-//      in 0.1.267: the waiting only moved into the frame.
+//      in 0.1.267: the waiting only moved into the frame. It is right for a program that makes its pipelines for the frame
+//      it is drawing, where the waiting is in the frame already (set_pipelines_made_for_draws).
 //   3. A draw whose pipeline is not there yet is left out if its pass draws the same scene again in the next frame
 //      (PassHistory; draw_waits_because in metal_runtime_rec_cmd_buffer.inl has all the conditions). The object appears
 //      a moment later.
@@ -29,6 +30,7 @@
 // Off: every pipeline is finished when newRenderPipelineState returns, built on the calling thread.
 
 std::atomic<bool> g_gfx_no_wait{false};
+std::atomic<bool> g_pso_for_draws{false};  // set_pipelines_made_for_draws
 inline bool gfx_no_wait() { return g_gfx_no_wait.load(std::memory_order_relaxed); }
 std::atomic<uint64_t> g_gfx_skipped_draws{0};
 
@@ -50,6 +52,10 @@ constexpr bool can_be_put_off(DrawWait why) {
 }
 std::atomic<uint64_t> g_put_off_draws{0}, g_put_off_passes{0};
 PassHistory g_pass_history;
+// One level and layer of an image, whichever view of it a pass or a copy has.
+inline uint64_t target_key(VkImage image, uint32_t mip, uint32_t layer) {
+    return (reinterpret_cast<uint64_t>(image) * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t{mip} << 32 | layer) * 0xC2B2AE3D27D4EB4FULL);
+}
 
 // Present count + 1 at the last render pass this thread began (0 = it never did).
 thread_local uint64_t t_pass_frame = 0;
@@ -190,6 +196,7 @@ void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
     w.start = steady_now_ns();
     w.not_cached = b.not_cached;
     w.draws = draws;
+    w.for_draw = g_pso_for_draws.load(std::memory_order_relaxed);
     if (!g_pso_pool.submit(pso->main, std::move(b), pso, /*background=*/true)) {
         g_pso_pool.wait(pso->main);  // the app is closing: no more threads
         return;
@@ -216,7 +223,7 @@ void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
         MLR_LOGI(kTag, "Render pipeline #%llu goes on in the background, the game's call returned after %.1f ms: %s "
                  "(vs=%s fs=%s)", static_cast<unsigned long long>(n), static_cast<double>(waited) * 1e-6,
                  w.draws ? "made by the thread that draws" : loading ? "the game loads and a thread is free"
-                                                                    : "a frame is waiting",
+                 : w.for_draw ? "made for a draw of this frame" : "a frame is waiting",
                  fn_tag(pso->vertex_fn), fn_tag(pso->fragment_fn));
     }
 }

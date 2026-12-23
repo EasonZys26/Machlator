@@ -735,6 +735,7 @@ void AirLowering::lower_select(const AirInst& inst) {
 
 void AirLowering::lower_extractelement(const AirInst& inst) {
     if (inst.args.size() < 2) return;
+    if (mat_used && is_matrix_type(mod.values[inst.args[0]].type_id)) return matrix_extract(inst);
     uint32_t rt = map_type(inst.explicit_type);
     if (auto it = lane_loads.find(inst.args[0]); it != lane_loads.end()) {  // one word of the vector (try_lane_load)
         const LaneLoad l = it->second;
@@ -770,6 +771,7 @@ void AirLowering::lower_extractelement(const AirInst& inst) {
 
 void AirLowering::lower_insertelement(const AirInst& inst) {
     if (inst.args.size() < 3) return;
+    if (mat_used && is_matrix_type(inst.explicit_type)) return matrix_insert(inst);
     uint32_t vec = get_val(inst.args[0]);
     uint32_t elt = get_val(inst.args[1]);
     uint32_t rt = map_type(inst.explicit_type);

@@ -60,6 +60,7 @@
 #include "host_net_util.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
+#include "secure_transport.hpp"
 #include "vsync_pacer.hpp"
 #include "zip_extract.hpp"
 
@@ -1674,6 +1675,12 @@ void cf_release(void* obj) {
 }
 
 // --- NSString / NSData / NSArray / NSProcessInfo / NSApplication / NSScreen / NSWindow ObjC IMPs ---
+// A string a method of NSString makes out of its own for this very call: the pool's in an ARC program (autorelease_fresh);
+// elsewhere it stays with the one reference it has always been handed out with.
+void* made_string(const std::string& s) {
+    objc::ObjcObject* const o = make_nsstring(s);
+    return objc::fresh_objects_freed() ? objc::autorelease_fresh(o) : o;
+}
 // The +stringWith... constructors hand their result to the caller's pool: objc::autorelease_owed (released when that
 // pool closes if the string was only used where nothing keeps it, e.g. as a Metal label; left alone otherwise).
 void* nsstr_stringWithUTF8String(objc::ObjcClass*, objc::SEL, const char* s) {
@@ -1731,43 +1738,43 @@ bool nsstr_hasSuffix(objc::ObjcObject* self, objc::SEL, void* suffix) {
     return cf_string_view(self, made_a).ends_with(cf_string_view(suffix, made_b));
 }
 void* nsstr_stringByAppendingString(objc::ObjcObject* self, objc::SEL, void* other) {
-    return make_nsstring(extract_cfstring(self) + extract_cfstring(other));
+    return made_string(extract_cfstring(self) + extract_cfstring(other));
 }
 void* nsstr_stringByAppendingPathComponent(objc::ObjcObject* self, objc::SEL, void* comp) {
     std::string a = extract_cfstring(self);
     std::string b = extract_cfstring(comp);
     if (!a.empty() && a.back() != '/' && !b.empty() && b.front() != '/') a += '/';
-    return make_nsstring(a + b);
+    return made_string(a + b);
 }
 void* nsstr_stringByDeletingLastPathComponent(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     while (a.size() > 1 && a.back() == '/') a.pop_back();
     auto pos = a.rfind('/');
-    if (pos == std::string::npos) return make_nsstring("");
-    if (pos == 0) return make_nsstring("/");
-    return make_nsstring(a.substr(0, pos));
+    if (pos == std::string::npos) return made_string("");
+    if (pos == 0) return made_string("/");
+    return made_string(a.substr(0, pos));
 }
 void* nsstr_lastPathComponent(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     while (a.size() > 1 && a.back() == '/') a.pop_back();
     auto pos = a.rfind('/');
-    if (pos == std::string::npos) return make_nsstring(a);
-    return make_nsstring(a.substr(pos + 1));
+    if (pos == std::string::npos) return made_string(a);
+    return made_string(a.substr(pos + 1));
 }
 void* nsstr_pathExtension(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     auto slash = a.rfind('/');
     std::string base = (slash == std::string::npos) ? a : a.substr(slash + 1);
     auto dot = base.rfind('.');
-    if (dot == std::string::npos || dot == 0) return make_nsstring("");
-    return make_nsstring(base.substr(dot + 1));
+    if (dot == std::string::npos || dot == 0) return made_string("");
+    return made_string(base.substr(dot + 1));
 }
 void* nsstr_stringByDeletingPathExtension(objc::ObjcObject* self, objc::SEL) {
     std::string a = extract_cfstring(self);
     auto slash = a.rfind('/');
     auto dot = a.rfind('.');
-    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return make_nsstring(a);
-    return make_nsstring(a.substr(0, dot));
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return made_string(a);
+    return made_string(a.substr(0, dot));
 }
 
 void* nsdata_dataWithBytes(objc::ObjcClass* cls, objc::SEL, const void* bytes, size_t len) {
@@ -1778,7 +1785,7 @@ void* nsdata_dataWithBytes(objc::ObjcClass* cls, objc::SEL, const void* bytes, s
         const auto* p = static_cast<const uint8_t*>(bytes);
         d->bytes.assign(p, p + len);
     }
-    return objc::autorelease_object(d);
+    return objc::autorelease_fresh(d);
 }
 const void* nsdata_bytes(CFDataObj* self, objc::SEL) {
     return self && !self->bytes.empty() ? self->bytes.data() : nullptr;
@@ -4574,6 +4581,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
+#include "frameworks_tls.inl"
 #include "frameworks_app_extra.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
@@ -4616,16 +4624,16 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsstring, "stringByDeletingPathExtension", reinterpret_cast<objc::IMP>(&nsstr_stringByDeletingPathExtension));
     objc::register_method(g_cls_nsstring, "substringWithRange:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint64_t loc, uint64_t len) -> void* {
         const std::u16string s = cf_string_utf16(self);
-        if (loc >= s.size()) return make_nsstring("");
-        return make_nsstring(utf16_to_utf8(s.data() + loc, std::min<size_t>(static_cast<size_t>(len), s.size() - loc)));
+        if (loc >= s.size()) return made_string("");
+        return made_string(utf16_to_utf8(s.data() + loc, std::min<size_t>(static_cast<size_t>(len), s.size() - loc)));
     }));
     objc::register_method(g_cls_nsstring, "stringByTrimmingCharactersInSet:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*) -> void* {
         std::string s = extract_cfstring(self);
         const char* ws = " \t\n\r\f\v";
         auto first = s.find_first_not_of(ws);
-        if (first == std::string::npos) return make_nsstring("");
+        if (first == std::string::npos) return made_string("");
         auto last = s.find_last_not_of(ws);
-        return make_nsstring(s.substr(first, last - first + 1));
+        return made_string(s.substr(first, last - first + 1));
     }));
 
     g_cls_nsdata = objc::register_class("NSData", nsobj, sizeof(CFDataObj));
@@ -7835,6 +7843,8 @@ void set_main_run_loop_extra_tick(void (*fn)()) { g_main_loop_extra_tick = fn; }
 void set_nslog_observer(void (*fn)(const std::string&)) { g_nslog_observer.store(fn, std::memory_order_release); }
 void set_open_url_sink(OpenUrlSink sink) { g_open_url_sink.store(sink, std::memory_order_release); }
 void set_file_panel_sink(FilePanelSink sink) { g_file_panel_sink.store(sink, std::memory_order_release); }
+void set_text_prompt_sink(TextPromptSink sink) { g_text_prompt_sink.store(sink, std::memory_order_release); }
+void text_prompt_answer(int id, int button, const std::string& text) { answer_text_prompt(id, button, text); }
 void file_panel_answer(int id, std::vector<std::string> paths, const std::string& note) {
     answer_panel(id, std::move(paths), note);
 }

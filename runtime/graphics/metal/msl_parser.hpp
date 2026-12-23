@@ -5,7 +5,8 @@
 // declarations, expressions with C++ precedence (calls, constructors, swizzles, member / index access, ?:, C-style
 // casts), if / else, while, do / while, for, switch / case / default, break / continue / return, blocks. Templates
 // appear as texture types (texture2d<float, access::sample>), as `vec<T, N>` and as helper function templates with
-// type and integer parameters. Anything else is a parse error at its line:column -- nothing is skipped silently.
+// type and integer parameters, a type parameter pack included, and as struct templates whose operator[] indexes a member
+// (SPIRV-Cross's spvUnsafeArray). Anything else is a parse error at its line:column -- nothing is skipped silently.
 // Part of the MSL -> AIR compiler (msl_to_air.hpp).
 
 #pragma once
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "msl_lexer.hpp"
@@ -43,7 +45,7 @@ struct Attr {
 
 struct Expr {
     enum Kind : uint8_t {
-        IntLit,     // int_value, is_unsigned
+        IntLit,     // int_value, is_unsigned, is_long
         FloatLit,   // float_value, float_suffix
         BoolLit,    // int_value 0 / 1
         Ident,      // name
@@ -57,14 +59,16 @@ struct Expr {
         Assign,     // kids[0] op kids[1], op "=", "+=", ...
         Ternary,    // kids[0] ? kids[1] : kids[2]
         InitList,   // { kids... }
-        Cast,       // (cast_type) kids[0]
+        Cast,       // (cast_type) kids[0]; kids[0] an InitList: a temporary, `(T){...}`, `T{...}` or `T({...})`
         Comma,      // kids[0], kids[1]: both evaluated, the second is the value
+        Pack,       // kids[0]... : a function parameter pack (an Ident) expanded in an argument list
     };
     Kind kind = IntLit;
     SrcLoc loc;
     std::string name;  // identifier / member / operator
     uint64_t int_value = 0;
     bool is_unsigned = false;
+    bool is_long = false;
     double float_value = 0;
     char float_suffix = 0;
     TypeRef cast_type;
@@ -112,6 +116,10 @@ struct StructDecl {
     SrcLoc loc;
     std::string name;
     std::vector<StructMember> members;
+    // `template <typename T, uint N> struct S { T elements[N]; ... };` (SPIRV-Cross's spvUnsafeArray): the parameters in
+    // order, name and whether it is a type. S<float, 4> is made where it is named.
+    std::vector<std::pair<std::string, bool>> tmpl;
+    std::string index_member;  // the member its `operator[]` indexes ("" = no operator[])
 };
 
 struct Param {
@@ -119,6 +127,7 @@ struct Param {
     TypeRef type;
     std::string name;
     std::vector<Attr> attrs;
+    bool is_pack = false;  // `A... a` of a `typename... A` template: every further argument (the last parameter)
 };
 
 struct FunctionDecl {
@@ -132,6 +141,8 @@ struct FunctionDecl {
     std::vector<std::string> tparams;  // `template <typename T, ...>`: type parameters (helper functions only)
     std::vector<std::string> vparams;  // `template <int N>`: integer value parameters, deduced from the lane count
                                        // of a `vec<T, N>` argument (HLSLcc's bitFieldInsert / bitFieldExtract*)
+    std::vector<std::pair<std::string, bool>> torder;  // both in the order written, name and whether it is a type: for
+                                                       // a call that names them, `spvMulExtended<S, uint>(a, b)`
 };
 
 // A struct template that wraps one texture (Civilization VI 1.4.6's texture-buffer emulation):
@@ -151,6 +162,10 @@ struct TextureWrapperDecl {
     std::string member;
     std::vector<FunctionDecl> methods;  // params[0] is the member; tparams as above
 };
+
+// How deep statements and expressions may lie in each other, and how long one chain of operators may be: past it the source is
+// refused, so that no source can overflow the stack (on_deep_stack in msl_to_air.cpp).
+inline constexpr unsigned kMaxNesting = 2000;
 
 struct Program {
     std::vector<StructDecl> structs;

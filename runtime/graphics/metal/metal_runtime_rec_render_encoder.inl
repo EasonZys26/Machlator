@@ -1237,10 +1237,23 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             const VkAttachmentDescription& ds = ads[dref.attachment];
             const VkAttachmentLoadOp depth_op = vk_format_has_depth(sig.ds) ? ds.loadOp : ds.stencilLoadOp;
             const uint64_t screen = g_drawable_size.load(std::memory_order_relaxed);
-            enc->pass_redrawn = g_pass_history.redrawn(
-                g_present_count.load(std::memory_order_relaxed), h, reinterpret_cast<uint64_t>(dsv),
-                depth_op != VK_ATTACHMENT_LOAD_OP_LOAD && !partial_area,
-                view_shaped(ext.width, ext.height, static_cast<uint32_t>(screen >> 32), static_cast<uint32_t>(screen)));
+            const auto screen_w = static_cast<uint32_t>(screen >> 32), screen_h = static_cast<uint32_t>(screen);
+            const uint64_t frame = g_present_count.load(std::memory_order_relaxed);
+            const bool whole = stands_for_pass(0.0f, 0.0f, static_cast<float>(area.width), static_cast<float>(area.height),
+                                               ext.width, ext.height, screen_w, screen_h);
+            enc->pass_view = view_shaped(ext.width, ext.height, screen_w, screen_h);
+            enc->pass_depth_kept = depth_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+            enc->pass_depth = target_key(ds_tex->vk_img.image, ds_tex->view_base_mip + static_cast<uint32_t>(dsa->level),
+                                         ds_tex->view_base_layer + static_cast<uint32_t>(dsa->slice));
+            enc->pass_redrawn = g_pass_history.redrawn(frame, h, enc->pass_depth, !enc->pass_depth_kept && whole, enc->pass_view);
+            PassHistory::Colour colours[kMaxColorAttachments];
+            size_t n = 0;
+            for (uint32_t i = 0; i < n_color; ++i) {
+                if (sig.color[i] == VK_FORMAT_UNDEFINED || crefs[i].attachment == VK_ATTACHMENT_UNUSED) continue;
+                colours[n++] = {reinterpret_cast<uint64_t>(cviews[i]),
+                                whole && ads[crefs[i].attachment].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR};
+            }
+            enc->pass_recoloured = g_pass_history.recoloured(frame, h, colours, n, enc->pass_view);
         }
         // Diagnostics that look at what a draw reads from its encoder while the draw is recorded.
         enc->draws_wait = enc->probe_pass != 0 || g_draw_bc_on || g_draw_bounds_check.load(std::memory_order_relaxed);

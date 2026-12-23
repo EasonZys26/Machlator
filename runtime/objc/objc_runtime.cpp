@@ -379,6 +379,7 @@ enum StatId : unsigned {
     kStOwedReleased,  // released when the creating pool closed (vouched for)
     kStOwedLeft,      // the creating pool closed with nobody vouching: the object stays, as before 0.3.65
     kStOwedAutoreleased,  // of kStOwedMade: owed because the game autoreleased it (ObjcClass::owed_on_autorelease)
+    kStFresh,         // autorelease_fresh: objects our factories made for an ARC program, given to its pools
     kStOwedKept,      // keep_owed took an owed object out of its pool's reach: never released by it (issue 28)
     kStCount
 };
@@ -888,13 +889,15 @@ void set_object_lifecycle(bool on) { g_lifecycle.store(on, std::memory_order_rel
 bool object_lifecycle() { return g_lifecycle.load(std::memory_order_relaxed); }
 
 namespace {
-std::atomic<bool> g_arc_program{false};
+std::atomic<bool> g_arc_program{false}, g_free_fresh{true};
 }  // namespace
 void set_arc_program(bool on) {
     g_arc_program.store(on, std::memory_order_relaxed);
     set_object_lifecycle(on);
 }
 bool arc_program() { return g_arc_program.load(std::memory_order_relaxed); }
+void set_fresh_objects_freed(bool on) { g_free_fresh.store(on, std::memory_order_relaxed); }
+bool fresh_objects_freed() { return arc_program() && g_free_fresh.load(std::memory_order_relaxed); }
 
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     cls = normalize_class(cls);  // raw guest class -> host class (lock-free on the new paths)
@@ -1682,9 +1685,16 @@ ObjcObject* autorelease_made(ObjcObject* obj) {
     return obj;
 }
 
+ObjcObject* autorelease_fresh(ObjcObject* obj) {
+    if (!fresh_objects_freed()) return autorelease_object(obj);
+    if (obj) stat_add(kStFresh);
+    return autorelease_made(obj);
+}
+
 ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
     retain_object(obj);
+    if (fresh_objects_freed()) return autorelease_made(obj);  // the reference is this call's own, whatever the class
     HostObjHeader* hdr = header_of(obj);
     if (hdr->magic == kHostObjMagic && hdr->cls && hdr->cls->owed_on_autorelease.load(std::memory_order_relaxed) &&
         !legacy() && autorelease_enabled()) {
@@ -1965,6 +1975,12 @@ void log_object_stats(double secs, uint64_t frames) {
         s_st[i] = now;
     }
     auto pf = [&](StatId id) { return static_cast<double>(d[id]) / f; };
+    if (arc_program()) {
+        MLR_LOGI(kTag, "Objects made for an ARC program (data, texts and lists of files, JSON trees counted once each) %.1fs: "
+                 "%.1f/frame given to its pools, %llu in the whole run%s", secs, pf(kStFresh),
+                 static_cast<unsigned long long>(s_st[kStFresh]),
+                 fresh_objects_freed() ? "" : " (OFF: MACHLATOR_FACTORY_OBJECTS=0, they stay for good)");
+    }
     MLR_LOGI(kTag, "ObjC paths %.1fs: new | NSAutoreleasePool objects %.1f/frame reused from the thread's free list, "
              "%.1f/frame allocated | super sends %.1f/frame from the cache, %.1f/frame looked up under the mutex | "
              "isKindOfClass %.1f/frame without the mutex | return-value handshake: %.1f/frame elided, pooled "

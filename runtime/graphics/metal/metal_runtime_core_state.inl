@@ -426,6 +426,25 @@ void inflight_end(InflightPipeline* s) {
     std::atomic_signal_fence(std::memory_order_seq_cst);
     s->tid.store(0, std::memory_order_release);
 }
+
+// Around a call of the driver that compiles (not around one that only asks the pipeline cache): the workers of the
+// game's concurrent queues take turns, metal_runtime_driver_crowd.hpp.
+DriverCrowd g_driver_crowd;
+long system_memory_left();
+struct DriverTurn {
+    DriverTurn()
+        : queue_worker(darwin_dispatch_on_concurrent_worker() &&
+                       !::machlator::darwin::placement::is_frame_thread(static_cast<int>(gettid()))),
+          waited_ns(g_driver_crowd.enter(queue_worker, [] {
+              return DriverCrowd::limit(::machlator::darwin::bulk_compile_core_count(), system_memory_left());
+          })) {}
+    ~DriverTurn() { g_driver_crowd.leave(queue_worker); }
+    DriverTurn(const DriverTurn&) = delete;
+    DriverTurn& operator=(const DriverTurn&) = delete;
+
+    const bool queue_worker;
+    const int64_t waited_ns;
+};
 std::atomic<uint64_t> g_total_draw_count{0};
 std::atomic<uint64_t> g_swap_draw_count{0};
 std::atomic<uint64_t> g_swap_pass_count{0};       // render passes into a drawable (flash_probe frame context)

@@ -55,6 +55,7 @@
 #include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/guest_pthread.hpp"
 #include "../darwin/darwin_commoncrypto.hpp"
@@ -664,6 +665,7 @@ ssize_t compat_recvmsg(int fd, DarwinMsghdr* m, int flags) {
     hm.msg_iov = m->msg_iov;
     hm.msg_iovlen = static_cast<size_t>(std::max(m->msg_iovlen, 0));
     if (m->msg_control && m->msg_controllen) UE4_ONCE("recvmsg", "control messages are not passed (controllen 0)");
+    const darwin::cold::KernelWrites kernel_writes(hm.msg_iov, hm.msg_iovlen);
     const ssize_t n = ::recvmsg(fd, &hm, darwin_msg_flags_to_host(flags));
     if (n < 0) return fail_with_host_errno();
     if (m->msg_name) m->msg_namelen = host_sockaddr_to_darwin(name, hm.msg_namelen, m->msg_name, m->msg_namelen);
@@ -1185,12 +1187,14 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void
         int mf = MAP_PRIVATE | MAP_ANONYMOUS | ((flags & kVmFlagsOverwrite) ? MAP_FIXED : 0x100000 /* NOREPLACE */);
         void* want = reinterpret_cast<void*>(*addr);
         if (flags & kVmFlagsOverwrite) core::before_unmap(want, len);
+        darwin::cold::Change change(want, flags & kVmFlagsOverwrite ? len : 0);
         void* p = ::mmap(want, len, PROT_READ | PROT_WRITE, mf, -1, 0);
         if (p == MAP_FAILED) return kKernNoSpace;
         if (p != want) {
             ::munmap(p, len);
             return kKernNoSpace;
         }
+        change.unmapped();
         darwin_note_vm_allocate(p, len, caller);
         return kKernSuccess;
     }
@@ -1227,7 +1231,9 @@ int compat_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
         return kKernInvalidArgument;
     }
     core::before_unmap(reinterpret_cast<void*>(addr), round_page(size));
+    darwin::cold::Change change(reinterpret_cast<void*>(addr), round_page(size));
     if (::munmap(reinterpret_cast<void*>(addr), round_page(size)) != 0) return kKernInvalidArgument;
+    change.unmapped();
     darwin_note_vm_deallocate(reinterpret_cast<void*>(addr), round_page(size));
     return kKernSuccess;
 }

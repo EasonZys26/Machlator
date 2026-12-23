@@ -88,6 +88,20 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeFilePanelAnswer(id: Int, paths: ByteArray, note: String)
 
+    // --- NSAlert with a text field: a dialog of the phone (TextPrompts) ---
+
+    /** Called by the runtime on the thread that shows the alert. [texts]: title, message, text, hint, the buttons, each ended by a zero byte. */
+    @JvmStatic
+    fun textPrompt(id: Int, secure: Boolean, texts: ByteArray): Boolean =
+        TextPrompts.open(id, secure, String(texts).split('\u0000').dropLast(1))
+
+    @JvmStatic
+    external fun nativeSetTextPromptSink(present: Boolean)
+
+    /** The button the player chose (its index among the alert's) and the text, in UTF-8. */
+    @JvmStatic
+    external fun nativeTextPromptAnswer(id: Int, button: Int, text: ByteArray)
+
     /** HostNet, while it reads an answer: how far the body has come ([handle]: the runtime's counter for the request). */
     @JvmStatic
     external fun nativeHttpProgress(handle: Long, received: Long, expected: Long)

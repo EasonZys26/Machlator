@@ -367,8 +367,7 @@ bool walk_llvm_bitcode(
             uint32_t sub_id = static_cast<uint32_t>(r.read_vbr(8));
             uint32_t new_abbrev_len = static_cast<uint32_t>(r.read_vbr(4));
             r.align32();
-            uint32_t num_words = static_cast<uint32_t>(r.read_bits(32));
-            (void)num_words;
+            const uint32_t num_words = static_cast<uint32_t>(r.read_bits(32));
             BlockScope sub{sub_id, new_abbrev_len, {}};
             if (auto it = blockinfo_abbrevs.find(sub_id); it != blockinfo_abbrevs.end()) {
                 sub.local_abbrevs = it->second;
@@ -378,7 +377,13 @@ bool walk_llvm_bitcode(
                 BitcodeRecord ev;
                 ev.kind = BitcodeRecord::Kind::EnterSubblock;
                 ev.block_id = sub_id;
+                bool skip = false;
+                ev.skip_block = &skip;
                 visitor(ev);
+                if (skip) {
+                    r.bit_pos += size_t{num_words} * 32;  // past the end: the loop ends
+                    stack.pop_back();
+                }
             }
         } else if (abbrev_id == 2) {
             AbbrevDef def = read_define_abbrev(r);
@@ -455,6 +460,8 @@ const char* shader_stage_tag(ShaderStage stage) {
         case ShaderStage::Vertex: return "vs";
         case ShaderStage::Fragment: return "fs";
         case ShaderStage::Compute: return "cs";
+        case ShaderStage::Mesh: return "ms";
+        case ShaderStage::Object: return "os";
         default: return "other";
     }
 }

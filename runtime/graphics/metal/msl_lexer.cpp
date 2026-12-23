@@ -31,7 +31,7 @@ bool tokenize(const std::string& src, std::vector<Token>& out, std::string& err)
         }
     };
     static const char* const kPuncts[] = {
-        "<<=", ">>=", "::", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=",
+        "...", "<<=", ">>=", "::", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=",
         "%=", "&=", "|=", "^=", "{", "}", "(", ")", "[", "]", ";", ",", ".", "?", ":", "+", "-", "*", "/", "%", "&",
         "|", "^", "~", "!", "=", "<", ">", "#"};
     while (i < n) {
@@ -124,18 +124,31 @@ bool tokenize(const std::string& src, std::vector<Token>& out, std::string& err)
                     errno = 0;
                     const bool octal = !hex && digits.size() > 1 && digits[0] == '0';
                     t.int_value = std::strtoull(digits.c_str(), nullptr, hex ? 16 : (octal ? 8 : 10));
-                    if (errno == ERANGE || t.int_value > 0xFFFFFFFFull) {
-                        return fail(t.loc.line, t.loc.col, "integer literal '" + t.text + "' does not fit 32 bits");
+                    if (errno == ERANGE) {
+                        return fail(t.loc.line, t.loc.col, "integer literal '" + t.text + "' does not fit 64 bits");
                     }
-                    if (suffix == "u" || suffix == "U") {
-                        t.is_unsigned = true;
-                    } else if (!suffix.empty()) {
+                    // C++: the first type of int, [uint,] long, [ulong] the value fits; the unsigned ones for a hex / octal
+                    // literal or a u suffix only.
+                    std::string sfx;
+                    for (char ch : suffix) sfx += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (!sfx.empty() && sfx != "u" && sfx != "l" && sfx != "ul" && sfx != "lu") {
                         return fail(t.loc.line, t.loc.col, "unsupported integer literal suffix '" + suffix + "'");
-                    } else if (t.int_value > 0x7FFFFFFFull) {
-                        if (!hex && !octal) {
-                            return fail(t.loc.line, t.loc.col, "integer literal '" + t.text + "' needs a long type");
+                    }
+                    t.is_unsigned = sfx.find('u') != std::string::npos;
+                    t.is_long = sfx.find('l') != std::string::npos;
+                    const bool may_be_unsigned = t.is_unsigned || hex || octal;
+                    if (!t.is_long && t.int_value > 0x7FFFFFFFull) {
+                        if (may_be_unsigned && t.int_value <= 0xFFFFFFFFull) {
+                            t.is_unsigned = true;
+                        } else {
+                            t.is_long = true;
                         }
-                        t.is_unsigned = true;  // C++: a hex / octal literal takes the first type it fits
+                    }
+                    if (t.is_long && t.int_value > 0x7FFFFFFFFFFFFFFFull) {
+                        if (!may_be_unsigned) {
+                            return fail(t.loc.line, t.loc.col, "integer literal '" + t.text + "' does not fit a long");
+                        }
+                        t.is_unsigned = true;
                     }
                 }
             }

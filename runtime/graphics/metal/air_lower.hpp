@@ -578,6 +578,10 @@ private:
     // point (722 UAV flag writes, light/tile atomics) still happened for discarded fragments. The conditional demote
     // lives in its own function: a call does not split the AIR block (OpPhi predecessors are block start labels).
     uint32_t demote_fn{}, demote_fn_t{};
+    // Atomic add / sub / min / max of a float in a buffer (float_atomic_fn); 0 = not used.
+    uint32_t float_atomic_fns[4]{}, float_atomic_fn_t{};
+    uint32_t float_atomic_fn(uint32_t kind);
+    void emit_float_atomic_fns();
     // Texture-buffer element decode / encode (call_texture_buffer), in functions of their own for the same reason:
     // a branch takes the raw 32-bit kinds (R32Uint / R32Sint / R32Float: one load or store) past the switch over all
     // formats. Until v59 every access decoded (and a write encoded and merged with two atomics) every format and
@@ -921,6 +925,7 @@ private:
     uint32_t wg_atomic_operand(uint16_t spv_op, uint32_t rt, uint32_t val);
     void resolve_ce(uint32_t vid);
     void lower_gep(const AirInst& inst);
+    bool local_vector_path(uint32_t pvi, uint32_t vec_air, LocalPtrPath& p);
     void lower_load(const AirInst& inst);
     void lower_store(const AirInst& inst);
     void lower_atomicrmw(const AirInst& inst);
@@ -1063,6 +1068,7 @@ private:
     bool call_reverse_bits(const AirInst& inst, const std::string& cname);
     bool call_simd_reduce_vertex(const AirInst& inst, const std::string& cname);
     bool call_simd_reduce(const AirInst& inst, const std::string& cname);
+    bool only_compared_with_zero(const AirInst& inst) const;
     bool call_simd_ballot(const AirInst& inst, const std::string& cname);
     bool call_ctz(const AirInst& inst, const std::string& cname);
     bool call_llvm_ctpop(const AirInst& inst, const std::string& cname);
@@ -1084,9 +1090,54 @@ private:
     bool call_load_coherent(const AirInst& inst, const std::string& cname);
     bool call_render_command(const AirInst& inst, const std::string& cname);
     bool call_simd_shuffle(const AirInst& inst, const std::string& cname);
+    bool call_quad_broadcast(const AirInst& inst, const std::string& cname);
     void lower_call(const AirInst& inst);
     void declare_subgroup_and_demote();
     void emit_clip_emulation_test();
+
+    // --- air_lower_matrix.cpp: SIMD-group matrices (<64 x half>, <64 x float>).
+    struct MatForms {
+        uint32_t own = 0;      // the lane's two elements
+        uint32_t row[2] = {};  // its row, 2 x 4 elements
+        uint32_t cols[8] = {};  // its two columns, one vec2 a row
+    };
+    struct MatMemory;
+    bool mat_used{};                         // the function calls a matrix function
+    bool mat_carry_row{}, mat_carry_cols{};  // forms that are members of a matrix's SPIR-V type
+    std::vector<uint8_t> mat_ready{};        // per AIR value: all its forms can be had without asking other lanes
+    std::vector<uint8_t> mat_need{};         // per AIR value: the forms its uses ask for
+    std::unordered_map<uint32_t, MatForms> mat_forms{};  // forms a value was made with
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> mat_addr_of{};  // (base, offset) -> address, block
+    uint32_t mat_lane_row{}, mat_lane_col{}, mat_lane_bit[5]{};
+    std::map<uint32_t, uint32_t> two_step_first{};                 // "first of two rounds" phi -> the counter beside it
+    std::map<uint32_t, uint32_t> two_step_latch{};                 // that counter -> block of its second value
+    std::vector<uint8_t> mat_unroll_bb{};                          // loop headers whose counter picks a matrix of an array
+    bool is_matrix_type(uint32_t tid) const;
+    std::string matrix_call(const AirInst& inst) const;
+    void plan_matrices();
+    void plan_matrix_loops();
+    uint32_t matrix_type(uint32_t scalar);
+    void setup_matrix_lane();
+    uint32_t matrix_scalar_air(uint32_t vid) const;
+    const MatForms* matrix_forms_here(uint32_t vid) const;
+    uint32_t matrix_member(uint32_t vid, uint32_t member, uint32_t type);
+    uint32_t matrix_own(uint32_t vid);
+    std::vector<uint32_t> matrix_gather(uint32_t own, uint32_t scalar, std::initializer_list<uint32_t> bit);
+    std::vector<uint32_t> matrix_row(uint32_t vid);
+    std::vector<uint32_t> matrix_cols(uint32_t vid);
+    void set_matrix(const AirInst& inst, uint32_t scalar, const MatForms& f);
+    bool local_scalar_path(uint32_t pvi, LocalPtrPath& p, uint32_t& scalar_air);
+    bool matrix_memory(const AirInst& inst, uint32_t first_arg, uint32_t scalar, bool store, MatMemory& m);
+    uint32_t matrix_offset(const MatMemory& m, bool lane_row, bool lane_col);
+    uint32_t matrix_fetch(const MatMemory& m, uint32_t off, uint32_t row, uint32_t col, uint32_t n);
+    uint32_t matrix_local_index(const MatMemory& m, uint32_t at, uint32_t c);
+    uint32_t matrix_local_ptr(const MatMemory& m, uint32_t at, uint32_t c);
+    void matrix_load(const AirInst& inst, uint32_t scalar);
+    void matrix_store(const AirInst& inst, uint32_t scalar);
+    void matrix_multiply(const AirInst& inst, uint32_t res_scalar);
+    bool call_simdgroup_matrix(const AirInst& inst, const std::string& cname);
+    void matrix_extract(const AirInst& inst);
+    void matrix_insert(const AirInst& inst);
 };
 
 }  // namespace machlator::gfx::metal::air

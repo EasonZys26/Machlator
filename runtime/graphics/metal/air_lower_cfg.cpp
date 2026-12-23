@@ -142,7 +142,8 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
             uint32_t body = spv.alloc_id();
             if (!block_terminated) spv.emit_op(249 /* OpBranch */, {c.hdr});
             spv.add_label_id(c.hdr);
-            spv.emit_op(246 /* OpLoopMerge */, {c.merge, c.cont, 0});
+            const bool unroll = it.op == Op::LoopBegin && it.a < mat_unroll_bb.size() && mat_unroll_bb[it.a] != 0;
+            spv.emit_op(246 /* OpLoopMerge */, {c.merge, c.cont, unroll ? 1u /* Unroll */ : 0u});
             spv.emit_op(249 /* OpBranch */, {body});
             spv.add_label_id(body);
             block_terminated = false;
@@ -383,6 +384,11 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                     break;
                 }
                 if (val == 0) val = spv.const_undef(ty);
+                if (auto two = two_step_latch.find(phi.val_idx); two != two_step_latch.end() && two->second == it.a) {
+                    const uint32_t now = get_val(phi.val_idx);  // 0 here: the same 1, as a step the driver can count
+                    val = spv.alloc_id();
+                    spv.emit_op(128 /* OpIAdd */, {ty, val, now, spv.const_u32(1)});
+                }
                 stores.emplace_back(struct_phi_var[phi.val_idx], val);
             }
             for (const auto& [var, val] : stores) spv.emit_op(62 /* OpStore */, {var, val});
@@ -705,7 +711,14 @@ void AirLowering::lower_phi(const AirInst& inst) {
     if (struct_cfg) {
         const uint32_t ty = struct_phi_type[inst.val_idx];
         const uint32_t res = spv.alloc_id();
-        spv.emit_op(61 /* OpLoad */, {ty, res, struct_phi_var[inst.val_idx]});
+        if (auto two = two_step_first.find(inst.val_idx); two != two_step_first.end()) {
+            const uint32_t now = spv.alloc_id(), next = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, now, struct_phi_var[two->second]});
+            spv.emit_op(128 /* OpIAdd */, {t_u32, next, now, spv.const_u32(1)});
+            spv.emit_op(176 /* OpULessThan */, {t_bool, res, next, spv.const_u32(2)});
+        } else {
+            spv.emit_op(61 /* OpLoad */, {ty, res, struct_phi_var[inst.val_idx]});
+        }
         mod.values[inst.val_idx].spv_id = res;
         mod.values[inst.val_idx].spv_type = ty;
         return;
@@ -976,6 +989,7 @@ bool AirLowering::plan_control_flow() {
                 struct_phi_var[ins.val_idx] = new_entry_var(ty);
                 struct_phi_type[ins.val_idx] = ty;
             }
+            plan_matrix_loops();
             MLR_LOGD("AIR2SPV",
                      "CFG structured: %s blocks=%u reachable=%u merges=%u (selection %u) loops=%u loop_exits_moved=%u "
                      "switch=%d",

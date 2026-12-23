@@ -316,6 +316,8 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
             onReset = { setup.sparseChoice = null }) { setup.sparseChoice = it }, { str(R.string.the_game_reserves_more_video_memory) }) {
             GameProfiles.hasMemoryProfile(game.bundleId)
         }
+        add("cold", str(R.string.cold_memory), Control.Toggle({ setup.coldMemoryByItself() }, { setup.coldMemory() },
+            onReset = { setup.coldChoice = null }) { setup.coldChoice = it }, { str(R.string.cold_memory_hint) })
     }
 
     private fun cores(): View {

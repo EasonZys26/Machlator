@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <ctime>
 #include <string>
 
 struct statvfs;
@@ -142,6 +143,8 @@ struct DarwinTimespec {
     int64_t tv_sec;
     int64_t tv_nsec;
 };
+// The host's time of a futimens / utimensat argument, "now" and "leave as it is" included.
+timespec ts_from_darwin(const DarwinTimespec& d);
 
 // Darwin arm64 struct stat (64-bit inodes, 144 bytes)
 struct DarwinStat {
@@ -272,7 +275,12 @@ void set_guest_takes_page_faults(bool on);
 void set_memory_pressure_events(bool on);
 // For a program that maps code itself: called before memory outside MAP_JIT becomes executable (mprotect, vm_protect),
 // with the memory still as it was. Faults in that code go to the program's handler too.
-void set_exec_memory_hook(void (*hook)(void* addr, size_t len));
+// room (may be null): told of the free address space the runtime adds on both sides of what such a program reserves for
+// its code, up to a branch away from it: [start, start + bytes), mapped without access. grows_up: it lies above the
+// code, its low end is the near one.
+void set_exec_memory_hook(void (*hook)(void* addr, size_t len),
+                          void (*room)(void* start, size_t bytes, bool grows_up) = nullptr);
+void (*code_room_hook())(void*, size_t, bool);
 void before_memory_becomes_executable(void* addr, size_t len, int prot);
 // _exit from inside a handler that got a fault: the runtime's crash report first (the handler's own text knows nothing
 // of Android). Nothing when the calling thread is not in one.

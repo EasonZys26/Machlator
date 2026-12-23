@@ -1087,29 +1087,6 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_sec("_SecTrustSetAnchorCertificatesOnly", +[](const void*, uint8_t) -> int32_t { return 0; });
     reg_sec("_SecTrustCopyPublicKey", +[](const void*) -> void* { return nullptr; });
     reg_sec("_SecTrustEvaluate", +[](const void*, uint32_t* res) -> int32_t { if (res) *res = 5u; return 0; });
-    reg_sec("_SSLCreateContext", +[](const void*, int, int) -> void* { return reinterpret_cast<void*>(1); });
-    reg_sec("_SSLClose", +[](void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetIOFuncs", +[](void*, void*, void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetConnection", +[](void*, const void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetPeerDomainName", +[](void*, const char*, size_t) -> int32_t { return 0; });
-    reg_sec("_SSLSetPeerID", +[](void*, const void*, size_t) -> int32_t { return 0; });
-    reg_sec("_SSLSetProtocolVersionMin", +[](void*, int) -> int32_t { return 0; });
-    reg_sec("_SSLSetProtocolVersionMax", +[](void*, int) -> int32_t { return 0; });
-    reg_sec("_SSLSetSessionOption", +[](void*, int, uint8_t) -> int32_t { return 0; });
-    reg_sec("_SSLSetALPNProtocols", +[](void*, const void*) -> int32_t { return 0; });
-    reg_sec("_SSLCopyALPNProtocols", +[](void*, void** arr) -> int32_t { if (arr) *arr = cf_array_create_mutable(nullptr, 0, nullptr); return 0; });
-    reg_sec("_SSLSetCertificate", +[](void*, const void*) -> int32_t { return 0; });
-    reg_sec("_SSLSetEnabledCiphers", +[](void*, const uint16_t*, size_t) -> int32_t { return 0; });
-    reg_sec("_SSLGetNumberSupportedCiphers", +[](void*, size_t* num) -> int32_t { if (num) *num = 1; return 0; });
-    reg_sec("_SSLGetSupportedCiphers", +[](void*, uint16_t* c, size_t* num) -> int32_t { if (c && num && *num >= 1) c[0] = 0xC02Fu; if (num) *num = 1; return 0; });
-    reg_sec("_SSLGetSessionState", +[](void*, int* st) -> int32_t { if (st) *st = 3; return 0; });
-    reg_sec("_SSLGetNegotiatedCipher", +[](void*, uint16_t* c) -> int32_t { if (c) *c = 0; return 0; });
-    reg_sec("_SSLGetNegotiatedProtocolVersion", +[](void*, int* p) -> int32_t { if (p) *p = 0; return 0; });
-    reg_sec("_SSLGetBufferedReadSize", +[](void*, size_t* sz) -> int32_t { if (sz) *sz = 0; return 0; });
-    reg_sec("_SSLCopyPeerTrust", +[](void*, void** t) -> int32_t { if (t) *t = nullptr; return -9800; });
-    reg_sec("_SSLHandshake", +[](void*) -> int32_t { return -9806; });
-    reg_sec("_SSLRead", +[](void*, void*, size_t, size_t* p) -> int32_t { if (p) *p = 0; return -9806; });
-    reg_sec("_SSLWrite", +[](void*, const void*, size_t, size_t* p) -> int32_t { if (p) *p = 0; return -9806; });
     resolver.register_host_symbol("_DNSServiceRegister", reinterpret_cast<void*>(
         +[](void** sd, uint32_t, uint32_t, const char*, const char*, const char*, const char*, uint16_t, uint16_t, const void*, void*, void*) -> int32_t {
             if (sd) *sd = nullptr;

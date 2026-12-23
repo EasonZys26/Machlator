@@ -1,10 +1,12 @@
 /* Runs one translated kernel (AIR -> SPIR-V) on a Vulkan driver of this PC and prints what it wrote, one word a line.
- *   spv_exec <module.spv> <base | rounded | exact>
+ *   spv_exec <module.spv> <base | rounded | exact> [memory.bin]
  * The kernel is ubo_three_ways of tests/test_msl/msl_test.cpp: constant [[buffer(0, 1, 2, 4)]], results in [[buffer(3)]].
  * Its buffers lie in one Vulkan buffer, at addresses that are multiples of 16 and not of 256. Set 2 holds the uniform blocks:
  * `rounded` binds them at the address rounded down to 256, `exact` at the address, as push_ubo_descriptors_locked does.
  * The translated code takes an address of 2^40 or more for a wild one (guard_addr) and a software driver's addresses are the
- * process's own, so the memory is mapped below that and given to the driver (VK_EXT_external_memory_host). */
+ * process's own, so the memory is mapped below that and given to the driver (VK_EXT_external_memory_host).
+ * memory.bin: what the buffers hold instead of the numbers made here, from address 0x1000000000 on
+ * (tests/test_msl/run_source_exec_test.py). */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -18,7 +20,7 @@ enum { kBytes = 1 << 20, kOut = 3, kResult = 13 * 4, kTable = 0x80000, kNull = 0
 static const uint32_t kAt[8] = {0x1030, 0x5050, 0x9010, 0x20000, 0xD0F0, 0, 0, 0};
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
     FILE* f = fopen(argv[1], "rb");
     if (!f) return 2;
     static uint32_t code[1 << 20];
@@ -75,6 +77,11 @@ int main(int argc, char** argv) {
         seed = seed * 1664525u + 1013904223u;
         const float v = (float)(seed >> 12) / 4096.0f - 100.0f;
         memcpy(host + i * 4, &v, 4);
+    }
+    if (argc == 4) {
+        FILE* m = fopen(argv[3], "rb");
+        if (!m || !fread(host, 1, kTable, m)) return 2;
+        fclose(m);
     }
     memset(host + kAt[kOut], 0xAB, kResult * 4 + 64);
     memset(host + kTable, 0, kBytes - kTable);

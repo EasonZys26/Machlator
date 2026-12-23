@@ -1698,6 +1698,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         sensorThread.quitSafely()
         if (front === this) front = null
         FilePanels.destroyed(this)
+        TextPrompts.destroyed(this)
         super.onDestroy()
     }
 
@@ -1790,6 +1791,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
         if (!psoWarmupOnly) UiForms.attach()
         if (!psoWarmupOnly) FilePanels.attach()
+        if (!psoWarmupOnly) TextPrompts.attach()
         // Steam Cloud saves that differ on both sides: the player chooses on the start screen (steam_cloud.cpp).
         if (!psoWarmupOnly) MachlatorJni.attachCloudChoice { line -> askCloudChoice(line) }
         if (!psoWarmupOnly) MachlatorJni.attachCloudUpload { line -> showCloudUpload(line) }
@@ -1918,6 +1920,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         super.onPause()
         FilePanels.paused(this)
+        TextPrompts.paused(this)
         // A process in the background may be ended at any moment: the video is completed now.
         if (launched && !gameReturned) MachlatorJni.nativeStopRecording(0)
         // Fingers lifted while backgrounded never deliver ACTION_UP: release everything in the game.
@@ -1942,6 +1945,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         applyGameFocus()
         applyGyro()
         FilePanels.resumed(this)
+        TextPrompts.resumed(this)
     }
 
     // What the game was last told about its focus (null: nothing yet).

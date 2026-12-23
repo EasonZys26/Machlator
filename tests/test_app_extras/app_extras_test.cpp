@@ -3,6 +3,7 @@
 // run_app_extras_test.py on the PC (x86-64 Android in WSL); argv[1] is the app folder that script makes.
 //
 // No message here returns a structure larger than two registers: the x86-64 message stub below has no form for it.
+#include <dirent.h>
 #include <dlfcn.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -26,6 +27,7 @@
 #include "core/logger.hpp"
 #include "darwin/darwin_abi.hpp"
 #include "frameworks/frameworks_core.hpp"
+#include "frameworks/host_net.hpp"
 #include "loader/macho_mapper.hpp"
 #include "loader/symbol_resolver.hpp"
 #include "objc/objc_runtime.hpp"
@@ -100,6 +102,18 @@ extern "C" int darwin_stat(const char* path, machlator::darwin::DarwinStat* out)
     if (::stat(path, &st) != 0) return -1;
     out->st_mode = static_cast<decltype(out->st_mode)>(st.st_mode);
     return 0;
+}
+
+extern "C" {
+void* darwin_opendir(const char* path) { return ::opendir(path); }
+machlator::darwin::DarwinDirent* darwin_readdir(void* dir) {
+    static machlator::darwin::DarwinDirent out;
+    const dirent* const e = ::readdir(static_cast<DIR*>(dir));
+    if (!e) return nullptr;
+    std::snprintf(out.d_name, sizeof(out.d_name), "%s", e->d_name);
+    return &out;
+}
+int darwin_closedir(void* dir) { return ::closedir(static_cast<DIR*>(dir)); }
 }
 
 // --- What the frameworks take from the darwin layer: a main queue, blocks -------------------------------------------
@@ -647,6 +661,55 @@ static void test_open_panel() {
     CHECK(msg<bool>(msg(cls("NSOpenPanel"), "openPanel"), "canChooseFiles"));
     CHECK(msg<int64_t>(msg(cls("NSSavePanel"), "savePanel"), "runModal") == 0 && g_asks == 4);
     fw::set_file_panel_sink(nullptr);
+}
+
+// NSAlert: one with a text field asks on the other side, any other answers its first button.
+static fw::TextPromptRequest g_prompt;
+static std::atomic<int> g_prompts{0};
+static void test_text_alert() {
+    const auto make = [](const char* initial) {
+        void* a = msg(cls("NSAlert"), "new");
+        msg<void>(a, "setMessageText:", str("Input"));
+        msg<void>(a, "setInformativeText:", str("First name"));
+        msg(a, "addButtonWithTitle:", str("OK"));
+        msg(a, "addButtonWithTitle:", str("Cancel"));
+        if (initial) {
+            void* f = msg(msg(cls("NSTextField"), "alloc"), "init");
+            msg<void>(f, "setStringValue:", str(initial));
+            msg<void>(f, "setPlaceholderString:", str("a name"));
+            msg<void>(a, "setAccessoryView:", f);
+        }
+        return a;
+    };
+    CHECK(msg<int64_t>(make("before"), "runModal") == 1000);  // nobody to ask
+    static bool s_shows = true;
+    fw::set_text_prompt_sink(+[](const fw::TextPromptRequest& r) {
+        g_prompt = r;
+        ++g_prompts;
+        return s_shows;
+    });
+    CHECK(msg<int64_t>(make(nullptr), "runModal") == 1000 && g_prompts == 0);  // no field in it
+    const auto run = [&](void* alert, int button, const char* typed) {
+        const int before = g_prompts;
+        std::thread player([=] {
+            while (g_prompts == before) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            fw::text_prompt_answer(g_prompt.id + 5, 0, "wrong");
+            fw::text_prompt_answer(g_prompt.id, button, typed);
+            fw::text_prompt_answer(g_prompt.id, 0, "late");
+        });
+        const int64_t said = msg<int64_t>(alert, "runModal");
+        player.join();
+        return said;
+    };
+    void* alert = make("before");
+    CHECK(run(alert, 0, "\u041a\u0456\u0440\u0430 \U0001f3ae") == 1000);
+    CHECK_TEXT(g_prompt.title + "|" + g_prompt.message + "|" + g_prompt.text + "|" + g_prompt.hint, "Input|First name|before|a name");
+    CHECK(g_prompt.buttons.size() == 2 && g_prompt.buttons[1] == "Cancel" && !g_prompt.secure);
+    CHECK_TEXT(text(msg(msg(alert, "accessoryView"), "stringValue")), "\u041a\u0456\u0440\u0430 \U0001f3ae");
+    CHECK(run(alert, 1, "") == 1001);  // the same alert again: Cancel
+    s_shows = false;
+    CHECK(msg<int64_t>(alert, "runModal") == 1000 && g_prompts == 3);
+    fw::set_text_prompt_sink(nullptr);
 }
 
 static void test_core_functions() {
@@ -1299,6 +1362,263 @@ static void test_set_bridge() {
     CHECK(msg<uint64_t>(s, "count") == 0);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Security's SSL functions in the order libcurl calls them, over a made-up TLS that is connected at once. The records
+// and codes are tested in tests/test_tls.
+static std::string g_tls_sent, g_tls_got;
+static int g_tls_open = 0;
+static void test_secure_transport() {
+    fw::register_host_net_shims(g_resolver);
+    static const fw::HostTlsFns host{
+        +[](const fw::HostTlsOptions& o, std::string&) -> uint64_t {
+            CHECK_TEXT(o.host, "api.example.com");
+            CHECK(o.alpn == std::vector<std::string>{"http/1.1"});
+            CHECK(o.min_version == 0x0301 && o.max_version == 0x0303 && o.check_trust);
+            ++g_tls_open;
+            return 1;
+        },
+        +[](uint64_t, fw::HostTlsOp op, const uint8_t* data, size_t n, fw::HostTlsStep& r) {
+            r.status = fw::HostTlsStatus::kOk;
+            r.connected = true;
+            if (op == fw::HostTlsOp::kReceived) r.plain.assign(data + 5, data + n);
+            if (op == fw::HostTlsOp::kSend) r.to_net.assign(data, data + n);
+        },
+        +[](uint64_t, fw::HostTlsPeer& p) { p = {0x0303, 0xC02F, "http/1.1", {{0x30, 0x00}, {0x30, 0x01, 0x00}}}; },
+        +[](uint64_t) { --g_tls_open; }};
+    fw::set_host_tls(&host);
+
+    void* ctx = sym<void* (*)(void*, int, int)>("Security", "_SSLCreateContext")(nullptr, 1, 0);
+    CHECK(ctx != nullptr);
+    CHECK(sym<int32_t (*)(void*, int)>("Security", "_SSLSetProtocolVersionMax")(ctx, 8) == 0);
+    CHECK(sym<int32_t (*)(void*, int)>("Security", "_SSLSetProtocolVersionMin")(ctx, 4) == 0);
+    void* names = msg(cls("NSArray"), "arrayWithObject:", str("http/1.1"));
+    CHECK(sym<int32_t (*)(void*, void*)>("Security", "_SSLSetALPNProtocols")(ctx, names) == 0);
+    CHECK(sym<int32_t (*)(void*, int, uint8_t)>("Security", "_SSLSetSessionOption")(ctx, 0, 0) == 0);
+    CHECK(sym<int32_t (*)(void*, const char*, size_t)>("Security", "_SSLSetPeerDomainName")(ctx, "api.example.com", 15) == 0);
+    size_t n = 0;
+    CHECK(sym<int32_t (*)(void*, size_t*)>("Security", "_SSLGetNumberSupportedCiphers")(ctx, &n) == 0 && n > 4);
+    std::vector<uint16_t> ciphers(n);
+    CHECK(sym<int32_t (*)(void*, uint16_t*, size_t*)>("Security", "_SSLGetSupportedCiphers")(ctx, ciphers.data(), &n) == 0);
+    CHECK(sym<int32_t (*)(void*, const uint16_t*, size_t)>("Security", "_SSLSetEnabledCiphers")(ctx, ciphers.data(), n) == 0);
+    CHECK(sym<int32_t (*)(void*, const void*, size_t)>("Security", "_SSLSetPeerID")(ctx, "id", 2) == 0);
+    using Read = int32_t (*)(const void*, void*, size_t*);
+    using Write = int32_t (*)(const void*, const void*, size_t*);
+    CHECK(sym<int32_t (*)(void*, Read, Write)>("Security", "_SSLSetIOFuncs")(
+              ctx,
+              +[](const void* c, void* data, size_t* k) -> int32_t {
+                  CHECK(c == &g_tls_got);
+                  const size_t have = std::min(*k, g_tls_got.size());
+                  const bool all = have == *k;
+                  std::memcpy(data, g_tls_got.data(), have);
+                  g_tls_got.erase(0, have);
+                  *k = have;
+                  return all ? 0 : -9803;
+              },
+              +[](const void*, const void* data, size_t* k) -> int32_t {
+                  g_tls_sent.append(static_cast<const char*>(data), *k);
+                  return 0;
+              }) == 0);
+    CHECK(sym<int32_t (*)(void*, const void*)>("Security", "_SSLSetConnection")(ctx, &g_tls_got) == 0);
+    auto* handshake = sym<int32_t (*)(void*)>("Security", "_SSLHandshake");
+    CHECK(handshake(ctx) == 0);
+    int state = -1, protocol = 0;
+    uint16_t cipher = 0;
+    CHECK(sym<int32_t (*)(void*, int*)>("Security", "_SSLGetSessionState")(ctx, &state) == 0 && state == 2);
+    CHECK(sym<int32_t (*)(void*, int*)>("Security", "_SSLGetNegotiatedProtocolVersion")(ctx, &protocol) == 0 && protocol == 8);
+    CHECK(sym<int32_t (*)(void*, uint16_t*)>("Security", "_SSLGetNegotiatedCipher")(ctx, &cipher) == 0 && cipher == 0xC02F);
+    void* chosen = nullptr;
+    CHECK(sym<int32_t (*)(void*, void**)>("Security", "_SSLCopyALPNProtocols")(ctx, &chosen) == 0);
+    CHECK(msg<uint64_t>(chosen, "count") == 1);
+    CHECK_TEXT(text(msg(chosen, "firstObject")), "http/1.1");
+    msg<void>(chosen, "release");
+    void* trust = nullptr;
+    CHECK(sym<int32_t (*)(void*, void**)>("Security", "_SSLCopyPeerTrust")(ctx, &trust) == 0 && trust);
+    CHECK(sym<long (*)(void*)>("Security", "_SecTrustGetCertificateCount")(trust) == 2);
+    void* cert = sym<void* (*)(void*, long)>("Security", "_SecTrustGetCertificateAtIndex")(trust, 1);
+    void* der = sym<void* (*)(void*)>("Security", "_SecCertificateCopyData")(cert);
+    CHECK(msg<size_t>(der, "length") == 3);
+    msg<void>(der, "release");
+    msg<void>(trust, "release");
+    void* certs = nullptr;
+    CHECK(sym<int32_t (*)(void*, void**)>("Security", "_SSLCopyPeerCertificates")(ctx, &certs) == 0);
+    CHECK(msg<uint64_t>(certs, "count") == 2);
+    msg<void>(certs, "release");
+
+    CHECK(sym<int32_t (*)(void*, const void*, size_t, size_t*)>("Security", "_SSLWrite")(ctx, "GET /", 5, &n) == 0 && n == 5);
+    CHECK_TEXT(g_tls_sent, "GET /");
+    g_tls_got = std::string("\x17\x03\x03\x00\x06", 5) + "answer";
+    char b[16] = {};
+    auto* read = sym<int32_t (*)(void*, void*, size_t, size_t*)>("Security", "_SSLRead");
+    CHECK(read(ctx, b, 4, &n) == 0 && n == 4);
+    size_t left = 0;
+    CHECK(sym<int32_t (*)(void*, size_t*)>("Security", "_SSLGetBufferedReadSize")(ctx, &left) == 0 && left == 2);
+    CHECK(read(ctx, b + 4, 12, &n) == 0 && n == 2);
+    CHECK_TEXT(b, "answer");
+    CHECK(read(ctx, b, 4, &n) == -9803 && n == 0);
+    CHECK(g_tls_open == 1);
+    CHECK(sym<int32_t (*)(void*)>("Security", "_SSLClose")(ctx) == 0);
+    CHECK(g_tls_open == 0);
+    sym<void (*)(const void*)>("CoreFoundation", "_CFRelease")(ctx);
+    // What is no SSL context: refused, not used. (1 was the answer of the stub until 0.5.77.)
+    CHECK(handshake(nullptr) == -50);
+    CHECK(handshake(names) == -50);
+    fw::set_host_tls(nullptr);
+    void* bare = sym<void* (*)(void*, int, int)>("Security", "_SSLCreateContext")(nullptr, 1, 0);
+    CHECK(handshake(bare) == -50);  // no callbacks yet
+    CHECK(sym<int32_t (*)(void*)>("Security", "_SSLDisposeContext")(bare) == 0);
+}
+
+// What an ARC program (objc::set_arc_program) is handed at +0: gone with its pool, there as long as it holds it, and what
+// it took out of a container or put into one stays. Elsewhere every such object stays, as it always has.
+static int64_t live_objects() {
+    g_log.clear();
+    objc::log_object_stats(1.0, 1);
+    const size_t at = g_log.find(" live |");
+    CHECK(at != std::string::npos);
+    const size_t from = at == std::string::npos ? 0 : g_log.rfind(' ', at - 1);
+    return std::strtoll(g_log.c_str() + from, nullptr, 10);
+}
+// One string for each key, whatever the number of rounds.
+static void* str_key(const std::string& s) {
+    static std::vector<std::pair<std::string, void*>> kept;
+    for (const auto& [t, o] : kept) if (t == s) return o;
+    return kept.emplace_back(s, str(s)).second;
+}
+static void test_arc_program(const std::string& dir) {
+    const std::string file = dir + "/arc.json";
+    const std::string json = R"({"bufs":[{"name":"vb_info","index":0,"rows":[1,2,3.5,true,null]},{"name":"cb0","index":3}],"o":{"k":"v"}})";
+    if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
+        std::fwrite(json.data(), 1, json.size(), f);
+        std::fclose(f);
+    }
+    void* const path = str(file);
+    void* const folder = str(dir);
+    void* const comma = str(",");
+    void* const zero = str("0");
+    const auto retain = [](void* o) { return msg(o, "retain"); };
+    const auto release = [](void* o) { msg<void>(o, "release"); };
+    // One round of what nxnative does with a shader's description, its text and a frame's data.
+    const auto round = [&] {
+        void* const pool = objc::autorelease_pool_push();
+        void* const d = msg(cls("NSData"), "dataWithContentsOfFile:", path);
+        void* const j = msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:", d, uint64_t{0}, nullptr);
+        void* const bufs = msg(j, "objectForKey:", str_key("bufs"));
+        CHECK(msg<uint64_t>(bufs, "count") == 2);
+        CHECK_TEXT(text(msg(msg(bufs, "objectAtIndex:", uint64_t{1}), "objectForKey:", str_key("name"))), "cb0");
+        void* const out = msg(cls("NSJSONSerialization"), "dataWithJSONObject:options:error:", j, uint64_t{0}, nullptr);
+        CHECK(msg<uint64_t>(out, "length") > 40);
+        void* const t = msg(cls("NSString"), "stringWithContentsOfFile:encoding:error:", path, uint64_t{4}, nullptr);
+        void* const parts = msg(t, "componentsSeparatedByString:", comma);
+        CHECK(msg<uint64_t>(parts, "count") > 5);
+        void* const changed = msg(t, "stringByReplacingOccurrencesOfString:withString:", zero, comma);
+        CHECK(msg<uint64_t>(changed, "length") == json.size());
+        CHECK_TEXT(text(msg(msg(path, "stringByDeletingLastPathComponent"), "stringByAppendingPathComponent:", msg(path, "lastPathComponent"))), file);
+        msg(msg(msg(t, "substringToIndex:", uint64_t{9}), "substringFromIndex:", uint64_t{2}), "lowercaseString");
+        msg(parts, "componentsJoinedByString:", comma);
+        void* const room = msg(cls("NSMutableData"), "dataWithLength:", uint64_t{4096});
+        CHECK(msg(room, "mutableBytes") != nullptr);
+        msg(cls("NSMutableData"), "dataWithCapacity:", uint64_t{64});
+        msg(cls("NSData"), "data");
+        msg(cls("NSData"), "dataWithData:", room);
+        msg(cls("NSData"), "dataWithBytes:length:", json.data(), uint64_t{16});
+        void* const table = msg(cls("NSHashTable"), "hashTableWithOptions:", uint64_t{0});
+        msg<void>(table, "addObject:", room);
+        CHECK(msg<uint64_t>(table, "count") == 1);
+        msg(cls("NSMapTable"), "weakToStrongObjectsMapTable");
+        // A weak table walked and asked for its members gives each a reference of the pool's.
+        void* const weak = msg(cls("NSHashTable"), "weakObjectsHashTable");
+        msg<void>(weak, "addObject:", room);
+        for (int i = 0; i < 3; ++i) CHECK(msg(weak, "member:", room) == room);
+        // Keys made again for the asking, in a list and in a block.
+        void* const dict = msg(msg(cls("NSMutableDictionary"), "alloc"), "init");
+        msg<void>(dict, "setObject:forKey:", room, msg(path, "lastPathComponent"));
+        msg<void>(dict, "setObject:forKey:", room, msg(cls("NSData"), "dataWithBytes:length:", json.data(), uint64_t{7}));
+        void* const keys = msg(dict, "allKeys");
+        CHECK(msg<uint64_t>(keys, "count") == 2);
+        for (uint64_t i = 0; i < 2; ++i) CHECK(msg(dict, "objectForKey:", msg(keys, "objectAtIndex:", i)) == room);
+        static int s_seen;
+        s_seen = 0;
+        Block each;
+        each.invoke = reinterpret_cast<void*>(+[](Block*, void* k, void* v, bool*) { s_seen += k && msg<uint64_t>(v, "length") == 4096; });
+        msg<void>(dict, "enumerateKeysAndObjectsUsingBlock:", &each);
+        CHECK(s_seen == 2);
+        CHECK(msg<uint64_t>(msg(msg(cls("NSFileManager"), "defaultManager"), "contentsOfDirectoryAtPath:error:", folder, nullptr), "count") > 3);
+        release(dict);
+        objc::autorelease_pool_pop(pool);
+    };
+    round();  // names, tables and constants made at the first use
+    round();
+    const int64_t before = live_objects();
+    for (int i = 0; i < 50; ++i) round();
+    const int64_t elsewhere = live_objects() - before;
+    CHECK(elsewhere > 50 * 20);
+
+    objc::set_arc_program(true);
+    objc::set_fresh_objects_freed(false);  // the switch in the launcher: as it was up to 0.5.82
+    round();
+    const int64_t off = live_objects();
+    for (int i = 0; i < 50; ++i) round();
+    CHECK(live_objects() - off > 50 * 20);
+    CHECK(g_log.find("MACHLATOR_FACTORY_OBJECTS=0") != std::string::npos);
+    objc::set_fresh_objects_freed(true);
+    round();
+    str_key("rows");
+    const int64_t arc = live_objects();
+    for (int i = 0; i < 500; ++i) round();
+    const int64_t left = live_objects() - arc;
+    CHECK(left == 0);
+    std::printf("an ARC program: %lld objects left after 500 rounds, %lld after 50 elsewhere\n", static_cast<long long>(left),
+                static_cast<long long>(elsewhere));
+
+    // A thread that never opens a pool: its objects go when it ends, but not what it handed on with a reference.
+    void* handed = nullptr;
+    std::thread([&] {
+        for (int i = 0; i < 20; ++i) round();
+        for (int i = 0; i < 20; ++i) {
+            void* const j = msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:",
+                                msg(cls("NSData"), "dataWithContentsOfFile:", path), uint64_t{0}, nullptr);
+            CHECK(msg<uint64_t>(msg(j, "objectForKey:", str_key("bufs")), "count") == 2);
+            if (i == 7) handed = retain(msg(j, "objectForKey:", str_key("bufs")));
+        }
+        CHECK(live_objects() > arc);
+    }).join();
+    CHECK_TEXT(text(msg(msg(handed, "objectAtIndex:", uint64_t{0}), "objectForKey:", str_key("name"))), "vb_info");
+    release(handed);
+    CHECK(live_objects() == arc);
+    // What the program holds outlives the pool: the tree itself, a part of it, a member of a dictionary, a set, an array.
+    void* const pool = objc::autorelease_pool_push();
+    void* const tree = retain(msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:",
+                                  msg(cls("NSData"), "dataWithContentsOfFile:", path), uint64_t{0}, nullptr));
+    void* const other = msg(cls("NSJSONSerialization"), "JSONObjectWithData:options:error:",
+                            msg(cls("NSData"), "dataWithContentsOfFile:", path), uint64_t{0}, nullptr);
+    void* const part = retain(msg(msg(other, "objectForKey:", str_key("bufs")), "objectAtIndex:", uint64_t{0}));
+    void* const dict = msg(msg(cls("NSMutableDictionary"), "alloc"), "init");
+    void* const list = msg(msg(cls("NSMutableArray"), "alloc"), "init");
+    void* const set = msg(msg(cls("NSMutableSet"), "alloc"), "init");
+    void* const key = msg(cls("NSData"), "dataWithBytes:length:", "\x00\x01key", uint64_t{5});
+    msg<void>(dict, "setObject:forKey:", msg(path, "lastPathComponent"), key);
+    msg<void>(dict, "setObject:forKey:", msg(cls("NSMutableData"), "dataWithLength:", uint64_t{3}), msg(path, "stringByAppendingString:", comma));
+    msg<void>(list, "addObject:", msg(cls("NSString"), "stringWithContentsOfFile:encoding:error:", path, uint64_t{4}, nullptr));
+    msg<void>(set, "addObject:", key);
+    objc::autorelease_pool_pop(pool);
+    {
+        objc::AutoreleasePoolScope scope;
+        CHECK(msg<uint64_t>(msg(tree, "objectForKey:", str_key("bufs")), "count") == 2);
+        CHECK_TEXT(text(msg(part, "objectForKey:", str_key("name"))), "vb_info");
+        CHECK(msg<uint64_t>(msg(part, "objectForKey:", str_key("rows")), "count") == 5);
+        void* const again = msg(cls("NSData"), "dataWithBytes:length:", "\x00\x01key", uint64_t{5});
+        CHECK_TEXT(text(msg(dict, "objectForKey:", again)), "arc.json");
+        CHECK(msg<uint64_t>(msg(dict, "objectForKey:", msg(path, "stringByAppendingString:", comma)), "length") == 3);
+        CHECK(msg<uint64_t>(msg(dict, "allKeys"), "count") == 2);
+        CHECK(msg<uint64_t>(msg(list, "objectAtIndex:", uint64_t{0}), "length") == json.size());
+        CHECK(msg<bool>(set, "containsObject:", again));
+    }
+    for (void* o : {tree, part, dict, list, set}) release(o);
+    CHECK(live_objects() == arc);
+    objc::set_arc_program(false);
+    release(path), release(folder), release(comma), release(zero);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1324,6 +1644,7 @@ int main(int argc, char** argv) {
     test_sizes();
     test_tasks_and_pasteboard();
     test_open_panel();
+    test_text_alert();
     test_core_functions();
     test_storyboard();
     test_code_storyboard();
@@ -1331,6 +1652,8 @@ int main(int argc, char** argv) {
     test_view_frames();
     test_window_queries();
     test_wait_for_events();
+    test_secure_transport();
+    test_arc_program(std::string(argv[1]) + "/..");
     g_log.clear();
     test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
