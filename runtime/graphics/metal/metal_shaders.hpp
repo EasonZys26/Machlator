@@ -236,9 +236,16 @@ constexpr uint32_t kTranslatorAbLegacyTexBufEntry = 32u;
 //     3e38 in every channel: a reverse-depth / max-depth occlusion test then lets every instance through. For telling
 //     whether a game's GPU culling hides objects it should draw (Death Stranding's blinking rocks and cliffs).
 constexpr uint32_t kTranslatorAbOcclusionFar = 64u;
+//   kTranslatorAbRowLoads (2026-12-23, launcher Debug, Runtime switches, MACHLATOR_ROW_LOADS=1; off by default): not a fix
+//     taken back but a trial. A float2 / 3 / 4 at a computed address (a bone matrix's row, an instance's data) is read as
+//     one vector instead of word by word, where the address is surely a whole element of 8 / 16 bytes: Turnip stopped
+//     joining such words, and what Qualcomm's compiler makes of them is not known. NBA 2K26's skinning shader on the PC's
+//     Turnip: 48 reads become 12. Which is faster on a phone has not been measured.
+constexpr uint32_t kTranslatorAbRowLoads = 128u;
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
-                                            kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar;
+                                            kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar |
+                                            kTranslatorAbRowLoads;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
 // Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer

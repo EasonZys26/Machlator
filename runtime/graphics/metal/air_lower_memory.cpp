@@ -312,14 +312,80 @@ uint32_t AirLowering::emit_exact_ubo_load(uint32_t var, uint32_t words, uint32_t
     return out;
 }
 
+// `dyn` >> `shift`, for a `dyn` whose low `shift` bits are zero: out of the indices it was made of where that divides evenly,
+// so that no shift is left (the driver scales the number by the element's size, as it did with the word index).
+uint32_t AirLowering::row_number(uint32_t dyn, uint32_t shift) {
+    const auto op = [&](uint16_t code, uint32_t a, uint32_t b) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(code, {t_u32, r, a, b});
+        return r;
+    };
+    const auto it = dyn_terms_of.find(dyn);
+    const uint32_t part = (1u << shift) - 1;
+    if (it == dyn_terms_of.end() ||
+        std::any_of(it->second.terms.begin(), it->second.terms.end(), [&](const auto& t) { return (t.second & part) != 0; })) {
+        return op(194 /* OpShiftRightLogical */, dyn, spv.const_u32(shift));
+    }
+    uint32_t sum = 0;
+    for (const auto& [index, words] : it->second.terms) {
+        uint32_t t = index;
+        if (words == 0) t = op(194, index, spv.const_u32(2 + shift));
+        else if (words >> shift != 1) t = op(132 /* OpIMul */, index, spv.const_u32(words >> shift));
+        sum = sum == 0 ? t : op(128 /* OpIAdd */, sum, t);
+    }
+    // (sum << shift) & mask == (sum & (mask >> shift)) << shift: a redirected root keeps its bound.
+    return op(199 /* OpBitwiseAnd */, sum, op(194, it->second.mask, spv.const_u32(shift)));
+}
+
+// `words` (2 - 4) words at root + `off` + 4 * `dyn` as one load of a vector: an element of an array of vectors 8 (two words)
+// or 16 bytes apart. `off` is a multiple of that and `dyn` (0 = none) of its words. See kTranslatorAbRowLoads.
+uint32_t AirLowering::emit_row_load(uint32_t words, uint32_t root, uint32_t off, uint32_t dyn, bool read_only, uint64_t align) {
+    const uint32_t shift = words == 2 ? 1 : 2, stride = 4u << shift;
+    const uint32_t vec_t = spv.type_vector(t_u32, words);
+    uint32_t& ptr_t = t_ptr_row[words];
+    if (ptr_t == 0) {
+        ptr_t = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, vec_t);
+        spv.add_decorate(ptr_t, 6 /* ArrayStride */, {stride});
+    }
+    uint32_t idx = spv.const_u32(off / stride);
+    if (dyn != 0) {
+        const uint32_t row = row_number(dyn, shift);
+        if (off != 0) {
+            const uint32_t sum = spv.alloc_id();
+            spv.emit_op(128 /* OpIAdd */, {t_u32, sum, row, idx});
+            idx = sum;
+        } else {
+            idx = row;
+        }
+    }
+    const uint32_t ptr = spv.alloc_id();
+    if (read_only) {
+        uint32_t& arr_t = t_rarr_row[words];
+        if (arr_t == 0) {
+            arr_t = spv.type_runtime_array(vec_t);
+            spv.add_decorate(arr_t, 6 /* ArrayStride */, {stride});
+        }
+        const uint32_t base = ro_member_ptr(arr_t, root);
+        spv.emit_op(65 /* OpAccessChain */, {ptr_t, ptr, base, spv.const_u32(0), idx});
+    } else {
+        const uint32_t base = psb_ptr_of(ptr_t, root);
+        spv.emit_op(67 /* OpPtrAccessChain */, {ptr_t, ptr, base, idx});
+    }
+    const uint32_t v = spv.alloc_id();
+    const uint32_t aligned = static_cast<uint32_t>(std::clamp<uint64_t>(align & (~align + 1), 4, 16));
+    spv.emit_op(61 /* OpLoad */, {vec_t, v, ptr, 0x2 /* Aligned */, aligned});
+    return v;
+}
+
 // `dyn` (u32 word index, 0 = none) is added to every word index: Turnip keeps the 64-bit root as the base and
 // the 32-bit dynamic offset as the offset of load_global_offset (ldg base + register offset, no 64-bit add).
 // `read_only` (constant memory): the words are addressed as OpAccessChain(Block { NonWritable uint[] }, 0, i)
 // instead (see ro_block_ptr_type); the deref chain is the same cast + array offset for Turnip.
 // `align`: what the AIR load promises for the address of word 0; used only with aligned_word_loads() (Mali), where word
 // k states the largest power of two dividing both it and 4k (at most 16), so the driver may join the words.
+// `row_zeros`: != 0 at a computed address, how many low bits of `dyn` are surely zero (32: the index is part of `root`).
 uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn, bool read_only,
-                                     uint64_t align, uint32_t dyn_vec4_reach) {
+                                     uint64_t align, uint32_t dyn_vec4_reach, uint32_t row_zeros) {
     if (root == 0 || (off & 3u) != 0 || air_t >= mod.types.size()) return 0;
     const uint64_t a0 = aligned_word_loads() ? std::clamp<uint64_t>(align & (~align + 1), 4, 16) : 4;
     auto word_align = [a0](uint32_t k) -> uint32_t {
@@ -454,6 +520,14 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
             spv.emit_op(124 /* OpBitcast */, {res_t, out, raw});
             return out;
         }
+    }
+    if (words > 1 && row_zeros >= (words == 2 ? 1u : 2u) && off % (words == 2 ? 8u : 16u) == 0 &&
+        (translator_ab() & kTranslatorAbRowLoads)) {
+        const uint32_t raw = emit_row_load(words, root, off, dyn, read_only, align);
+        if (spv.type_vector(t_u32, words) == res_t) return raw;
+        const uint32_t out = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {res_t, out, raw});
+        return out;
     }
     uint32_t base_ptr = 0;
     if (read_only) {
@@ -1191,6 +1265,7 @@ bool AirLowering::select_guard(const AirInst& inst, uint32_t cond) {
     d.guarded_off = off;
     d.guarded_root = root;
     d.guarded_dyn = 0;
+    d.guarded_dyn_zeros = 0;
     d.guarded_dyn_signed = false;
     d.guarded_dyn_base = 0;
     d.guard_mask = mask;
@@ -1895,10 +1970,11 @@ void AirLowering::lower_gep(const AirInst& inst) {
             bool dyn_signed;
             uint32_t vec4_reach;
             uint32_t dyn_base;
+            uint32_t dyn_zeros;
         } const bv{mod.values[base_vi].guarded_off,        mod.values[base_vi].guarded_root,
                    mod.values[base_vi].guarded_dyn,        mod.values[base_vi].guard_mask,
                    mod.values[base_vi].guarded_dyn_signed, mod.values[base_vi].guarded_dyn_vec4_reach,
-                   mod.values[base_vi].guarded_dyn_base};
+                   mod.values[base_vi].guarded_dyn_base,   mod.values[base_vi].guarded_dyn_zeros};
         // Root-relative dynamic path: guarded base with a known root mask, every runtime index a 32/64-bit
         // integer times a stride that is a whole number of words, and a non-negative constant part.
         // Constant addends of an index (i + 1, (i << 2) | 3) move into the constant part, so arr[i] and
@@ -2004,6 +2080,20 @@ void AirLowering::lower_gep(const AirInst& inst) {
         }
         if (dyn_ok) {
             uint32_t words = bv.guarded_dyn;  // 0 = none yet
+            const bool rows = (translator_ab() & kTranslatorAbRowLoads) != 0;
+            // Low zero bits of the sum: those every term has (the mask keeps the low bits of a word index). 0 without `rows`.
+            uint32_t zeros = !rows ? 0 : words != 0 ? bv.dyn_zeros : 32;
+            DynTerms made_of;
+            if (rows && words != 0) {
+                if (const auto it = dyn_terms_of.find(words); it != dyn_terms_of.end()) made_of = it->second;
+                else made_of.terms.emplace_back(words, 1);
+            }
+            for (const auto& [idx_vid, stride, known_nonneg, spv_u32, bytes4] : peeled_terms) {
+                if (zeros == 0) break;
+                const uint32_t of_index = spv_u32 != 0 ? 0 : low_zero_bits(idx_vid);
+                zeros = std::min(zeros, bytes4 ? of_index - 2
+                                               : of_index + static_cast<uint32_t>(std::countr_zero(stride / 4)));
+            }
             for (const auto& [idx_vid, stride, known_nonneg, spv_u32, bytes4] : peeled_terms) {
                 const uint32_t itid = spv_u32 != 0 ? 0 : mod.values[idx_vid].type_id;
                 const uint32_t iv = spv_u32 != 0 ? spv_u32 : get_val(idx_vid);
@@ -2012,6 +2102,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
                     iv32 = spv.alloc_id();
                     spv.emit_op(113 /* OpUConvert */, {t_u32, iv32, iv});  // low word
                 }
+                if (rows) made_of.terms.emplace_back(iv32, bytes4 ? 0 : static_cast<uint32_t>(stride / 4));
                 uint32_t term = iv32;
                 if (bytes4) {
                     term = spv.alloc_id();
@@ -2032,6 +2123,10 @@ void AirLowering::lower_gep(const AirInst& inst) {
             // Redirected root (mask kDynNullWordMask): masked is a small non-negative index either way.
             const uint32_t masked = spv.alloc_id();
             spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, masked, words, bv.guard_mask});
+            if (rows) {
+                made_of.mask = bv.guard_mask;
+                dyn_terms_of[masked] = std::move(made_of);
+            }
             // Generic consumers (stores, atomics, pointer casts) get root + 4 * masked + const as a u64.
             const uint32_t sh = spv.alloc_id();
             spv.emit_op(196 /* OpShiftLeftLogical */, {t_u32, sh, masked, spv.const_u32(2)});
@@ -2068,6 +2163,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
             dst_v.guarded_off = static_cast<uint32_t>(total_const);
             dst_v.guarded_root = root;
             dst_v.guarded_dyn = masked;
+            dst_v.guarded_dyn_zeros = zeros;
             dst_v.guarded_dyn_signed = dyn_signed;
             {
                 const uint64_t base_reach = bv.guarded_dyn == 0 ? 0 : bv.vec4_reach;  // UINT32_MAX: unknown
@@ -2111,6 +2207,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
             dst_v.guarded_off = bv.guarded_off + static_cast<uint32_t>(const_delta);
             dst_v.guarded_root = bv.guarded_root;
             dst_v.guarded_dyn = bv.guarded_dyn;
+            dst_v.guarded_dyn_zeros = bv.dyn_zeros;
             dst_v.guarded_dyn_signed = bv.dyn_signed;
             dst_v.guarded_dyn_vec4_reach = bv.vec4_reach;
             dst_v.guarded_dyn_base = bv.dyn_base;
@@ -2125,6 +2222,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
             dst_v.guarded_off = 0;
             dst_v.guarded_root = gaddr;
             dst_v.guarded_dyn = 0;
+            dst_v.guarded_dyn_zeros = 0;
         }
         dst_v.spv_type = t_u64;
         dst_v.is_physical_ptr = true;
@@ -2495,9 +2593,10 @@ void AirLowering::lower_load(const AirInst& inst) {
             const AirValue& pv = mod.values[pvi];  // emit_root_load does not touch mod.values
             root_id = pv.guarded_dyn_signed
                           ? emit_root_load(inst.explicit_type, res_t, pv.guarded_dyn_base, pv.guarded_off, 0,
-                                           ro, align)
+                                           ro, align, UINT32_MAX, 32 /* the index is in the base */)
                           : emit_root_load(inst.explicit_type, res_t, pv.guarded_root, pv.guarded_off,
-                                           pv.guarded_dyn, ro, align, pv.guarded_dyn_vec4_reach);
+                                           pv.guarded_dyn, ro, align, pv.guarded_dyn_vec4_reach,
+                                           pv.guarded_dyn != 0 ? pv.guarded_dyn_zeros : 0);
         }
         if (root_id != 0) {
             out_id = root_id;
@@ -2515,6 +2614,7 @@ void AirLowering::lower_load(const AirInst& inst) {
                 guard_addr(out_id, &mod.values[inst.val_idx].guard_mask);
             mod.values[inst.val_idx].guarded_off = 0;
             mod.values[inst.val_idx].guarded_dyn = 0;
+            mod.values[inst.val_idx].guarded_dyn_zeros = 0;
             mod.values[inst.val_idx].guarded_dyn_signed = false;
             mod.values[inst.val_idx].guarded_dyn_base = 0;
             mod.values[inst.val_idx].guarded_root = mod.values[inst.val_idx].guarded_spv_id;

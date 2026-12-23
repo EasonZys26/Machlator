@@ -89,6 +89,7 @@ inline void copy_guard(AirValue& d, const AirValue& s) {
     d.guarded_dyn_signed = s.guarded_dyn_signed;
     d.guarded_dyn_vec4_reach = s.guarded_dyn_vec4_reach;
     d.guarded_dyn_base = s.guarded_dyn_base;
+    d.guarded_dyn_zeros = s.guarded_dyn_zeros;
     d.guard_mask = s.guard_mask;
 }
 
@@ -693,6 +694,16 @@ private:
     // (non-32-bit components, unaligned offset); the caller then uses emit_phys_load.
     uint32_t t_ptr_psb_u32_s4{};
     uint32_t t_rarr_u32_s4{};  // uint[] with ArrayStride 4, member of the read-only Block
+    // emit_row_load: uvec2 / 3 / 4 by its word count: pointer to it and array of it, ArrayStride 8 / 16 / 16.
+    uint32_t t_ptr_row[5]{}, t_rarr_row[5]{};
+    // guarded_dyn -> what it is the sum of: (sum of index * words) & mask; words 0 = a byte offset (index >> 2). row_number
+    // makes the element's number of it. Filled with kTranslatorAbRowLoads only.
+    struct DynTerms {
+        std::vector<std::pair<uint32_t, uint32_t>> terms;  // u32 id of the index, words an element
+        uint32_t mask = 0;
+    };
+    std::unordered_map<uint32_t, DynTerms> dyn_terms_of{};
+    uint32_t row_number(uint32_t dyn, uint32_t shift);
     // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): guarded root of a `constant` [[buffer(0..7)]] parameter ->
     // its uniform block variable and the u32 word delta ((address & (kUboAlign - 1)) / 4). emit_root_load reads loads
     // at constant offsets off such a root from the block. Empty when the experiment is off.
@@ -883,7 +894,8 @@ private:
     uint32_t emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded = false, bool read_only = false);
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
     uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
-                            uint64_t align = 4, uint32_t dyn_vec4_reach = UINT32_MAX);
+                            uint64_t align = 4, uint32_t dyn_vec4_reach = UINT32_MAX, uint32_t row_zeros = 0);
+    uint32_t emit_row_load(uint32_t words, uint32_t root, uint32_t off, uint32_t dyn, bool read_only, uint64_t align);
     std::pair<uint32_t, uint32_t> first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits = 0, uint32_t* steps = nullptr);
     uint32_t multi_elem(const MultiLocalPtr& m);
     std::vector<uint32_t> multi_chains(const MultiLocalPtr& m);

@@ -2091,6 +2091,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
     mdo.translator_ab = m.translator_ab;
+    // Launcher Debug, Runtime switches: vectors at computed addresses read whole.
+    if (const char* v = std::getenv("MACHLATOR_ROW_LOADS"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbRowLoads;
+    }
     // Launcher Debug "GPU occlusion culling off" (0.4.49 - 0.4.52, kTranslatorAbOcclusionFar) is gone: no change seen;
     // its bit 0x20 is "Wait for the GPU at every commit" since 0.4.53.
     // The launcher's Debug switch (Auto / Off / On); logged by the Metal layer once the GPU is known.

@@ -629,6 +629,9 @@ void set_debug_options(const MetalDebugOptions& opts) {
                                                                     : "one unguarded 16-byte load",
              (opts.translator_ab & kTranslatorAbCacheBits) ? " -- shader cache variant _a<mask>, shaders are translated anew"
                                                            : "");
+    if (opts.translator_ab & kTranslatorAbRowLoads) {
+        MLR_LOGW(kTag, "Shaders read vectors at computed addresses whole, not word by word (MACHLATOR_ROW_LOADS=1)");
+    }
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
     g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);

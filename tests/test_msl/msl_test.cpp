@@ -2238,6 +2238,63 @@ int count_op(const std::vector<uint32_t>& spv, uint32_t op) {
 
 }  // namespace
 
+// Vectors at computed addresses word by word and whole (kTranslatorAbRowLoads). tests/test_shaders/run_ubo_exec_test.py runs
+// both modules and compares what they write: unsigned, negative and byte indices, rows of structs, two, three and four
+// components, a buffer the kernel writes itself, no buffer at all.
+TEST(MslToAir, RowsReadWholeGiveTheSame) {
+    const std::string src = R"(#include <metal_stdlib>
+using namespace metal;
+struct Bone { float4 r[3]; };
+struct Inst {
+    float4 pos;
+    float3 n;
+    float w;
+    float2 uv;
+    uint2 ids;
+};
+kernel void row_reads(constant Bone* bones [[buffer(0)]], constant Inst* inst [[buffer(1)]],
+                      device const float4* list [[buffer(2)]], device float4* out [[buffer(3)]],
+                      constant uint* idx [[buffer(4)]], constant float4* nothing [[buffer(5)]],
+                      uint id [[thread_index_in_threadgroup]]) {
+    uint a = idx[0] & 31u;
+    int b = int(idx[1] & 15u) - 8;
+    uint k = (idx[2] & 63u) * 3u;
+    out[0] = bones[a].r[0];
+    out[1] = bones[a].r[1];
+    out[2] = bones[a].r[2];
+    out[3] = list[k] + list[k + 1u] * 2.0f;
+    out[4] = (list + 64)[b];
+    out[5] = float4(inst[a].n, inst[a].w);
+    out[6] = float4(inst[a & 7u].uv, float2(inst[a].ids & 1023u));
+    out[7] = nothing[a] + nothing[k];
+    device const uchar* bytes = (device const uchar*)list;
+    out[8] = float4(*(device const packed_float4*)(bytes + (idx[3] & 0xFFCu)));
+    out[9] = float4(*(device const packed_float4*)(bytes + ((idx[3] & 63u) * 16u + 16u)));
+    device const float2* pairs = (device const float2*)list;
+    out[10] = float4(pairs[idx[2] & 127u], pairs[(idx[2] & 63u) * 2u + 1u]);
+    out[11] = out[a & 7u] + 1.0f;
+    float4 sum = float4(0.0f);
+    for (uint i = 0; i < 9u; ++i) sum += bones[(a + i) & 31u].r[i % 3u];
+    out[12] = sum;
+}
+)";
+    int loads[2] = {0, 0};
+    for (int whole = 0; whole < 2; ++whole) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        set_translator_ab(whole ? kTranslatorAbRowLoads : 0);
+        std::vector<uint32_t> spv;
+        const std::string why = lower_and_write(whole ? "rows_exec_whole" : "rows_exec_base", fn, mod, spv);
+        set_translator_ab(0);
+        ASSERT_EQ(why, "");
+        loads[whole] = count_op(spv, 61 /* OpLoad */);
+    }
+    std::printf("rows_exec: %d loads word by word, %d with rows read whole\n", loads[0], loads[1]);
+    EXPECT_LT(loads[1] + 25, loads[0]);
+}
+
 // A source as deep as they come compiles on whatever thread asks, and one past every measure is an error, not an overflow
 TEST(MslNesting, DeepSourcesCompileOrAreRefused) {
     const auto times = [](const std::string& s, int n) { std::string r; for (int i = 0; i < n; ++i) r += s; return r; };

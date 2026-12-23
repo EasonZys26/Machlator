@@ -82,6 +82,7 @@ struct AirValue {
     // UINT32_MAX = not known: such a load is never read from a uniform block, whose window ends at 64 KiB.
     uint32_t guarded_dyn_vec4_reach = UINT32_MAX;
     uint32_t guarded_dyn_base = 0;
+    uint32_t guarded_dyn_zeros = 0;  // how many low bits of guarded_dyn are surely zero (kTranslatorAbRowLoads)
     // u32 mask of the root's dynamic word offsets: ~0 when the root is a real address, kDynNullWordMask when it was
     // redirected into the null buffer (keeps root + offset inside its zero region). 0 = unknown (no dynamic path).
     uint32_t guard_mask = 0;
