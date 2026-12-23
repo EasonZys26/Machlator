@@ -113,7 +113,10 @@ private:
 class LsfgImage {
 public:
     LsfgImage() = default;
-    LsfgImage(const Device& device, VkExtent2D extent, VkFormat format = LSFG_DEFAULT_FORMAT);
+    // written = false (Machlator): only copied into and sampled, never written by a shader. A Mali GPU keeps an image
+    // with storage usage uncompressed.
+    LsfgImage(const Device& device, VkExtent2D extent, VkFormat format = LSFG_DEFAULT_FORMAT,
+              bool written = true);
     ~LsfgImage();
 
     LsfgImage(const LsfgImage&) = delete;

@@ -35,7 +35,7 @@ LsfgChain::LsfgChain(const Device& device, const LsfgShaders& shaders, VkExtent2
     if (descriptor_pool == VK_NULL_HANDLE) return;
 
     for (auto& image : frames) {
-        image = LsfgImage(device, extent, format);
+        image = LsfgImage(device, extent, format, /*written=*/false);
         if (!image.Valid()) return;
     }
 
