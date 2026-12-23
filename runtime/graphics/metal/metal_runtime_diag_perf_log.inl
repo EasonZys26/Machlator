@@ -1054,6 +1054,11 @@ void log_gpu_memory(long mem_avail) {
                  static_cast<unsigned long long>(dh.thread_heaps));
     }
 #endif
+    if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
+        MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles of the game's queues waited for "
+                 "their turn, %.1f s in all (up to %u at once now)", dc.inside, dc.most,
+                 static_cast<unsigned long long>(dc.waited_count), static_cast<double>(dc.waited_ns) * 1e-9, dc.limit);
+    }
 }
 
 // MemAvailable in KiB, -1 = not known.

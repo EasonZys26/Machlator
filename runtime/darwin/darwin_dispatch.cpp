@@ -590,6 +590,11 @@ extern "C" const char* darwin_dispatch_queue_get_label(void* queue) {
     return is_queue(queue) ? static_cast<DispatchQueue*>(queue)->label.c_str() : "";
 }
 
+// Whether this thread runs a block of a concurrent queue as one of its workers.
+extern "C" bool darwin_dispatch_on_concurrent_worker() {
+    return t_worker_of_queue && !t_worker_of_queue->serial;
+}
+
 // Not implemented: a queue keeps running on its own workers whatever its target. Logged (first 16) so it is known
 // what the game re-targets and to which queue.
 extern "C" void darwin_dispatch_set_target_queue(void* obj, void* target) {

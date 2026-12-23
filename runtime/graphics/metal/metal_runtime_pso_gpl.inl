@@ -510,7 +510,10 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
             filled = 0;  // made
         }
     }
+    int64_t waited = 0;
     if (filled) {
+        const DriverTurn turn;
+        waited = turn.waited_ns;
         g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
         g_hud_building_gfx.fetch_add(1, std::memory_order_relaxed);
         if (vkCreateGraphicsPipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &g, nullptr, &lib) != VK_SUCCESS) {
@@ -521,7 +524,7 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
     }
     inflight_end(inflight);
     for (VkShaderModule m : temp) vkDestroyShaderModule(g_vk->device(), m, nullptr);
-    const int64_t dt = steady_now_ns() - t0;
+    const int64_t dt = steady_now_ns() - t0 - waited;
     g_gpl_libs_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
     g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
     if (dt >= kSlowPipelineNs && note_slow_pipeline()) {

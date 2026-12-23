@@ -792,6 +792,7 @@ VkPipeline compile_tess_pipeline(MlrMTLFunction* tes_fn, MlrMTLFunction* fs_fn, 
         gpci.pTessellationState = &ts;
         gpci.layout = layout;
         gpci.renderPass = rp;
+        const DriverTurn turn;
         const int64_t t0 = steady_now_ns();
         const VkResult res = vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &out);
         g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
@@ -1075,10 +1076,13 @@ VkPipeline compile_graphics_pipeline_for_rp(
             inflight_set_stage(inflight, 0, (force_stub || debug_fullscreen_vs || null_vs_used) ? nullptr : vs_fn);
             inflight_set_stage(inflight, 1, (force_stub || null_fs || stub_vs_alone) ? nullptr : fs_fn);
         }
+        std::optional<DriverTurn> turn;
+        if (!(gpci.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) turn.emplace();
         const int64_t t0 = steady_now_ns();
         g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
         g_hud_building_gfx.fetch_add(1, std::memory_order_relaxed);
         VkResult res = vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &out_pipe);
+        turn.reset();
         g_hud_building_gfx.fetch_sub(1, std::memory_order_relaxed);
         g_pipeline_compile_depth.fetch_sub(1, std::memory_order_relaxed);
         inflight_end(inflight);
@@ -1593,14 +1597,17 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
         cpci.stage.module = fn_module_for_compile(fn, temp_modules.v);
         r = cpci.stage.module != VK_NULL_HANDLE ? VK_PIPELINE_COMPILE_REQUIRED : VK_ERROR_INITIALIZATION_FAILED;
     }
+    int64_t waited = 0;
     if (r == VK_PIPELINE_COMPILE_REQUIRED) {
+        const DriverTurn turn;
+        waited = turn.waited_ns;
         const particles::Watch watch(fn->pack_key, fn, "the driver's compiler", ahead ? &fn->meta : nullptr);
         r = vkCreateComputePipelines(g_vk->device(), ahead ? into : g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
     }
     g_hud_building_cs.fetch_sub(1, std::memory_order_relaxed);
     if (!ahead) g_pipeline_compile_depth.fetch_sub(1, std::memory_order_relaxed);
     inflight_end(inflight);
-    const int64_t dt = steady_now_ns() - t0;
+    const int64_t dt = steady_now_ns() - t0 - waited;
     if (!ahead) g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
     if (r == VK_SUCCESS) hud_note_pipeline(true, fn_name_or(fn, "cs"), dt, hud_cached);
     if (!ahead && dt >= kSlowPipelineNs && note_slow_pipeline()) {

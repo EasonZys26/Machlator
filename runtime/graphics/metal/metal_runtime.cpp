@@ -15,6 +15,7 @@
 #include "metal_runtime_group_size.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pso_wait.hpp"
+#include "metal_runtime_driver_crowd.hpp"
 #include "metal_runtime_present_pacing.hpp"
 #include "metal_runtime_readback_run.hpp"
 #include "metal_runtime_span_index.hpp"
@@ -110,6 +111,7 @@ extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void* darwin_dispatch_queue_create(const char* label, void* attr);
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
+extern "C" bool darwin_dispatch_on_concurrent_worker();
 // Blocking dispatch_semaphore_wait calls and time (darwin_dispatch.cpp), for the frame pacing log.
 extern "C" void darwin_dispatch_semaphore_stats(uint64_t* blocked_waits, uint64_t* blocked_ns);
 extern "C" bool darwin_dispatch_data_get(void* data, const uint8_t** out_bytes, size_t* out_size);
