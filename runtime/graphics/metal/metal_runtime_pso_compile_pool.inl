@@ -95,7 +95,7 @@ void pso_pool_start(PsoPool& pool) {
 
 // The pipeline if the driver's cache has it, else null; b.not_cached then says that it was asked.
 VkPipeline gfx_build_from_cache(GfxBuild& b) {
-    if (b.tess || b.debug_vs || !g_vk || !g_vk->supports_cache_control()) return VK_NULL_HANDLE;
+    if (b.instu || b.tess || b.debug_vs || !g_vk || !g_vk->supports_cache_control()) return VK_NULL_HANDLE;
     const int64_t t0 = steady_now_ns();
     const VkPipeline p = gfx_build_full(b, /*cache_only=*/true, false);
     g_gpl_cache_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
@@ -107,10 +107,21 @@ VkPipeline gfx_build_from_cache(GfxBuild& b) {
 // Builds it on this thread: from the cache, else linked from libraries (b.linked), else the full compile.
 VkPipeline gfx_build_compile(GfxBuild& b) {
     b.linked = false;
+    if (b.instu) {
+        // Background work only: the patch and every vkCreateGraphicsPipelines call happen here, never
+        // on a drawing thread, never through the pipeline libraries, and a failure is just absence of the variant
+        // (no stub-stage retry, which would draw the wrong thing).
+        g_instu_building.fetch_add(1, std::memory_order_relaxed);
+        VkPipeline p = VK_NULL_HANDLE;
+        if (instu_prepare_build(b)) p = gfx_build_full(b, false, true);
+        g_instu_building.fetch_sub(1, std::memory_order_relaxed);
+        if (p != VK_NULL_HANDLE) g_instu_variants_ready.fetch_add(1, std::memory_order_relaxed);
+        return p;
+    }
     if (b.tess) {
         return compile_tess_pipeline(b.vs.fn, b.fs.fn, b.sig, b.blend, b.layout, b.rp, b.vin, b.clamp, b.tess_cfg);
     }
-    if (!b.debug_vs && b.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+    if (!b.debug_vs && b.vis_fs == kVisFsNone && b.topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
         if (const VkPipeline p = gpl_fast_pipeline(b, &b.linked)) return p;
     }
     return gfx_build_full(b, false, false);
@@ -120,7 +131,7 @@ VkPipeline gfx_build_compile(GfxBuild& b) {
 // then draws with the full one (queued at its first draw: gpl_want_full_compile); null = a variant, made at its first
 // draw, whose full compile only fills the cache for the next run.
 void gfx_build_published(GfxBuild& b, void* owner) {
-    if (!b.linked) return;
+    if (!b.linked || b.instu) return;
     if (owner) {
         gpl_want_full_compile(static_cast<MlrMTLRenderPipelineState*>(owner), b);
     } else {

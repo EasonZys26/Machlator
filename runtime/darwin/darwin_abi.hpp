@@ -363,6 +363,14 @@ void set_dlsym_fallback(DlsymOverrideFn fn);
 void journal_open(const char* path);
 void write_file_io_report(void (*emit)(const char*), bool details);
 
+// Aggregated wall time the game's threads stood inside read/pread since the start (darwin_errno_fs.cpp), bytes and
+// calls included — for the "Late frame" hitch attribution (monotonic counters, the caller diffs them).
+void io_read_stats(uint64_t& ns, uint64_t& calls, uint64_t& bytes);
+void mem_ops_stats(uint64_t& ns);
+void mem_ops_stats_per_op(uint64_t ns[4], uint64_t bytes[4]);  // 0=mmap 1=munmap 2=mprotect 3=madvise
+int64_t mem_ops_now();
+void mem_ops_add(size_t op, size_t bytes, int64_t t0);
+
 // What the game's threads together spent in open and read calls, for the report on a pause (performance diagnostics only).
 struct FileUse {
     uint64_t opens = 0, open_ns = 0, reads = 0, read_ns = 0, read_bytes = 0;

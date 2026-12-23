@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -77,6 +78,8 @@ struct VkAllocatedImage {
     uint32_t array_layers = 1;
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDeviceSize alloc_bytes = 0;  // device memory behind it (VkContext's memory statistics)
+    uint32_t mem_type = UINT32_MAX;     // of the dedicated allocation (kept-memory reuse at both ends)
+    VkDeviceSize memory_bytes = 0;      // the piece held (a reused one may be larger than the request)
 };
 
 // Placement of a new buffer / image inside a larger allocation the caller owns (Metal heaps: heapmem in
@@ -283,7 +286,21 @@ public:
     };
     // vkQueueBindSparse on the graphics queue (takes queue_mutex()). Ordered before the command buffers submitted after
     // it on that queue (Turnip on KGSL: an aux command in the GPU's queue). Sorts `binds` by resource.
+    // With batching on (the default, MACHLATOR_SPARSE_BATCH=0 turns it off; always off under MACHLATOR_SPARSE_SYNC=1)
+    // the ranges go to a pending list instead and reach the queue at the next flush_sparse_binds() — the commit path
+    // flushes before every command buffer submission, so the ordering the immediate mode had is kept, while hundreds of
+    // tiny vkQueueBindSparse calls a second become one a frame (Cronos: 570/s, the rate Turnip on KGSL dies at).
     bool bind_sparse_buffers(std::vector<SparseBufferBind>& binds);
+    // Submits everything bind_sparse_buffers() took into the pending list, one vkQueueBindSparse for all of it. Called
+    // before the command buffer submissions of a commit, before one-time commands, before chunk give-backs (their
+    // unbinds must not pass the pending binds), and harmless any other time.
+    void flush_sparse_binds();
+    // Takes `handle`'s ranges out of the pending list: a sparse buffer / image being destroyed needs no binds (they
+    // would name a dead handle). Binds already submitted are covered by the RetireTicket margin instead.
+    void drop_sparse_binds_of(uint64_t handle);
+    // Batching stats for the mem watch line: vkQueueBindSparse calls and ranges they carried.
+    uint64_t sparse_flush_calls() const { return sparse_flush_calls_.load(std::memory_order_relaxed); }
+    uint64_t sparse_flush_ranges() const { return sparse_flush_ranges_.load(std::memory_order_relaxed); }
     // The number of the command buffer being submitted (the Metal layer's), so a bind's place among them is known.
     void note_submit(uint64_t seq) { submit_mark_.store(seq, std::memory_order_relaxed); }
     // After a lost device: the binds queued since command buffer `finished`, the last one the GPU is known to have ended.
@@ -351,7 +368,7 @@ public:
     uint64_t take_dedicated_preferred() { return img_dedicated_pref_.exchange(0, std::memory_order_relaxed); }
     // For GpuAllocator: its blocks (counted as memory_stats().pool_blocks) and dedicated memory it frees.
     bool allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out);
-    void free_pool_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
+    void free_pool_block(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type, bool mapped);
     void free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind);
     // The calling thread allocates in the background: its vkAllocateMemory / vkFreeMemory time is not game-thread time
     // (AllocWindow::bg_*, alloc_busy_ns()).
@@ -412,6 +429,10 @@ public:
     AllocWindow take_alloc_window();
     // Time spent in vkAllocateMemory + vkFreeMemory over the run, all threads (per-frame deltas: long frames).
     uint64_t alloc_busy_ns() const { return alloc_busy_ns_.load(std::memory_order_relaxed); }
+    // Time in plain vkBind*Memory (bind_busy) and inside submit_sparse_binds_now (sparse_busy), for the same "Late
+    // frame" attribution.
+    uint64_t bind_busy_ns() const { return bind_busy_ns_.load(std::memory_order_relaxed); }
+    uint64_t sparse_busy_ns() const { return sparse_busy_ns_.load(std::memory_order_relaxed); }
     static int64_t now_ns() { return steady_ns(); }
 
     // Replaces the (empty) pipeline cache with one seeded from `path` when the file exists, is smaller than
@@ -630,7 +651,26 @@ private:
     void note_alloc_call(AllocKind kind, uint64_t bytes, uint32_t mem_type, int64_t t0, int64_t t1, bool is_free);
     std::mutex alloc_stats_mtx_;
     AllocWindow alloc_win_;
+    // Memory type of each live allocate_block block, for the kept-memory cache it returns to in free_block
+    // (heap blocks are device-address memory, the same cache as large buffers'), with the piece's true size -
+    // a reused piece may be larger than the block it serves.
+    std::mutex block_types_mtx_;
+    std::unordered_map<VkDeviceMemory, std::pair<uint32_t, VkDeviceSize>> block_types_;
     std::atomic<uint64_t> alloc_busy_ns_{0};
+    // Hitch attribution: vkBind*Memory and sparse bind submission timed at the call.
+    std::atomic<uint64_t> bind_busy_ns_{0}, sparse_busy_ns_{0};
+    VkResult bind_buffer_timed(VkBuffer buf, VkDeviceMemory mem, VkDeviceSize off) {
+        const int64_t t0 = steady_ns();
+        const VkResult r = vkBindBufferMemory(device_, buf, mem, off);
+        bind_busy_ns_.fetch_add(static_cast<uint64_t>(steady_ns() - t0), std::memory_order_relaxed);
+        return r;
+    }
+    VkResult bind_image_timed(VkImage img, VkDeviceMemory mem, VkDeviceSize off) {
+        const int64_t t0 = steady_ns();
+        const VkResult r = vkBindImageMemory(device_, img, mem, off);
+        bind_busy_ns_.fetch_add(static_cast<uint64_t>(steady_ns() - t0), std::memory_order_relaxed);
+        return r;
+    }
     void collect_display_timing_locked(int64_t now);
     // Loads the loader (custom first when configured), creates instance_. Logs every fallback.
     bool create_instance(const std::vector<const char*>& inst_exts, const VkDriverConfig* driver);
@@ -662,6 +702,11 @@ private:
     uint64_t bind_note_count_ = 0;
     VkFence bind_idle_fence_ = VK_NULL_HANDLE;  // MACHLATOR_SPARSE_SYNC=1 (queue_mtx_)
     std::atomic<uint64_t> bind_idle_waits_{0}, bind_idle_ns_{0}, bind_idle_late_{0};
+    // Sparse bind batching (bind_sparse_buffers): the pending list, flushed as one vkQueueBindSparse a frame.
+    std::mutex pending_binds_mtx_;
+    std::vector<SparseBufferBind> pending_binds_;
+    std::atomic<uint64_t> sparse_flush_calls_{0}, sparse_flush_ranges_{0};
+    bool submit_sparse_binds_now(std::vector<SparseBufferBind>& binds);
     uint32_t graphics_qf_ = 0;
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;

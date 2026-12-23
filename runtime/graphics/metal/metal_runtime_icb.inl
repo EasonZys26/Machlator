@@ -333,6 +333,7 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
     PrimitiveClassScope prim_class(enc, prim, no_raster);
     if (!prim_class.ok) return;
     bind_vertex_buffers_locked(enc);
+    VisMarkScope vis_mark(enc, pc, 0);  // never marked here: the lazy query begins
     const VkBuffer b = icb->buf.buffer;
     const uint32_t max = static_cast<uint32_t>(icb->max);
     // A device without multiDrawIndirect (Arm's own driver) takes one command per call: as many calls as the range can hold.
@@ -418,6 +419,7 @@ void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = sa;
     mb.dstAccessMask = da;
+    if (enc->merge_runs) enc->merge_runs->open = 0;  // a later draw must not join one in front of the barrier
     RecGuard rg(enc->rec);
     vkCmdPipelineBarrier(enc->rec->cmd, src, dst, fl, 1, &mb, 0, nullptr, 0, nullptr);
     g_barriers.fetch_add(1, std::memory_order_relaxed);

@@ -205,6 +205,15 @@ static void roles() {
     CHECK(r[1] == Role::kFrame && r[2] == Role::kFrame && r[3] == Role::kFrame);
     CHECK(r[4] == Role::kBackground);
 
+    // Unreal 5's shared workers: background by default, free when asked for; Unity's background jobs never.
+    ts.clear();
+    ts.push_back(thread(1, "Background Work", 0.3)), ts.back().low_class = true;
+    ts.push_back(thread(2, "Background Job.", 0.3));
+    ts.push_back(thread(3, "BackgroundThrea", 0.3));
+    CHECK(assign_roles(ts)[0] == Role::kBackground);
+    r = assign_roles(ts, true);
+    CHECK(r[0] == Role::kFree && r[1] == Role::kBackground && r[2] == Role::kBackground);
+
     // Workers that commit (an engine that encodes in parallel) are a pool, whatever else they are.
     ts.clear();
     ts.push_back(thread(1, "GameThread", 0.5)), ts.back().main = true;
@@ -337,6 +346,76 @@ static void boost() {
         BoostInput near = in(18, 6, 7);
         near.target_ms = 17.2;
         CHECK(b.tick(near) == Event::kNone && b.active());
+    }
+    {  // Cronos, a heavy view under a limit of 40: the GPU is busy 91 % of the frame, but stands idle 2.5 ms of it with
+       // nothing to do because the CPU at half its clock is not ready. The CPU is worth raising although "GPU-bound".
+        const BoostInput starved{28.4, 25.0, 25.8, 6.3, false, 2.5};
+        BoostInput full = starved;
+        full.starved_ms = 0.0;
+        BoostController never;
+        for (int i = 0; i < 100; ++i) CHECK(never.tick(full) == Event::kNone);
+        BoostController b;
+        Event e = Event::kNone;
+        int ticks = 0;
+        while (e == Event::kNone && ticks++ < 10) e = b.tick(starved);
+        CHECK(e == Event::kTrial && ticks == 2 && b.starving());
+        // The GPU has work all the time now: 2 ms less a frame is all there was to win, and it is kept.
+        const BoostInput fed{26.4, 25.0, 25.8, 4.5, false, 0.4};
+        e = Event::kNone;
+        for (int i = 0; i < 6 && e == Event::kNone; ++i) e = b.tick(fed);
+        CHECK(e == Event::kKept);
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(fed) == Event::kNone);  // the wait it cured does not end it
+        CHECK(b.active());
+        // At the limit: down again step by step, and off.
+        const BoostInput held{25.0, 25.0, 20.0, 4.5, false, 0.0};
+        for (int i = 0; i < 300 && b.active(); ++i) b.tick(held);
+        CHECK(!b.active() && !b.starving());
+        // A clock that does not shorten the frames is given up here too.
+        BoostController c;
+        for (int i = 0; i < 2; ++i) c.tick(starved);
+        CHECK(c.active());
+        e = Event::kNone;
+        for (int i = 0; i < 6 && e == Event::kNone; ++i) e = c.tick(starved);
+        CHECK(e == Event::kNoGain && !c.active() && !c.starving());
+        // In time: an idle GPU is what a limit is for.
+        BoostController d;
+        for (int i = 0; i < 100; ++i) CHECK(d.tick(BoostInput{25.1, 25.0, 18.0, 6.0, false, 5.0}) == Event::kNone);
+    }
+    {  // Held: raised at once, not given up when the view gets heavier, never fully off at the limit, back up in a second.
+        BoostInput heavy{28.4, 25.0, 25.8, 6.3, false, 2.5};
+        heavy.hold = true;
+        BoostController b;
+        CHECK(b.tick(heavy) == Event::kStarved && b.level() == BoostController::kFull);
+        BoostInput heavier = heavy;
+        heavier.period_ms = 33.0;
+        for (int i = 0; i < 100; ++i) CHECK(b.tick(heavier) == Event::kNone && b.level() == BoostController::kFull);
+        BoostInput held{25.0, 25.0, 20.0, 4.5, false, 0.0};
+        held.hold = true;
+        for (int i = 0; i < 300; ++i) b.tick(held);
+        CHECK(b.active() && b.level() < BoostController::kFull);
+        CHECK(b.tick(heavy) == Event::kRaised && b.level() == BoostController::kFull);
+        heavy.hot = true;
+        CHECK(b.tick(heavy) == Event::kHot && !b.active());
+        BoostInput full = heavy;  // a GPU with work all the time is no reason
+        full.hot = false;
+        full.starved_ms = 0.0;
+        BoostController c;
+        for (int i = 0; i < 100; ++i) CHECK(c.tick(full) == Event::kNone);
+    }
+    {  // Held, a warm phone: an easy second is judged by the lower heat limit. It must not close the way for the heavy
+       // second after it (Cronos walks H2, H3, 2026-12-22: raised 20 s late, in the heaviest part of the route).
+        BoostInput easy{20.0, 16.7, 19.9, 6.0, true, 0.1};
+        easy.hold = true;
+        BoostInput heavy{25.0, 16.7, 23.0, 6.3, false, 2.0};
+        heavy.hold = true;
+        BoostController b;
+        for (int i = 0; i < 5; ++i) CHECK(b.tick(easy) == Event::kNone);
+        CHECK(b.tick(heavy) == Event::kStarved && b.active());
+        // Too hot while raised: off, and for a while.
+        heavy.hot = true;
+        CHECK(b.tick(heavy) == Event::kHot && !b.active());
+        heavy.hot = false;
+        for (int i = 0; i < 20; ++i) CHECK(b.tick(heavy) == Event::kNone);
     }
     {  // No numbers: nothing happens.
         BoostController b;

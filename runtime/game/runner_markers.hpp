@@ -24,6 +24,7 @@ struct MarkerSettings {
     bool no_qos = false;           // machlator_no_qos: Darwin QoS classes are not mapped to thread priorities
     bool gbuffer_null_fs = false;  // machlator_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)
     bool gbuffer_null_vs = false;  // machlator_gbuffer_null_vs: G-buffer vertex shaders replaced too (measurement)
+    bool gbuffer_raster_discard = false;  // G-buffer pipelines keep their shaders under rasterizerDiscard (measurement)
     bool heap_placement = false;   // machlator_heap_placement: MTLHeap resources placed in the heap's blocks
     bool heap_placement_off = false;  // the word "off" in it: not even the low-memory default (0.1.287)
     bool heap_aliasing = false;    //   ... with the word "alias": makeAliasable gives memory back to the heap

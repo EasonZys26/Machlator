@@ -16,6 +16,8 @@
 struct ImageOwner {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize alloc_bytes = 0;  // size of `memory`, returned to VkContext's statistics with it
+    uint32_t mem_type = UINT32_MAX;   // VkAllocatedImage::mem_type, for the kept-memory cache at the end
+    VkDeviceSize memory_bytes = 0;    // VkAllocatedImage::memory_bytes
     uint64_t suballoc = 0;         // VkAllocatedImage::suballoc: a range of the GPU allocator's blocks (phase 3 M1)
     uint32_t refs = 0;
     uint8_t kind = 0;              // g_img_bytes_by_kind index: 1 render target, 2 texture; 0 = not counted there
@@ -141,6 +143,8 @@ void image_owner_create(MlrMTLTexture* tex, std::initializer_list<VkImageView> v
     }
     o.memory = tex->vk_img.memory;
     o.alloc_bytes = tex->vk_img.alloc_bytes;
+    o.mem_type = tex->vk_img.mem_type;
+    o.memory_bytes = tex->vk_img.memory_bytes;
     o.suballoc = tex->vk_img.suballoc;
     o.refs = 1;
     o.kind = 0;
@@ -539,6 +543,8 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             gone.image = d.image;
             gone.memory = d.owner.memory;
             gone.alloc_bytes = d.owner.alloc_bytes;
+            gone.mem_type = d.owner.mem_type;
+            gone.memory_bytes = d.owner.memory_bytes;
             gone.suballoc = d.owner.suballoc;
             if (d.owner.kind != 0) {
                 g_img_bytes_by_kind[d.owner.kind].fetch_sub(d.owner.alloc_bytes, std::memory_order_relaxed);
@@ -557,6 +563,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             }
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.image));  // before the handle can be reused
             const texmem::Placed pooled = texmem::take(heapmem::handle_of(d.image));
+            g_vk->drop_sparse_binds_of(heapmem::handle_of(d.image));  // batched binds must not name a dead image
             g_vk->destroy_image(gone);
             heapmem::give_back(placed);
             texmem::give_back_zeroed(pooled);  // zeroed in the init batch before anything can reuse it
@@ -568,6 +575,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             unregister_buffer_range(d.buf.device_address, d.ticket.present, d.buf.size);
             g_stat_freed_buffer_bytes.fetch_add(d.buf.size, std::memory_order_relaxed);
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.buf.buffer));
+            g_vk->drop_sparse_binds_of(heapmem::handle_of(d.buf.buffer));  // batched binds must not name a dead buffer
             const sharedmem::Table::Ptr shared = sharedmem::take(heapmem::handle_of(d.buf.buffer));
             g_vk->destroy_buffer(d.buf);
             heapmem::give_back(placed);
@@ -1335,6 +1343,10 @@ uint64_t buf_allocated_size(MlrMTLBuffer* self, objc::SEL) {
     return self->vk_buf.alloc_bytes ? self->vk_buf.alloc_bytes : self->vk_buf.size;
 }
 uint64_t buf_gpu_address(MlrMTLBuffer* self, objc::SEL) {
+    if (self) {
+        heapmem::g_gpuaddr_queries.fetch_add(1, std::memory_order_relaxed);
+        if (self->heap) heapmem::g_gpuaddr_heap.fetch_add(1, std::memory_order_relaxed);
+    }
     return self ? self->vk_buf.device_address : 0;
 }
 void buf_did_modify(MlrMTLBuffer*, objc::SEL, NSRange) {}

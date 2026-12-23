@@ -90,6 +90,47 @@ struct GapStats {
 std::mutex g_gap_mtx;
 GapStats g_gap MLR_GUARDED_BY(g_gap_mtx);
 
+// MACHLATOR_SUBMIT_TRACE=<file>: one line per submission ("S") and per ordinary present ("P"), times in us of the steady
+// clock. What a 10 s average cannot say: which work a present waited behind, and which thread committed it.
+//   T tid name
+//   S seq tid present ran created commit_call submitted queued gpu_begin done encoded (last encoder ended)
+//   P seq commit gpu_done present_call returned
+namespace submit_trace {
+std::mutex g_mtx;
+FILE* file() {
+    static FILE* const f = [] {
+        const char* path = std::getenv("MACHLATOR_SUBMIT_TRACE");
+        FILE* out = path && path[0] ? std::fopen(path, "we") : nullptr;
+        if (path && path[0]) MLR_LOGI(kTag, "Submit trace: %s %s", out ? "writing" : "cannot open", path);
+        return out;
+    }();
+    return f;
+}
+long long us(int64_t ns) { return static_cast<long long>(ns / 1000); }
+
+void submission(const MlrMTLCommandBuffer* cb, int64_t prev_done, int64_t done_ns, bool ran) {
+    FILE* const f = file();
+    if (!f) return;
+    std::lock_guard lk(g_mtx);
+    static std::set<int> s_named;
+    const int tid = cb->commit_tid;
+    if (s_named.insert(tid).second) std::fprintf(f, "T %d %s\n", tid, thread_name(tid).c_str());
+    std::fprintf(f, "S %llu %d %d %d %lld %lld %lld %lld %lld %lld %lld\n", static_cast<unsigned long long>(cb->submit_seq), tid,
+                 cb->presents ? 1 : 0, ran ? 1 : 0, us(cb->created_ns), us(cb->commit_call_ns), us(cb->submit_ns),
+                 us(cb->queued_ns), us(std::max(cb->submit_ns, prev_done)), us(done_ns),
+                 us(cb->encoded_ns.load(std::memory_order_relaxed)));
+}
+void present(uint64_t seq, int64_t commit, int64_t gpu_done, int64_t at, int64_t ret) {
+    FILE* const f = file();
+    if (!f) return;
+    std::lock_guard lk(g_mtx);
+    std::fprintf(f, "P %llu %lld %lld %lld %lld\n", static_cast<unsigned long long>(seq), us(commit), us(gpu_done), us(at),
+                 us(ret));
+    static uint32_t s_n = 0;
+    if (++s_n % 64 == 0) std::fflush(f);  // the run ends with a force-stop
+}
+}  // namespace submit_trace
+
 // Completion thread only, for every command buffer in submission order, when it completed at `done_ns`. `ran_on_gpu`
 // is false for command buffers without a fence (nothing recorded): they only move the frame position.
 void note_cmdbuf_done(const MlrMTLCommandBuffer* cb, int64_t done_ns, bool ran_on_gpu) {
@@ -101,6 +142,7 @@ void note_cmdbuf_done(const MlrMTLCommandBuffer* cb, int64_t done_ns, bool ran_o
     const uint32_t index = s_index;
     s_frame_start = cb->presents || (s_frame_start && !ran_on_gpu);
     s_index = cb->presents ? 0 : index + 1;
+    submit_trace::submission(cb, s_prev_done, done_ns, ran_on_gpu);
     if (!ran_on_gpu) return;
     const int64_t prev_done = s_prev_done;
     s_prev_done = done_ns;
@@ -139,6 +181,7 @@ void note_cmdbuf_done(const MlrMTLCommandBuffer* cb, int64_t done_ns, bool ran_o
             pace_sum = game;
         }
     }
+    if (game > pace_sum) machlator::darwin::placement::note_gpu_starved(game - pace_sum);
     const uint64_t lock_at_call = cb->lock_wait_at_commit_ns;
     std::lock_guard lk(g_gap_mtx);
     GapStats& g = g_gap;

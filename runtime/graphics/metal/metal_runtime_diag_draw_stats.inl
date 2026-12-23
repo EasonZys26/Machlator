@@ -562,6 +562,11 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
 // lose LRZ writes, and how many would keep them if class 3 were tagged on both faces.
 namespace lrz_stats {
 std::atomic<uint64_t> g_cls[5], g_passes, g_tag_passes, g_off_passes, g_fixable_passes, g_mixed_mask_passes;
+// Stencil bit usage across every draw in a stencil-format pass (Cronos LRZ work, 2026-12-20): the bits any draw
+// writes (a non-KEEP op with the bit in its write mask) and the bits whose value can change anything — a compare
+// other than Never/Always with the bit in its read mask, or a read-modify-write op (incr/decr) writing the bit.
+// If a bit is written but never read the writes are dead, and dropping them cannot change any pixel.
+std::atomic<uint64_t> g_write_bits{0}, g_read_bits{0}, g_read_draws{0};
 inline bool face_dep(const StencilFace& f) {
     if ((f.write_mask & 0xFFu) == 0 || (f.fail == 0 && f.depth_fail == 0 && f.pass == 0)) return false;
     if (f.cmp == 7) return f.depth_fail != 0 || f.pass != 0;  // ALWAYS
@@ -571,10 +576,36 @@ inline bool face_dep(const StencilFace& f) {
 inline bool face_tag(const StencilFace& f) {
     return f.cmp == 7 && f.pass == 2 /* REPLACE */ && f.depth_fail == 0 && (f.write_mask & 0xFFu) != 0;
 }
+inline bool face_writes(const StencilFace& f) {
+    return (f.write_mask & 0xFFu) != 0 && (f.fail != 0 || f.depth_fail != 0 || f.pass != 0);
+}
+inline bool face_rmw(const StencilFace& f) {
+    auto rmw = [](uint32_t op) { return op == 3 || op == 4 || op == 6 || op == 7; };  // incr/decr clamp/wrap
+    return rmw(f.fail) || rmw(f.depth_fail) || rmw(f.pass);
+}
 inline void count_draw(MlrMTLRenderCommandEncoder* enc) {
     if (!vk_format_has_stencil(enc->active_sig.ds)) return;
     const EncoderRasterState& r = enc->raster;
-    const DepthStencilValues& ds = r.ds;
+    DepthStencilValues ds = r.ds;
+    // The classes below must describe what the driver sees: MACHLATOR_STENCIL_KILL bits are masked out of the write
+    // masks on the way to Vulkan, so they are masked here as well.
+    if (g_stencil_kill) {
+        ds.front.write_mask &= ~g_stencil_kill;
+        ds.back.write_mask &= ~g_stencil_kill;
+    }
+    {
+        uint64_t wb = 0, rb = 0;
+        for (const StencilFace* f : {&ds.front, &ds.back}) {
+            if (face_writes(*f)) wb |= f->write_mask & 0xFFu;
+            if ((f->cmp != 0 && f->cmp != 7) || face_rmw(*f)) rb |= f->read_mask & 0xFFu;
+            if (face_rmw(*f)) rb |= f->write_mask & 0xFFu;
+        }
+        if (wb) g_write_bits.fetch_or(wb, std::memory_order_relaxed);
+        if (rb) {
+            g_read_bits.fetch_or(rb, std::memory_order_relaxed);
+            g_read_draws.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     const bool depth_write = vk_format_has_depth(enc->active_sig.ds) && ds.depth_write && ds.depth_cmp != 0;
     const bool test = ds.front.active() || ds.back.active();
     const bool dep = test && (face_dep(ds.front) || face_dep(ds.back));
@@ -614,9 +645,10 @@ inline void count_draw(MlrMTLRenderCommandEncoder* enc) {
             if (fresh && s_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
                 MLR_LOGI(kTag, "LRZ stencil: G-buffer draw state that turns LRZ writes off: front cmp=%u fail=%u "
                          "zfail=%u pass=%u wmask=0x%02x | back cmp=%u fail=%u zfail=%u pass=%u wmask=0x%02x | cull=%u "
-                         "depth write=%d | vs=%s fs=%s", ds.front.cmp, ds.front.fail, ds.front.depth_fail,
+                         "depth write=%d depth cmp=%u | vs=%s fs=%s", ds.front.cmp, ds.front.fail, ds.front.depth_fail,
                          ds.front.pass, ds.front.write_mask & 0xFFu, ds.back.cmp, ds.back.fail, ds.back.depth_fail,
                          ds.back.pass, ds.back.write_mask & 0xFFu, static_cast<unsigned>(r.cull), depth_write ? 1 : 0,
+                         ds.depth_cmp & 7u,
                          enc->active_pso ? trace_fn_tag(enc->active_pso->vertex_fn).c_str() : "-",
                          enc->active_pso ? trace_fn_tag(enc->active_pso->fragment_fn).c_str() : "-");
             }
@@ -668,6 +700,9 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
     const uint64_t off = g_off_passes.exchange(0, std::memory_order_relaxed);
     const uint64_t fix = g_fixable_passes.exchange(0, std::memory_order_relaxed);
     const uint64_t mixed = g_mixed_mask_passes.exchange(0, std::memory_order_relaxed);
+    const uint64_t wbits = g_write_bits.exchange(0, std::memory_order_relaxed);
+    const uint64_t rbits = g_read_bits.exchange(0, std::memory_order_relaxed);
+    const uint64_t rdraws = g_read_draws.exchange(0, std::memory_order_relaxed);
     const double secs = static_cast<double>(now_ns - s_last_ns) / 1e9;
     s_last_ns = now_ns;
     s_last_frames = present_count;
@@ -675,11 +710,13 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
     MLR_LOGI(kTag, "LRZ stencil %.1fs, G-buffer draws per game frame: no depth write %.0f, depth write without "
              "stencil tag %.0f, tag on both faces %.0f, tag on the front face only with back faces culled %.0f, other "
              "depth-dependent stencil %.0f | G-buffer passes %llu: %llu with stencil tags, %llu of them lose LRZ "
-             "writes (%llu would keep them with the front tag copied to the culled face, %llu mix write masks)",
+             "writes (%llu would keep them with the front tag copied to the culled face, %llu mix write masks) | "
+             "stencil bits written 0x%02llx read 0x%02llx (%llu reading draws)",
              secs, c[0] / frames, c[1] / frames, c[2] / frames, c[3] / frames, c[4] / frames,
              static_cast<unsigned long long>(passes), static_cast<unsigned long long>(tag),
              static_cast<unsigned long long>(off), static_cast<unsigned long long>(fix),
-             static_cast<unsigned long long>(mixed));
+             static_cast<unsigned long long>(mixed), static_cast<unsigned long long>(wbits),
+             static_cast<unsigned long long>(rbits), static_cast<unsigned long long>(rdraws));
 }
 }  // namespace lrz_stats
 
@@ -795,3 +832,152 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
              sub64_grp / frames, sub64_thr / frames / 1e3, by_size.c_str());
 }
 }  // namespace cs_tg_stats
+
+// Draw series statistics (MACHLATOR_DRAW_SERIES=1): how many draws of a frame come in runs of
+// consecutive same-PSO draws inside one encoder — the raw material for batching them into multi-draw-indirect calls.
+// A series is per encoder (sub-encoders of a parallel pass record apart and never share one), continues while the PSO
+// and the class (direct / indirect) stay the same, and closes at the pass end. For every consecutive pair inside a
+// series it is also counted whether the vertex-buffer bindings match, whether the index buffer does (indexed draws),
+// and how many 8-byte words of the push-constants block differ (the expectation: only the vs/fs args addresses).
+// Upper bound only: barriers and state changes mid-run are not tracked. One log line per bucket every 10 s.
+namespace series_stats {
+constexpr int kBuckets = 6;  // pass_kind (0 other, 1 G-buffer, 2 depth-only) x class (direct, indirect)
+constexpr int kLenBins = 6;  // series length 1, 2, 3-4, 5-9, 10-29, 30+
+std::atomic<uint64_t> g_len[kBuckets][kLenBins]{};
+std::atomic<uint64_t> g_series[kBuckets]{}, g_draws[kBuckets]{};
+std::atomic<uint64_t> g_pairs[kBuckets]{}, g_vb_same[kBuckets]{};
+std::atomic<uint64_t> g_ib_same[kBuckets]{}, g_ib_na[kBuckets]{}, g_ib_diff[kBuckets]{};
+std::atomic<uint64_t> g_pc_diff[kBuckets][4]{};  // differing 8-byte words: 0, 1-2, 3-5, 6+
+std::atomic<uint64_t> g_vb_slot_diff[kBuckets][32]{};  // per-slot entropy inside series (v2 diagnostics)
+
+inline bool enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_DRAW_SERIES");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+inline int bucket_of(const MlrMTLRenderCommandEncoder* enc, uint8_t cls) {
+    const MlrMTLRenderCommandEncoder* pk = enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
+    const int k = pk->pass_kind < 3 ? pk->pass_kind : 0;
+    return k * 2 + (cls == 2 ? 1 : 0);
+}
+inline int len_bin(uint32_t len) {
+    if (len == 1) return 0;
+    if (len == 2) return 1;
+    if (len <= 4) return 2;
+    if (len <= 9) return 3;
+    if (len <= 29) return 4;
+    return 5;
+}
+// Closes the encoder's open series into the histograms (no-op when there is none). At the pass end and when a draw
+// breaks the run.
+inline void close(MlrMTLRenderCommandEncoder* enc) {
+    if (enc->ser_len == 0) return;
+    const int b = bucket_of(enc, enc->ser_cls);
+    g_len[b][len_bin(enc->ser_len)].fetch_add(1, std::memory_order_relaxed);
+    g_series[b].fetch_add(1, std::memory_order_relaxed);
+    g_draws[b].fetch_add(enc->ser_len, std::memory_order_relaxed);
+    enc->ser_len = 0;
+    enc->ser_pso = nullptr;
+    enc->ser_cls = 0;
+}
+// After a recorded draw, next to the prof_draws increment. cls 1 direct, 2 indirect; ib_id 0 = no index buffer.
+inline void count_draw(MlrMTLRenderCommandEncoder* enc, uint8_t cls, const PushConstantsData& pc, uint64_t ib_id) {
+    if (!enabled()) return;
+    static_assert(sizeof(PushConstantsData) <= sizeof(enc->ser_pc), "ser_pc must hold a PushConstantsData copy");
+    const void* pso = enc->active_pso;
+    if (!pso) return;
+    // v2: slots 0..7 travel inside the push constants (their per-draw entropy is already measured as pc diff);
+    // the rebind question of a series is decided by the table slots 8..31 alone.
+    uint64_t vbh = 0xCBF29CE484222325ull;
+    for (int i = 8; i < 32; ++i) {
+        vbh ^= enc->vs_buf_base[i];
+        vbh *= 0x100000001B3ull;
+    }
+    uint32_t slot_diff = 0;
+    for (int i = 0; i < 32; ++i) slot_diff |= enc->vs_buf_base[i] != enc->ser_vb[i] ? (1u << (i & 31)) : 0;
+    if (enc->ser_pso == pso && enc->ser_cls == cls) {
+        ++enc->ser_len;
+        const int b = bucket_of(enc, cls);
+        g_pairs[b].fetch_add(1, std::memory_order_relaxed);
+        if (vbh == enc->ser_vb_hash) g_vb_same[b].fetch_add(1, std::memory_order_relaxed);
+        for (int i = 0; i < 32; ++i) {
+            if (slot_diff & (1u << i)) g_vb_slot_diff[b][i].fetch_add(1, std::memory_order_relaxed);
+        }
+        if (ib_id == 0 && enc->ser_ib == 0) {
+            g_ib_na[b].fetch_add(1, std::memory_order_relaxed);
+        } else if (ib_id == enc->ser_ib) {
+            g_ib_same[b].fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_ib_diff[b].fetch_add(1, std::memory_order_relaxed);
+        }
+        const uint64_t* nw = reinterpret_cast<const uint64_t*>(&pc);
+        constexpr size_t words = sizeof(PushConstantsData) / 8;
+        uint32_t diff = 0;
+        for (size_t i = 0; i < words; ++i) diff += nw[i] != enc->ser_pc[i] ? 1 : 0;
+        g_pc_diff[b][diff == 0 ? 0 : diff <= 2 ? 1 : diff <= 5 ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+    } else {
+        close(enc);
+        enc->ser_pso = pso;
+        enc->ser_cls = cls;
+        enc->ser_len = 1;
+    }
+    for (int i = 0; i < 32; ++i) enc->ser_vb[i] = enc->vs_buf_base[i];
+    enc->ser_vb_hash = vbh;
+    enc->ser_ib = ib_id;
+    std::memcpy(enc->ser_pc, &pc, sizeof(PushConstantsData));
+}
+void maybe_log(int64_t now_ns, uint64_t present_count) {
+    if (!enabled()) return;
+    static int64_t s_last_ns = 0;
+    static uint64_t s_last_frames = 0;
+    if (s_last_ns == 0) {
+        s_last_ns = now_ns;
+        s_last_frames = present_count;
+        return;
+    }
+    if (now_ns - s_last_ns < 10'000'000'000LL) return;
+    const double frames = static_cast<double>(std::max<uint64_t>(1, present_count - s_last_frames));
+    const double secs = static_cast<double>(now_ns - s_last_ns) / 1e9;
+    s_last_ns = now_ns;
+    s_last_frames = present_count;
+    constexpr const char* kName[kBuckets] = {"other dir", "other ind", "GBUF dir", "GBUF ind",
+                                             "depth dir", "depth ind"};
+    for (int b = 0; b < kBuckets; ++b) {
+        uint64_t lens[kLenBins];
+        for (int k = 0; k < kLenBins; ++k) lens[k] = g_len[b][k].exchange(0, std::memory_order_relaxed);
+        const uint64_t series = g_series[b].exchange(0, std::memory_order_relaxed);
+        const uint64_t draws = g_draws[b].exchange(0, std::memory_order_relaxed);
+        const uint64_t pairs = g_pairs[b].exchange(0, std::memory_order_relaxed);
+        const uint64_t vb = g_vb_same[b].exchange(0, std::memory_order_relaxed);
+        const uint64_t ibs = g_ib_same[b].exchange(0, std::memory_order_relaxed);
+        const uint64_t ibna = g_ib_na[b].exchange(0, std::memory_order_relaxed);
+        const uint64_t ibd = g_ib_diff[b].exchange(0, std::memory_order_relaxed);
+        uint64_t pc[4];
+        for (int k = 0; k < 4; ++k) pc[k] = g_pc_diff[b][k].exchange(0, std::memory_order_relaxed);
+        char slots[128] = {};
+        {
+            int n = 0;
+            for (int i = 0; i < 32 && n < 100; ++i) {
+                const uint64_t d = g_vb_slot_diff[b][i].exchange(0, std::memory_order_relaxed);
+                if (d) n += snprintf(slots + n, sizeof(slots) - n, " s%d=%.1f", i, static_cast<double>(d) / frames);
+            }
+        }
+        if (series == 0) continue;
+        uint64_t in_runs = 0;  // draws inside series of length >= 2
+        for (int k = 1; k < kLenBins; ++k) {
+            const uint64_t lo = k == 1 ? 2 : k == 2 ? 3 : k == 3 ? 5 : k == 4 ? 10 : 30;
+            in_runs += lens[k] * lo;  // a floor: the bin's shortest length
+        }
+        MLR_LOGI(kTag, "DrawSeries %s %.1fs, per frame: %.0f draws in %.1f series, len 1/2/3-4/5-9/10-29/30+ = "
+                 "%.1f/%.1f/%.1f/%.1f/%.1f/%.1f series, >=2-draw series cover >= %.0f%% of draws | pairs %.0f/frame: "
+                 "vb8+ same %.0f%%, ib base same/diff/na %.0f/%.0f/%.0f, pc words differ 0/1-2/3-5/6+ = %.0f/%.0f/%.0f/%.0f |%s",
+                 kName[b], secs, draws / frames, series / frames, lens[0] / frames, lens[1] / frames, lens[2] / frames,
+                 lens[3] / frames, lens[4] / frames, lens[5] / frames,
+                 draws ? 100.0 * static_cast<double>(in_runs) / static_cast<double>(draws) : 0.0, pairs / frames,
+                 pairs ? 100.0 * static_cast<double>(vb) / static_cast<double>(pairs) : 0.0, ibs / frames,
+                 ibd / frames, ibna / frames, pc[0] / frames, pc[1] / frames, pc[2] / frames, pc[3] / frames, slots);
+    }
+}
+}  // namespace series_stats

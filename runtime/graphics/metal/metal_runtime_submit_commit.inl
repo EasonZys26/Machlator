@@ -12,7 +12,15 @@ void cb_present_drawable(MlrMTLCommandBuffer* cb, objc::SEL, MlrCAMetalDrawable*
     }
     if (!cb || !drw) return;
     note_other_work(cb);
-    objc::autorelease_frame_presented();  // this thread's frame pool (if an engine module switched them on) is renewed
+    if (!early_present::t_submitting) {
+        if (!early_present::claim(drw, early_present::kGame)) {
+            early_present::confirm(drw);
+            early_present::refuse("presentDrawable: for a drawable already presented");
+            return;
+        }
+        // (Not for an early present: the game is still inside its own -commit on this thread.)
+        objc::autorelease_frame_presented();  // this thread's frame pool (if an engine module switched them on) is renewed
+    }
     ExclusiveRec lock(g_vk_cmd_mtx, kExPresentDrawable);  // the drawable's acquire semaphore and swapchain image state
     if (MlrCAMetalDrawable* old = cb->pending_present; old && old != drw) {
         // One present per command buffer: the earlier drawable is not shown, its image returns when it is released. The
@@ -58,6 +66,7 @@ struct PendingPresent {
     uint32_t image_index = 0;
     uint64_t swap_gen = 0;
     VkSemaphore wait_sem = VK_NULL_HANDLE;  // render_done_sem: destroyed only after the present call (see below)
+    bool early = false;  // early_present: committed on the game's own thread, which must not wait here
     uint64_t submit_seq = 0;
     // Frame generation: swapchain images with the generated frames, presented before the frame itself.
     uint32_t gen_count = 0;
@@ -133,6 +142,18 @@ double g_starve_sum_ms MLR_GUARDED_BY(g_mtx) = 0.0;
 // How long the committing thread of an ordinary present should sleep before the game starts its next frame.
 // `prev_present_seq`: the submission of the frame before (already finished on the GPU when this is called).
 int64_t frame_start_delay(uint64_t prev_present_seq) {
+    // Test automation (machlator_env.txt): MACHLATOR_LOW_LATENCY=0/1 wins over the player's choice; read late on
+    // purpose (the first frame is long after the startup env files), so the file always applies.
+    static const bool s_env_once = [] {
+        if (const char* e = std::getenv("MACHLATOR_LOW_LATENCY")) {
+            if (*e == '0' || *e == '1') {
+                g_on.store(*e == '1', std::memory_order_relaxed);
+                MLR_LOGI("MLR_MTL", "Low latency: %s forced by MACHLATOR_LOW_LATENCY", *e == '1' ? "on" : "off");
+            }
+        }
+        return true;
+    }();
+    (void)s_env_once;
     if (!g_on.load(std::memory_order_relaxed)) return 0;
     const int64_t now = mono_now_ns();
     int64_t first = 0;
@@ -276,6 +297,26 @@ void cb_commit_now(MlrMTLCommandBuffer* cb) {
         reap_released_resources();
     }
     if (pp.active) present_after_commit(pp);
+    if (cb->wrote_drawable) early_present::submitted(cb);
+}
+
+// `cb` wrote a drawable and is submitted: its present goes in right behind it (see early_present). No lock held.
+void early_present::submitted(MlrMTLCommandBuffer* cb) {
+    MlrCAMetalDrawable* d = std::exchange(cb->wrote_drawable, nullptr);
+    d->writers.fetch_add(1, std::memory_order_relaxed);
+    if (g_on.load(std::memory_order_relaxed) && !cb->presents && d->composite && !d->shown && !framegen::wanted() &&
+        !fsr_present_on() && d->presenter.load(std::memory_order_acquire) == kNobody) {
+        static MlrMTLCommandQueue* const s_queue = static_cast<MlrMTLCommandQueue*>(dev_new_command_queue(nullptr, nullptr));
+        objc::AutoreleasePoolScope pool;
+        auto* p = static_cast<MlrMTLCommandBuffer*>(queue_command_buffer(s_queue, nullptr));
+        if (p && claim(d, kEarly)) {  // otherwise the game's own -present shows it
+            t_submitting = true;
+            cb_present_drawable(p, nullptr, d);
+            t_submitting = false;
+            cb_commit(p, nullptr);
+        }
+    }
+    objc::release_object(d);
 }
 
 // Submission number and the bookkeeping that must follow submission order (first part of the g_submit_mtx section).
@@ -436,6 +477,9 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
 // The rest of the g_submit_mtx section of a commit whose recording has ended (vkEndCommandBuffer done).
 void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::Frame& fg_frame)
     MLR_REQUIRES(g_submit_mtx) {
+    // Sparse placement binds queued since the last commit go first (batched: one vkQueueBindSparse a frame), before
+    // the init batch's zero fills and uploads and the command buffers below — any of them may touch memory they bind.
+    if (g_vk) g_vk->flush_sparse_binds();
     {
         std::lock_guard init_lock(g_init_mtx);
         flush_init_locked(cb->submit_seq);  // texture init/uploads recorded since the last commit go first in queue order
@@ -602,6 +646,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         pp.swap_gen = cb->pending_present->swap_gen;
         pp.wait_sem = cb->render_done_sem;
         pp.submit_seq = cb->submit_seq;
+        pp.early = early_present::is_early(cb->pending_present);
         pp.skip_in_flight_wait = cb->skip_in_flight_wait;
         {
             // The command buffer still keeps its events alive here (CbSyncInfo::keep, until it completed); the gate
@@ -1092,7 +1137,9 @@ void thread_main() {
             present_gate::hold(it.gate);  // the game's own pacing (FSR 3 frame generation): see PresentGate
             const int64_t at = mono_now_ns();
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
-            plain_present_stats::note(it.commit_ns, gpu_done - it.commit_ns, !gpu_ok, at, mono_now_ns() - at);
+            const int64_t returned = mono_now_ns();
+            plain_present_stats::note(it.commit_ns, gpu_done - it.commit_ns, !gpu_ok, at, returned - at);
+            stage0::submit_trace::present(it.submit_seq, it.commit_ns, gpu_done, at, returned);
         } else {
             // The generated frame (between the previous and the current real frame) comes first and the real one after
             // it; both go out in that order. (0.1.162-0.1.234 the extrapolation mode reordered the pair here and showed
@@ -1222,7 +1269,9 @@ void present_after_commit(const PendingPresent& pp) {
         ok = true;  // the result comes later, on the pacer thread
         if (pp.own_fg) own_pace::game_frame(commit_ns, 2);  // no frame wanted this time: the period goes on
         const uint64_t prev = in_flight::push(pp.submit_seq, 1);
-        if (!pp.skip_in_flight_wait || pp.own_fg) {  // own_pace takes this wait out of what the game needs
+        // An early present is committed on the game's own submitting thread, which never waited here before (the present
+        // worker did): the game keeps its own frame sync.
+        if (!pp.early && (!pp.skip_in_flight_wait || pp.own_fg)) {  // own_pace takes this wait out of what the game needs
             const int64_t gpu_wait = in_flight::wait(prev);
             plain_present_stats::note_wait(gpu_wait);
             if (pp.own_fg) own_pace::note_gpu_wait(gpu_wait);
@@ -1322,6 +1371,7 @@ void present_after_commit(const PendingPresent& pp) {
         geo_stats::maybe_log(now_ns, fnum);
         lrz_stats::maybe_log(now_ns, fnum);
         cs_tg_stats::maybe_log(now_ns, fnum);
+        series_stats::maybe_log(now_ns, fnum);
         if (!ok || fnum <= 5 || (fnum % 120) == 0) {
             MLR_LOGI(kTag, "Present frame #%llu (idx=%u, ok=%d, fps=%.1f, total_draws=%llu, swap_draws=%llu)",
                      static_cast<unsigned long long>(fnum),

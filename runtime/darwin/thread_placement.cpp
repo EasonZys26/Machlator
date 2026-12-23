@@ -38,6 +38,20 @@ constexpr int kScanEveryTicks = 5;       // the thread list: the game starts and
 constexpr uint64_t kPlayingFrames = 5;   // frames in a second that mean "the game is running", not loading
 constexpr float kHotHeadroom = 0.95f;    // 1.0 = the phone throttles
 constexpr float kHotLimited = 0.90f;     // under a frame limit: from where the thermal guard sets one
+// Raised for a GPU that waits for the CPU. The forecast is the skin's (1.0 = 50 C on the Odin 3), not the chip's: at
+// 1.0-1.2 its GPU still ran at the full 1100 MHz in 23 of 27 busy windows (2026-12-22).
+constexpr float kHotStarved = 1.25f;
+constexpr float kHotHold = 1.40f;  // MACHLATOR_CLOCK_STARVED=2: the chip was at 87 C at most in walks up to 1.32
+// MACHLATOR_CLOCK_STARVED=1 lets a waiting GPU raise the clock (Cronos, limit 40: worst second 38/38 with it, 36/31 without).
+// 2 = without a trial (BoostInput::hold).
+int starved_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("MACHLATOR_CLOCK_STARVED");
+        return v && (v[0] == '1' || v[0] == '2') ? v[0] - '0' : 0;
+    }();
+    return mode;
+}
+bool starved_on() { return starved_mode() != 0; }
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_running{false};  // mlr-place runs
@@ -47,6 +61,7 @@ std::atomic<int64_t> g_tick_ns{16'666'667};
 
 // Written by the frame path, read once a second.
 std::atomic<uint64_t> g_frames{0}, g_gpu_total_ns{0};
+std::atomic<uint64_t> g_starved_ns{0};  // written by the completion thread
 std::atomic<int64_t> g_last_present_ns{0}, g_paced_ns{0};
 std::atomic<int> g_present_tid{0};
 constexpr int kCommitSlots = 16;
@@ -344,7 +359,12 @@ private:
             c.tid.compare_exchange_strong(tid, 0, std::memory_order_release);
         }
 
-        std::vector<Role> roles = assign_roles(threads);
+        // EXPERIMENT (MACHLATOR_FREE_WORKERS=1): Unreal 5's "Background Worker" threads on every core.
+        static const bool s_free_workers = [] {
+            const char* v = std::getenv("MACHLATOR_FREE_WORKERS");
+            return v && v[0] == '1';
+        }();
+        std::vector<Role> roles = assign_roles(threads, s_free_workers);
         int busy_frame = 0;
         for (size_t i = 0; i < threads.size(); ++i) {
             const double least = threads[i].before == Role::kFrame ? kFrameStayShare : kFrameShare;
@@ -354,6 +374,20 @@ private:
         const Masks masks = playing_ ? pick_masks(core_classes(), allowed, busy_frame) : Masks{masks_.frame & allowed};
         remember(masks);
         const CoreMask compile = playing_ ? game_compile_cores(core_classes(), allowed, masks.frame, heat_.sparing) : 0;
+        // EXPERIMENT (MACHLATOR_PLACE_WORKERS=1): Unreal's two foreground workers, the busiest threads of its frame, on
+        // the two cores of the fastest class. Only when that class has room for all of them.
+        static const bool s_workers_on = [] {
+            const char* v = std::getenv("MACHLATOR_PLACE_WORKERS");
+            return v && v[0] == '1';
+        }();
+        CoreMask workers = 0;
+        if (s_workers_on && playing_ && masks.frame == 0 && core_classes().size() >= 2) {
+            const CoreMask fastest = core_classes().back().cores & allowed;
+            int n = 0;
+            for (const ThreadInfo& t : threads) n += t.name.rfind("Foreground Work", 0) == 0;
+            if (n > 0 && n <= core_count(fastest)) workers = fastest;
+        }
+        if (workers != 0 && !ours(workers)) masks_seen_.push_back(workers);
         // New frame threads are named to the others before they are bound: what they create from now on resets itself.
         int n = 0;
         for (size_t i = 0; i < threads.size(); ++i) {
@@ -372,6 +406,7 @@ private:
                             : role == Role::kHelper     ? masks.helper
                             : role == Role::kBackground ? (t.compiles ? compile : masks.background)
                                                         : 0;
+            if (workers != 0 && role == Role::kFree && t.name.rfind("Foreground Work", 0) == 0) want = workers;
             if (want == 0) want = allowed;
             const CoreMask cur = get_cores(t.tid);
             // A mask that is neither the process's nor one of ours is a choice of someone else (the shader compile
@@ -480,6 +515,9 @@ private:
         const bool first = judged_present_ns_ == 0;
         judged_present_ns_ = last_present;
         judged_gpu_ns_ = gpu_total;
+        const uint64_t starved_total = g_starved_ns.load(std::memory_order_relaxed);
+        const uint64_t starved = starved_total - judged_starved_ns_;
+        judged_starved_ns_ = starved_total;
         double cpu = 0.0;
         std::string busiest;
         for (auto& slot : g_frame_tids) {
@@ -501,7 +539,10 @@ private:
         in.cpu_ms = cpu / n;
         const auto headroom = g_headroom.load(std::memory_order_relaxed);
         const float heat = headroom ? headroom() : NAN;
-        in.hot = !std::isnan(heat) && heat >= (paced > 0 ? kHotLimited : kHotHeadroom);
+        if (starved_on()) in.starved_ms = static_cast<double>(starved) / n;
+        in.hold = starved_mode() == 2;
+        const bool for_gpu = boost_.starving() || (!boost_.active() && in.starved_ms >= BoostController::kStarved);
+        in.hot = !std::isnan(heat) && heat >= (for_gpu ? (starved_mode() == 2 ? kHotHold : kHotStarved) : paced > 0 ? kHotLimited : kHotHeadroom);
         const BoostController::Event e = boost_.tick(in);
         g_target_ns.store(target, std::memory_order_relaxed);
         apply_floor();
@@ -519,6 +560,7 @@ private:
                            : e == Event::kLowered ? "the game keeps its rate, one step down"
                            : e == Event::kRaised  ? "missed frames again, full clock"
                            : e == Event::kHot     ? "off, the phone is hot"
+                           : e == Event::kStarved ? "raised, the GPU waits for the CPU"
                            : e == Event::kNewTarget ? "off, the frame limit changed"
                                                   : "off, not needed";
         char more[96] = "";
@@ -527,9 +569,9 @@ private:
                           boost_.after_ms());
         }
         MLR_LOGI(kTag, "Frame clock: %s%s | level %d of %d%s | this second: a frame every %.1f ms, target %.1f ms, GPU "
-                 "%.1f ms, busiest frame thread %.1f ms of CPU, thermal headroom %.2f (line #%u)", what, more,
+                 "%.1f ms and %.1f ms idle waiting for the CPU, busiest frame thread %.1f ms of CPU, thermal headroom %.2f (line #%u)", what, more,
                  boost_.level(), BoostController::kFull, clamp_ == 0 ? "" : ", through ADPF only", in.period_ms,
-                 in.target_ms, in.gpu_ms, in.cpu_ms, static_cast<double>(heat), boost_logs_);
+                 in.target_ms, in.gpu_ms, in.starved_ms, in.cpu_ms, static_cast<double>(heat), boost_logs_);
     }
 
     // The controller's level on the frame threads that do not have it yet.
@@ -578,6 +620,7 @@ private:
     uint32_t compiler_logs_ = 0;
     int64_t judged_present_ns_ = 0;
     uint64_t judged_gpu_ns_ = 0;
+    uint64_t judged_starved_ns_ = 0;
 };
 
 }  // namespace
@@ -666,6 +709,8 @@ void note_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_peri
     g_last_present_ns.store(now_ns, std::memory_order_relaxed);
     g_frames.fetch_add(1, std::memory_order_relaxed);
 }
+
+void note_gpu_starved(int64_t ns) noexcept { g_starved_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed); }
 
 void cores_changed() noexcept {
     if (!g_running.load(std::memory_order_acquire)) return;

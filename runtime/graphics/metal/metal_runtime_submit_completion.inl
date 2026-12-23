@@ -332,6 +332,7 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     cb_swapchain_use_ends(cb);  // never committed: surface_lost() does not wait for it (g_swap_direct_open)
     g_open_cbs.close(cb->open);
     if (cb->bg3) bg3fx::drop(cb);
+    if (MlrCAMetalDrawable* d = std::exchange(cb->wrote_drawable, nullptr)) objc::release_object(d);  // never committed
     enqueue_order::forget(cb);
     host_read_drop(cb);  // before the keeps below go: never committed, its copies for the CPU never happen
     vis_check_on_complete(cb, false);  // uncommitted: the slots were never written
@@ -366,6 +367,7 @@ void drawable_dtor(objc::ObjcObject* o) {
         // never handed to a command buffer. presentDrawable: retains the drawable, so acquire_taken is final here. (A
         // direct swapchain drawable shares the semaphore with its texture wrapper, which owns it.)
         auto* drw = static_cast<MlrCAMetalDrawable*>(o);
+        early_present::forget(drw);
         if (!drw->shown && g_vk && g_vk->device() != VK_NULL_HANDLE &&
             drw->swap_gen == g_swapchain_gen.load(std::memory_order_relaxed)) {
             // Never presented: its swapchain image goes to the next -nextDrawable, with the semaphore if no command
@@ -922,6 +924,7 @@ void wait_for(uint64_t ticket, uint64_t seq) {
 }  // namespace scheduled_dispatch
 
 void completion_thread_main() {
+    early_present::t_completion_thread = true;
     // Its own name: it inherited its creator's (possibly "GameThread", which ADPF's scan counts as a game thread).
     pthread_setname_np(pthread_self(), "mlr-mtl-done");
     t_completion_thread = true;

@@ -1,5 +1,6 @@
 #include "darwin_abi.hpp"
 #include "sd_reads.hpp"
+#include "io_warm.hpp"
 
 #include <dirent.h>
 #include <errno.h>
@@ -23,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstdarg>
 #include <cstdio>
@@ -1108,6 +1110,7 @@ static int opened_game_file(int fd, const std::string& mapped, int oflag) {
     }
     journal_open(mapped.c_str());
     darwin_note_opened_fd(fd, mapped.c_str(), (oflag & 3) != 0);  // O_WRONLY / O_RDWR: a log of the game's?
+    io_warm_note_open(fd, mapped.c_str());
     return fd;
 }
 
@@ -1452,9 +1455,30 @@ void journal_failed_read(const char* call, int fd, ssize_t r, int host_errno, in
     journal_io(call, fd, host_errno, static_cast<long long>(off), static_cast<long long>(n), -1);
 }
 
+// Hitch attribution: how long the game's threads stand inside read/pread in all — the
+// syscall, the short-read completion, the sparse heap's page preparation and the vfs path. Monotonic counters, read
+// per frame by the runtime's "Late frame" log; mmap'ed file access does not pass here and shows as major faults there.
+std::atomic<uint64_t> g_io_read_ns{0}, g_io_read_calls{0}, g_io_read_bytes{0};
+inline int64_t io_stats_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline void io_stats_note(int64_t t0, ssize_t r) {
+    g_io_read_ns.fetch_add(static_cast<uint64_t>(io_stats_now_ns() - t0), std::memory_order_relaxed);
+    g_io_read_calls.fetch_add(1, std::memory_order_relaxed);
+    if (r > 0) g_io_read_bytes.fetch_add(static_cast<uint64_t>(r), std::memory_order_relaxed);
+}
+
+void io_read_stats(uint64_t& ns, uint64_t& calls, uint64_t& bytes) {
+    ns = g_io_read_ns.load(std::memory_order_relaxed);
+    calls = g_io_read_calls.load(std::memory_order_relaxed);
+    bytes = g_io_read_bytes.load(std::memory_order_relaxed);
+}
+
 extern "C" ssize_t darwin_read(int fd, void* buf, size_t n) {
     const void* caller = __builtin_return_address(0);
     if (!guest_fd_io_begin(fd, "read", caller)) return -1;
+    const int64_t io_t0 = io_stats_now_ns();
     const FileTimer timer(/*open=*/false);
     machlator::core::prepare_memory(buf, n);  // a sparse heap's memory gets its pages before the kernel writes there
     ssize_t r = 0;
@@ -1468,6 +1492,8 @@ extern "C" ssize_t darwin_read(int fd, void* buf, size_t n) {
         sync_darwin_errno_from_host();
     }
     guest_fd_note_io("read", fd, r, host_errno, caller);
+    io_stats_note(io_t0, r);
+    if (r > 0) io_warm_note_read(fd, static_cast<size_t>(r));
     return r;
 }
 
@@ -1491,6 +1517,7 @@ extern "C" ssize_t darwin_write(int fd, const void* buf, size_t n) {
 extern "C" ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off) {
     const void* caller = __builtin_return_address(0);
     if (!guest_fd_io_begin(fd, "pread", caller)) return -1;
+    const int64_t io_t0 = io_stats_now_ns();
     const FileTimer timer(/*open=*/false);
     machlator::core::prepare_memory(buf, n);
     ssize_t r = 0;
@@ -1506,6 +1533,8 @@ extern "C" ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off) {
         sync_darwin_errno_from_host();
     }
     guest_fd_note_io("pread", fd, r, host_errno, caller);
+    io_stats_note(io_t0, r);
+    if (r > 0) io_warm_note_pread(fd, off, static_cast<size_t>(r));
     return r;
 }
 
@@ -2306,6 +2335,7 @@ extern "C" int darwin_close(int fd) {
         if (g_socket_waits[fd].load(std::memory_order_acquire) > 0) ::shutdown(fd, SHUT_RDWR);
         kqueue_note_close(fd);
         darwin_note_fd_closed(fd);  // a log of the game's: its last line copied, the number forgotten
+        io_warm_note_close(fd);
         // I/O of another thread in flight on it: the last one releases the number (guest_fd_io_end). New I/O on it is
         // refused from here on (the state is kFdClosed).
         uint16_t inflight = 0;

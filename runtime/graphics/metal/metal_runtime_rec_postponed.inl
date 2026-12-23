@@ -32,6 +32,8 @@ struct DrawState {
     UboSlot vs_ubo[kPcInlineBufs], fs_ubo[kPcInlineBufs];
     VkBuffer vb_buf[32];
     VkDeviceSize vb_off[32];
+    uint64_t vb_addr[32];
+    VkDeviceSize vb_end[32];
     uint64_t vb_stride[32];
 
     explicit DrawState(const MlrMTLRenderCommandEncoder& e) : pso(e.active_pso), raster(e.raster), vp(e.cur_vp), sc(e.cur_sc) {
@@ -39,6 +41,8 @@ struct DrawState {
         std::copy(std::begin(e.fs_ubo), std::end(e.fs_ubo), fs_ubo);
         std::copy(std::begin(e.vb_buf), std::end(e.vb_buf), vb_buf);
         std::copy(std::begin(e.vb_off), std::end(e.vb_off), vb_off);
+        std::copy(std::begin(e.vb_addr), std::end(e.vb_addr), vb_addr);
+        std::copy(std::begin(e.vb_end), std::end(e.vb_end), vb_end);
         std::copy(std::begin(e.vb_stride), std::end(e.vb_stride), vb_stride);
     }
     // Back into the encoder; the next draw sends what differs from the command buffer's state.
@@ -53,6 +57,8 @@ struct DrawState {
         std::copy(std::begin(fs_ubo), std::end(fs_ubo), e.fs_ubo);
         std::copy(std::begin(vb_buf), std::end(vb_buf), e.vb_buf);
         std::copy(std::begin(vb_off), std::end(vb_off), e.vb_off);
+        std::copy(std::begin(vb_addr), std::end(vb_addr), e.vb_addr);
+        std::copy(std::begin(vb_end), std::end(vb_end), e.vb_end);
         std::copy(std::begin(vb_stride), std::end(vb_stride), e.vb_stride);
     }
 };
@@ -160,7 +166,7 @@ void record_postponed(MlrMTLRenderCommandEncoder* enc) {
 uint64_t order_of_draw(const MlrMTLRenderCommandEncoder* enc, const DrawCall& c) {
     const MlrMTLRenderPipelineState* pso = enc->active_pso;
     if (c.kind == DrawCall::kPatches || c.prim < 3 || !pso || pso->fetch || pso->tess || !pso->rasterization_enabled ||
-        enc->vis_active != 0 || !vk_format_has_depth(enc->active_sig.ds)) {
+        enc->vis_active != 0 || enc->vis_enabled != 0 || !vk_format_has_depth(enc->active_sig.ds)) {
         return 0;
     }
     uint32_t colours = 0;  // what it writes: four bits per attachment

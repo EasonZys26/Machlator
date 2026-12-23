@@ -58,6 +58,271 @@ struct AliasRange {
     Desc desc;
 };
 
+// Standing reserve of big heap backing blocks (MACHLATOR_HEAP_RESERVE, opt-in per game: 2026-12-20 two standing
+// 1 GiB blocks at MemAvailable 360-500 MiB pushed Assassin's Creed Shadows toward the low memory killer, so the
+// default stays off for games nobody measured; 2026-12-21, Cronos on the 16 GiB Odin 3: worst-case MemAvailable
+// 4051 MiB over a full session, two standing blocks are affordable there and the floor shedding below drops them
+// long before the killer). Remaining known holes: the detached worker has no stop/join before teardown (a crash
+// in a dying process at worst) and trim cannot cancel an allocation already in flight (260 ms at most). On this
+// driver vkAllocateMemory
+// costs ~0.1-0.5 ms per MiB, so the ~1 GiB backing block of a placement heap freezes the game thread that places the
+// heap's first resource for 0.1-0.5 s (log of 2026-12-20: 122-447 ms per 1025 MiB block, every zone transition). The
+// heap is created only 10-30 ms before that, so preallocating at heap creation cannot help either. What does: a
+// detached worker keeps one ready block per (size, memory type) the game actually uses - the first heap of a run pays
+// the cost (on the loading screen), every later one takes a ready block instantly and the worker quietly makes the
+// next. Memory cost: up to MACHLATOR_HEAP_RESERVE_MAX (default 1) blocks standing; they are freed on onTrimMemory and
+// whenever MemAvailable drops under MACHLATOR_HEAP_RESERVE_FLOOR_MIB (default 2048), and only made while a block still
+// leaves that much free.
+// Blocks of dead heaps are NOT adopted into the reserve: their GPU work may still be in flight, only a fresh
+// allocation is provably unused.
+namespace heap_reserve {
+constexpr VkDeviceSize kMinSize = 256ULL << 20;  // smaller blocks cost little enough not to be worth standing memory
+struct RBlock {
+    VkDeviceSize size = 0;
+    uint32_t type = 0;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+};
+std::mutex g_mtx;
+std::condition_variable g_cv;
+std::vector<RBlock> g_pool;                          // ready blocks, handed out on exact (size, type) match
+std::vector<std::pair<VkDeviceSize, uint32_t>> g_keys;  // keys worth holding, most recently used first
+bool g_dirty = false;                                // pool and keys differ: the worker should look
+
+bool on() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_HEAP_RESERVE");
+        return v && v[0] == '1';
+    }();
+    return s_on;
+}
+size_t max_blocks() {
+    static const size_t s_max = [] {
+        const char* v = std::getenv("MACHLATOR_HEAP_RESERVE_MAX");
+        const long n = v ? std::strtol(v, nullptr, 10) : 2;
+        return static_cast<size_t>(std::max<long>(0, std::min<long>(n, 8)));
+    }();
+    return s_max;
+}
+
+long floor_mib() {
+    static const long s_floor = [] {
+        const char* v = std::getenv("MACHLATOR_HEAP_RESERVE_FLOOR_MIB");
+        return v ? std::max(0L, std::strtol(v, nullptr, 10)) : 1536L;
+    }();
+    return s_floor;
+}
+// Below this the pressure is deadly, not tight: every standing block goes at once (the soft floor below drops
+// only one a cycle). 1024 is still far above what the low-memory killer acts on, with swap as the relief valve.
+long severe_mib() {
+    static const long s_severe = [] {
+        const char* v = std::getenv("MACHLATOR_HEAP_RESERVE_SEVERE_MIB");
+        return v ? std::max(0L, std::strtol(v, nullptr, 10)) : 1024L;
+    }();
+    return s_severe;
+}
+// Rebuild only when the memory after it would stay this far above the soft floor: without the margin the worker
+// sawtooths (build at floor+x, the build itself drops avail under the floor, shed, build again).
+long rebuild_margin_mib() {
+    static const long s_margin = [] {
+        const char* v = std::getenv("MACHLATOR_HEAP_RESERVE_REBUILD_MARGIN_MIB");
+        return v ? std::max(0L, std::strtol(v, nullptr, 10)) : 384L;
+    }();
+    return s_margin;
+}
+long mem_avail_mib() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[128];
+    long kb = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "MemAvailable: %ld", &kb) == 1) break;
+    }
+    std::fclose(f);
+    return kb < 0 ? -1 : kb >> 10;
+}
+
+void worker() {
+    for (;;) {
+        std::pair<VkDeviceSize, uint32_t> key{0, 0};
+        std::vector<RBlock> shed;
+        long avail = -1;
+        {
+            std::unique_lock lk(g_mtx);
+            g_cv.wait_for(lk, std::chrono::seconds(2), [] { return g_dirty; });
+            avail = mem_avail_mib();
+            if (avail >= 0 && avail < severe_mib()) {
+                shed = std::move(g_pool);  // deadly pressure: a standing block is what the killer counts
+                g_pool.clear();
+            } else if (avail >= 0 && avail < floor_mib() && !g_pool.empty()) {
+                // Tight but not deadly: one block a cycle, the least recently used key first. Shedding everything
+                // at once proved worse than the pressure itself - Cronos 2026-12-21: both blocks went at avail
+                // 2023 (25 under the floor), the game asked for one of them 30 s later and paid 725 ms of
+                // synchronous allocation under reclaim for what had been standing ready.
+                for (const auto& k : g_keys) {  // front = least recently used
+                    bool found = false;
+                    for (size_t i = 0; i < g_pool.size(); ++i) {
+                        if (g_pool[i].size == k.first && g_pool[i].type == k.second) {
+                            shed.push_back(g_pool[i]);
+                            g_pool.erase(g_pool.begin() + static_cast<std::ptrdiff_t>(i));
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+                if (shed.empty()) {  // no key-listed block (keys dropped meanwhile): any one goes
+                    shed.push_back(g_pool.back());
+                    g_pool.pop_back();
+                }
+            }
+        }
+        for (const RBlock& b : shed) g_vk->free_block(b.mem, b.size, false);
+        if (!shed.empty()) {
+            MLR_LOGI(kTag, "Heap reserve: freed %zu standing blocks, MemAvailable %ld MiB under the %ld MiB floor",
+                     shed.size(), avail, floor_mib());
+        }
+        {
+            std::unique_lock lk(g_mtx);
+            if (!g_dirty) continue;
+            for (auto it = g_keys.rbegin(); it != g_keys.rend(); ++it) {  // most recently used first
+                bool have = false;
+                for (const RBlock& b : g_pool) {
+                    if (b.size == it->first && b.type == it->second) {
+                        have = true;
+                        break;
+                    }
+                }
+                if (!have) {
+                    key = *it;
+                    break;
+                }
+            }
+            if (key.first == 0) {
+                g_dirty = false;
+                continue;
+            }
+            if (avail >= 0 && avail - static_cast<long>(key.first >> 20) < floor_mib() + rebuild_margin_mib()) {
+                g_dirty = false;  // no room with the hysteresis margin: the next take asks again
+                continue;
+            }
+        }
+        // The allocation (0.1-0.5 s for a big block) runs outside the lock on purpose: takes must not wait for it.
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (!g_vk || !g_vk->allocate_block(key.first, key.second, mem)) {
+            static uint32_t s_n = 0;
+            if (s_n++ < 4) {
+                MLR_LOGW(kTag, "Heap reserve: backing allocation of %.1f MiB (type %u) failed - not retrying until "
+                         "the next heap block is needed", static_cast<double>(key.first) / (1024.0 * 1024.0),
+                         key.second);
+            }
+            std::lock_guard lk(g_mtx);
+            g_dirty = false;
+            continue;
+        }
+        bool kept = false;
+        {
+            std::lock_guard lk(g_mtx);
+            bool still_wanted = false;
+            for (const auto& w : g_keys) {
+                if (w.first == key.first && w.second == key.second) {
+                    still_wanted = true;
+                    break;
+                }
+            }
+            bool have = false;
+            for (const RBlock& b : g_pool) {
+                if (b.size == key.first && b.type == key.second) {
+                    have = true;
+                    break;
+                }
+            }
+            if (still_wanted && !have) {
+                g_pool.push_back({key.first, key.second, mem});
+                kept = true;
+                MLR_LOGI(kTag, "Heap reserve: %.1f MiB (type %u) ready (%zu standing)", static_cast<double>(key.first) / (1024.0 * 1024.0), key.second, g_pool.size());
+            }
+        }
+        if (!kept) g_vk->free_block(mem, key.first, false);  // the want list changed under the allocation
+    }
+}
+
+// Learns the key and hands out a ready block when the pool has one. Called on the heap lock; the reserve's own lock
+// nests inside it (the worker never touches the heap lock).
+VkDeviceMemory take(VkDeviceSize size, uint32_t type) {
+    if (!on() || size < kMinSize || !g_vk) return VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    {
+        std::lock_guard lk(g_mtx);
+        auto kit = std::find(g_keys.begin(), g_keys.end(), std::make_pair(size, type));
+        if (kit != g_keys.end()) g_keys.erase(kit);
+        g_keys.push_back({size, type});
+        while (g_keys.size() > max_blocks()) {
+            const auto drop = g_keys.front();
+            g_keys.erase(g_keys.begin());
+            // A key the game moved past: its standing block is idle memory, give it back (rare; the free can take
+            // a few ms on this thread, still better than holding a GiB the game will never use).
+            for (size_t i = 0; i < g_pool.size(); ++i) {
+                if (g_pool[i].size == drop.first && g_pool[i].type == drop.second) {
+                    const RBlock b = g_pool[i];
+                    g_pool.erase(g_pool.begin() + static_cast<std::ptrdiff_t>(i));
+                    g_vk->free_block(b.mem, b.size, false);
+                    MLR_LOGI(kTag, "Heap reserve: dropped %.1f MiB (type %u), the game no longer uses the key",
+                             static_cast<double>(b.size) / (1024.0 * 1024.0), b.type);
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < g_pool.size(); ++i) {
+            if (g_pool[i].size == size && g_pool[i].type == type) {
+                mem = g_pool[i].mem;
+                g_pool.erase(g_pool.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+        if (mem != VK_NULL_HANDLE) {
+            MLR_LOGI(kTag, "Heap reserve: %.1f MiB (type %u) taken from the reserve - no allocation on this thread",
+                     static_cast<double>(size) / (1024.0 * 1024.0), type);
+        }
+        g_dirty = true;
+        static bool started = false;
+        if (!started) {
+            started = true;
+            std::thread(worker).detach();
+        }
+    }
+    g_cv.notify_one();
+    return mem;
+}
+
+// onTrimMemory: the standing blocks are the easiest memory to give back.
+void trim() {
+    if (!on()) return;
+    std::vector<RBlock> out;
+    {
+        std::lock_guard lk(g_mtx);
+        out = std::move(g_pool);
+        g_pool.clear();  // replenished on the next take, when the worker sees room for it
+    }
+    for (const RBlock& b : out) {
+        if (g_vk) g_vk->free_block(b.mem, b.size, false);
+    }
+    if (!out.empty()) {
+        MLR_LOGI(kTag, "Heap reserve: trim freed %zu standing blocks", out.size());
+    }
+}
+
+// Bytes held in standing blocks right now (the "Mem watch" line): the reserve's direct memory cost, so the
+// low-memory analyses stop guessing it from heap block arithmetic. A block the worker is allocating at this
+// instant is not counted yet.
+uint64_t standing_bytes() {
+    if (!on()) return 0;
+    std::lock_guard lk(g_mtx);
+    uint64_t b = 0;
+    for (const RBlock& r : g_pool) b += r.size;
+    return b;
+}
+}  // namespace heap_reserve
+
 struct Block {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     uint32_t type = 0;
@@ -77,6 +342,14 @@ struct Block {
     uint64_t alias_base = 0;  // VkAllocatedBuffer::alias_addr of its offset 0
     void* view_base = nullptr;
     std::vector<VkDeviceMemory> chunks;
+    // Chunked placement heap (place_fixed_chunked_locked, MACHLATOR_CHUNKED_HEAPS=1): the same backing in pieces of
+    // `chunk` bytes, but with NO sparse binding at all - a buffer is bound with plain vkBindBufferMemory into the one
+    // chunk its range fits (a buffer crossing a chunk boundary keeps memory of its own instead). `refs` counts the
+    // live placements over each chunk; a chunk empty again is freed at once (the release path runs after the GPU is
+    // done with the resource), so heap memory is returned while the heap is still alive - what neither a whole-block
+    // allocation (nothing can be returned) nor sparse binding (Turnip dies of it, 2026-12-20) can do.
+    bool chunked = false;
+    std::vector<void*> cmapped;  // per chunk: its vkMapMemory result (a host-visible type), nullptr otherwise
     // Host-visible: the reservation has no access; the first CPU touch of a chunk backs it (sparse_fault_commit). A
     // chunk the CPU had to get anonymous pages for instead (the backing could not be made in time) is marked here; its
     // bytes are copied into the chunk's memory when that comes. view_slot: its entry in g_views.
@@ -102,6 +375,7 @@ struct Heap {
     bool dead = false;  // the game released the MTLHeap; resources made from it may live on
     bool placement = false;  // MTLHeapTypePlacement: buffers at the game's offsets in one block per memory type
     bool sparse = false;     // ... backed only where the game places buffers (VkContext::sparse_heaps, place_sparse)
+    bool chunked = false;    // ... backed in plain-bound chunks, no sparse binding at all (MACHLATOR_CHUNKED_HEAPS)
     std::vector<std::unique_ptr<Block>> blocks;
     // Diagnostics ("Heap memory per heap"): creation order, MTLStorageMode, resources alive, bytes of ranges they hold;
     // new blocks beyond the declared size because the heap's resources already filled it (Metal would have answered
@@ -137,6 +411,9 @@ struct Stats {
     // block allocation / mapping failed; device addresses not at block base + offset.
     uint64_t pheaps = 0, pblocks = 0, pblock_bytes = 0, plive = 0, pplaced = 0;
     uint64_t pfb_tex = 0, pfb_align = 0, pfb_end = 0, pfb_alloc = 0, pbda_bad = 0;
+    // Placements that found their handle still in the table (the previous object was destroyed without take()).
+    // Self-healing for the range, but a leak marker: if this runs, destructions are being missed somewhere.
+    uint64_t pcollide = 0;
     // Textures at the game's offsets (g_tex_place): alive / bytes alive / run; kept their own memory instead because
     // the image is larger than what heapTextureSizeAndAlign told the game, its alignment does not allow the offset,
     // the heap has no block of a memory type the image can use yet, or compression cannot be turned off.
@@ -161,6 +438,14 @@ struct Stats {
     uint64_t stex = 0, stex_placed = 0, stex_bytes = 0, stex_chunks = 0;
     // ... chunks given back because the textures over them are gone (run), and their bytes.
     uint64_t sgiven = 0, sgiven_bytes = 0;
+    // Chunked placement heaps (no sparse binding): blocks, their declared bytes, chunks allocated and their bytes
+    // alive now, the peak of the bytes, buffers placed inside chunks alive / run; chunks freed empty again (run) and
+    // their bytes. Buffers that kept memory of their own instead: crossing a chunk boundary (with the bytes they
+    // asked for), over a live placement when crossing (the bytes would not be shared as on a Mac - the correctness
+    // watch), offset off the buffer's alignment, past the heap's end, chunk allocation / map failed.
+    uint64_t cblocks = 0, cdeclared = 0, cchunks = 0, ccommitted = 0, cpeak = 0, cbuffers = 0, cplaced = 0;
+    uint64_t cfreed = 0, cfreed_bytes = 0;
+    uint64_t cfb_cross = 0, cfb_cross_bytes = 0, cfb_cross_live = 0, cfb_align = 0, cfb_end = 0, cfb_alloc = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker machlator_heap_placement)
@@ -171,6 +456,9 @@ std::atomic<bool> g_any{false};  // something was placed: the release path and m
 // the tables (take, cancel), so a bind never names a destroyed buffer. Taken before g_mtx; the queue lock after both.
 std::mutex g_bind_mtx;
 std::mutex g_mtx;                // guards everything below; taken after g_vk_cmd_mtx, never before it
+// -[MTLBuffer gpuAddress] queries, all buffers / heap-born ones (buf_gpu_address): a game that never asks cannot
+// do cross-buffer address arithmetic, the one way chunked heap memory could misaddress it (place_fixed_chunked_locked).
+std::atomic<uint64_t> g_gpuaddr_queries{0}, g_gpuaddr_heap{0};
 std::unordered_map<const void*, std::shared_ptr<Heap>> g_heaps;  // automatic MTLHeaps the game holds
 std::unordered_map<uint64_t, Placed> g_placed;                    // VkBuffer / VkImage handle -> its range
 Stats g_st;
@@ -341,11 +629,22 @@ void free_block(Heap& h, Block* b) {
         b->view_base = b->mapped = nullptr;
         if (g_st.sblocks) --g_st.sblocks;
         g_st.sdeclared -= std::min<uint64_t>(g_st.sdeclared, b->size);
+    } else if (b->chunked) {
+        // Nothing is bound to the block any more: every chunk still alive goes back (most are long freed empty).
+        for (size_t c = 0; c < b->chunks.size(); ++c) {
+            if (b->chunks[c] == VK_NULL_HANDLE) continue;
+            g_vk->free_block(b->chunks[c], b->chunk, c < b->cmapped.size() && b->cmapped[c] != nullptr);
+            b->chunks[c] = VK_NULL_HANDLE;
+            if (g_st.cchunks) --g_st.cchunks;
+            g_st.ccommitted -= std::min<uint64_t>(g_st.ccommitted, b->chunk);
+        }
+        if (g_st.cblocks) --g_st.cblocks;
+        g_st.cdeclared -= std::min<uint64_t>(g_st.cdeclared, b->size);
     } else {
         g_vk->free_block(b->mem, b->size, b->mapped != nullptr);
     }
-    if (b->sparse) {
-        // counted above
+    if (b->sparse || b->chunked) {
+        // counted above (their bytes are the chunks', not the declared size's)
     } else if (h.placement) {
         if (g_st.pblocks) --g_st.pblocks;
         g_st.pblock_bytes -= std::min<uint64_t>(g_st.pblock_bytes, b->size);
@@ -402,10 +701,59 @@ bool keep_chunks() {
     return keep;
 }
 
+// MACHLATOR_CHUNKED_HEAPS=1 (2026-12-21): placement heaps backed in chunks with plain per-buffer binding instead of
+// sparse binding. Sparse binding dies on Turnip under load no matter how it is shaped (batched, synced to an idle
+// GPU: 4 of 4 uncapped runs DEVICE_LOST within minutes, the pattern itself, not its frequency), and a whole-block
+// allocation can never return anything while its heap lives. Chunked backing returns memory chunk by chunk as the
+// game frees what it placed, and binds nothing on any queue. Wins over sparse: works at all on games whose placement
+// heaps have no whole-heap buffers (Cronos: zero in every heap over every run) - those need no contiguous backing, so
+// every buffer fits one chunk and binds once, at creation, with plain vkBindBufferMemory. Nothing here helps a game
+// that does use whole-heap buffers (Death Stranding, Assassin's Creed Shadows): they stay on their current path.
+bool chunked_heaps_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_CHUNKED_HEAPS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+// Bytes per chunk of a chunked heap block (MACHLATOR_CHUNKED_CHUNK_MIB, default 8, clamped 1..64): large enough that
+// few buffers cross a boundary, small enough that a chunk holding nothing any more is worth giving back.
+VkDeviceSize chunked_chunk_size() {
+    static const VkDeviceSize size = [] {
+        const char* v = std::getenv("MACHLATOR_CHUNKED_CHUNK_MIB");
+        long n = v ? std::strtol(v, nullptr, 10) : 8;
+        n = std::max<long>(1, std::min<long>(n, 64));
+        return static_cast<VkDeviceSize>(n) << 20;
+    }();
+    return size;
+}
+
 void unplace_locked(Placed& p) {
     if (!p.block) return;
     Block& b = *p.block;
     if (p.heap->res) --p.heap->res;
+    if (p.counted && b.chunked && b.chunk) {
+        // A chunked heap's buffer lies in one chunk by construction. The last placement over a chunk gone: the memory
+        // is freed here, in the release path, which runs behind the resource's RetireTicket - the GPU is past every
+        // use of it, and nothing but a placed buffer can reach the bytes (no whole-heap buffers are bound in chunked
+        // mode: one crossing a boundary gets memory of its own, so it never names this memory either).
+        const size_t c = static_cast<size_t>(p.off / b.chunk);
+        if (c < b.refs.size()) {
+            if (b.refs[c]) --b.refs[c];
+            if (b.refs[c] == 0 && b.chunks[c] != VK_NULL_HANDLE) {
+                g_vk->free_block(b.chunks[c], b.chunk, c < b.cmapped.size() && b.cmapped[c] != nullptr);
+                b.chunks[c] = VK_NULL_HANDLE;
+                if (c < b.cmapped.size()) b.cmapped[c] = nullptr;
+                b.committed -= std::min(b.committed, b.chunk);
+                if (g_st.cchunks) --g_st.cchunks;
+                g_st.ccommitted -= std::min<uint64_t>(g_st.ccommitted, b.chunk);
+                ++g_st.cfreed;
+                g_st.cfreed_bytes += b.chunk;
+            }
+        }
+        p.counted = false;
+    }
     if (p.counted && b.sparse && b.chunk) {
         const size_t c0 = static_cast<size_t>(p.off / b.chunk);
         const size_t c1 = std::min(static_cast<size_t>((p.off + p.size - 1) / b.chunk), b.refs.size() - 1);
@@ -428,6 +776,8 @@ void unplace_locked(Placed& p) {
             g_st.stex_bytes -= std::min<uint64_t>(g_st.stex_bytes, p.size);
         } else if (b.sparse) {
             if (g_st.sbuffers) --g_st.sbuffers;
+        } else if (b.chunked) {
+            if (g_st.cbuffers) --g_st.cbuffers;
         } else if (g_st.plive) {
             --g_st.plive;
         }
@@ -515,7 +865,10 @@ bool place_fixed_tex_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPla
     t_over_alias = true;  // not cleared: Metal does not clear heap memory either
     t_last_handle = 0;
     auto [it, inserted] = g_placed.try_emplace(r.handle);
-    if (!inserted) unplace_locked(it->second);
+    if (!inserted) {
+        ++g_st.pcollide;
+        unplace_locked(it->second);
+    }
     Placed p;
     p.heap = hp;
     p.block = blk;
@@ -534,13 +887,16 @@ bool place_fixed_tex_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPla
     out.mapped = nullptr;
     return true;
 }
+bool place_fixed_chunked_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r,
+                                vk::MemoryPlacement& out);
 bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
     Heap& h = *hp;
-    if (!r.is_buffer && t_fixed && tex_place_on()) return place_fixed_tex_locked(hp, r, out);
+    if (!r.is_buffer && t_fixed && tex_place_on() && !h.chunked) return place_fixed_tex_locked(hp, r, out);
     if (!r.is_buffer || !t_fixed) {
         ++g_st.pfb_tex;
         return false;
     }
+    if (h.chunked) return place_fixed_chunked_locked(hp, r, out);
     const VkDeviceSize off = t_fixed_off;
     const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
     const VkDeviceSize bsize = round_up(h.declared + (1ULL << 20), kPage);  // slack for a rounded-up last buffer
@@ -572,7 +928,8 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
     }
     if (!blk) {
         auto nb = std::make_unique<Block>();
-        if (!g_vk->allocate_block(bsize, r.mem_type, nb->mem)) {
+        nb->mem = heap_reserve::take(bsize, r.mem_type);  // a ready block: no 0.1-0.5 s of vkAllocateMemory here
+        if (nb->mem == VK_NULL_HANDLE && !g_vk->allocate_block(bsize, r.mem_type, nb->mem)) {
             ++g_st.pfb_alloc;
             log_fb("block allocation failed");
             return false;
@@ -607,7 +964,10 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
     t_over_alias = true;  // not zeroed
     t_last_handle = 0;    // no "Heap alias use" line
     auto [it, inserted] = g_placed.try_emplace(r.handle);
-    if (!inserted) unplace_locked(it->second);
+    if (!inserted) {
+        ++g_st.pcollide;
+        unplace_locked(it->second);
+    }
     Placed p;
     p.heap = hp;
     p.block = blk;
@@ -750,6 +1110,12 @@ void fault_worker() {
     for (;;) {
         if (sem_wait(&g_fault_sem) != 0) continue;
         for (FaultSlot& s : g_fault_slots) {
+            // A slot the faulting thread abandoned before this scan saw it is otherwise never freed: once abandoned
+            // no one but this worker touches it (the worker is one thread, so no commit of it is in flight here).
+            if (s.state.load(std::memory_order_acquire) == kSlotAbandoned) {
+                s.state.store(kSlotFree, std::memory_order_release);
+                continue;
+            }
             if (s.state.load(std::memory_order_acquire) != kSlotPosted) continue;
             s.ok.store(sparse_fault_commit(s.addr), std::memory_order_relaxed);
             int exp = kSlotPosted;
@@ -1012,7 +1378,10 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             for (size_t c = c0; c <= c1; ++c) add_chunk_bind(*blk, c, nbuf, off, rsize, binds, nimg);
             ++blk->bound;
             auto [it, inserted] = g_placed.try_emplace(r.handle);
-            if (!inserted) unplace_locked(it->second);
+            if (!inserted) {
+                ++g_st.pcollide;
+                unplace_locked(it->second);
+            }
             Placed p;
             p.heap = hp;
             p.block = blk;
@@ -1135,7 +1504,10 @@ void note_bda(uint64_t handle, uint64_t addr) {
     if (!handle || !addr || !g_any.load(std::memory_order_relaxed)) return;
     std::lock_guard lk(g_mtx);
     auto it = g_placed.find(handle);
-    if (it == g_placed.end() || !it->second.fixed || !it->second.block || it->second.block->sparse) return;
+    // Sparse and chunked blocks: there is no single memory behind the heap, so base + offset means nothing across it
+    // (chunked: a game doing such arithmetic is the known risk of the mode - the gpuAddress counter watches for it).
+    if (it == g_placed.end() || !it->second.fixed || !it->second.block || it->second.block->sparse ||
+        it->second.block->chunked) return;
     Block& b = *it->second.block;
     const uint64_t base = addr - it->second.off;
     if (b.base_bda == 0) {
@@ -1284,6 +1656,159 @@ uint64_t fixed_offset(uint64_t handle) {
     std::lock_guard lk(g_mtx);
     auto it = g_placed.find(handle);
     return it != g_placed.end() && it->second.fixed ? it->second.off : 0;
+}
+
+// A buffer at the game's offset of a chunked placement heap (MACHLATOR_CHUNKED_HEAPS=1): plain vkBindBufferMemory
+// into the one backing chunk the whole range fits, nothing bound on any queue ever. The chunk is allocated when the
+// first buffer is placed over it and freed when the last one is gone (unplace_locked), so the heap pays only for what
+// the game actually has placed, and memory comes back while the heap is still alive. A buffer crossing a chunk
+// boundary keeps memory of its own: memory objects do not chain, and sparse binding is not an option (it dies on this
+// driver). One correctness watch comes with that: if it overlaps a LIVE buffer of the heap, the two share bytes on a
+// Mac they do not share here - counted in cfb_cross_live; overlapped reuse of what already died is fine (the dead
+// hold no memory). Device addresses of two buffers of the heap are unrelated across chunks: a game adding offsets to
+// another buffer's gpuAddress would misaddress them - the gpuAddress query counter in the memwatch line says whether
+// the game even reads addresses of heap buffers (Cronos: never; Death Stranding's kernels would break).
+bool place_fixed_chunked_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRequest& r,
+                                vk::MemoryPlacement& out) {
+    Heap& h = *hp;
+    const VkDeviceSize off = t_fixed_off;
+    const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
+    const VkDeviceSize rsize = std::max<VkDeviceSize>(1, r.req.size);
+    const VkDeviceSize csize = chunked_chunk_size();
+    const VkDeviceSize bsize = round_up(h.declared + (1ULL << 20), csize);  // slack for a rounded-up last buffer
+    auto log_fb = [&](const char* why) {
+        static uint32_t s_n = 0;
+        if (s_n++ < 12) {
+            MLR_LOGW(kTag, "Chunked placement heap %u (%.1f MiB): buffer of %llu B at +0x%llx keeps its own memory "
+                     "(%s, alignment %llu)", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
+                     static_cast<unsigned long long>(rsize), static_cast<unsigned long long>(off), why,
+                     static_cast<unsigned long long>(align));
+        }
+    };
+    // csize % align: the binding offset inside the chunk is off - c0*csize, so it keeps off's alignment only when the
+    // chunk size itself is a multiple of the buffer's alignment (always true for alignments up to 1 MiB).
+    if (off % align != 0 || csize % align != 0) {
+        ++g_st.cfb_align;
+        log_fb("offset not at the buffer's alignment");
+        return false;
+    }
+    if (off + rsize > bsize) {
+        ++g_st.cfb_end;
+        log_fb("past the heap's end");
+        return false;
+    }
+    const size_t c0 = static_cast<size_t>(off / csize);
+    const size_t c1 = static_cast<size_t>((off + rsize - 1) / csize);
+    if (c0 != c1) {
+        ++g_st.cfb_cross;
+        g_st.cfb_cross_bytes += rsize;
+        auto sit = g_spans.find(h.id);
+        if (sit != g_spans.end()) {
+            bool over_live = false;
+            sit->second.buf_by_off.for_overlap_candidates(off, off + rsize, [&](uint64_t, uint64_t other) {
+                if (over_live) return;
+                auto oit = sit->second.spans.find(other);
+                if (oit == sit->second.spans.end() || oit->second.end <= off) return;
+                // Only a live chunk-bound buffer is a real sharing break: a buffer with memory of its own never
+                // shared bytes with anyone here either.
+                auto pit = g_placed.find(other);
+                if (pit != g_placed.end() && pit->second.block && pit->second.block->chunked) over_live = true;
+            });
+            if (over_live) {
+                ++g_st.cfb_cross_live;
+                static uint32_t s_n = 0;
+                if (s_n++ < 8) {
+                    MLR_LOGW(kTag, "Chunked placement heap %u: buffer of %llu B at +0x%llx crosses a chunk boundary "
+                             "over a LIVE heap buffer - on a Mac they share bytes, here they do not", h.id,
+                             static_cast<unsigned long long>(rsize), static_cast<unsigned long long>(off));
+                }
+            }
+        }
+        log_fb("crosses a chunk boundary");
+        return false;
+    }
+    Block* blk = nullptr;
+    for (auto& b : h.blocks) {
+        if (b->type == r.mem_type) {
+            blk = b.get();
+            break;
+        }
+    }
+    if (!blk) {
+        auto nb = std::make_unique<Block>();
+        nb->chunked = true;
+        nb->type = r.mem_type;
+        nb->size = bsize;
+        nb->chunk = csize;
+        const size_t n = static_cast<size_t>(bsize / csize);
+        nb->chunks.assign(n, VK_NULL_HANDLE);
+        nb->cmapped.assign(n, nullptr);
+        nb->refs.assign(n, 0);
+        nb->free[0] = bsize;  // never taken from: free_block finds it whole
+        g_st.free_bytes += bsize;
+        h.block_bytes += bsize;  // bookkeeping only: the committed bytes are the chunks', counted apart
+        ++g_st.cblocks;
+        g_st.cdeclared += bsize;
+        blk = nb.get();
+        h.blocks.push_back(std::move(nb));
+        if (h.blocks.size() > 1) {
+            static uint32_t s_n = 0;
+            if (s_n++ < 8) {
+                MLR_LOGW(kTag, "Chunked placement heap %u: a second memory type (%u) - its buffers do not share memory "
+                         "with the first type's", h.id, r.mem_type);
+            }
+        }
+    }
+    if (blk->chunks[c0] == VK_NULL_HANDLE) {
+        VkDeviceMemory m = VK_NULL_HANDLE;
+        if (!g_vk->allocate_block(csize, blk->type, m)) {
+            ++g_st.cfb_alloc;
+            log_fb("chunk allocation failed");
+            return false;
+        }
+        void* mp = nullptr;
+        if ((g_vk->memory_type_flags(blk->type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+            mp = g_vk->map_block(m, csize);
+            if (!mp) {
+                g_vk->free_block(m, csize, false);
+                ++g_st.cfb_alloc;
+                log_fb("chunk mapping failed");
+                return false;
+            }
+        }
+        blk->chunks[c0] = m;
+        blk->cmapped[c0] = mp;
+        blk->committed += csize;
+        ++g_st.cchunks;
+        g_st.ccommitted += csize;
+        g_st.cpeak = std::max(g_st.cpeak, g_st.ccommitted);
+    }
+    ++blk->bound;
+    ++blk->refs[c0];
+    t_over_alias = true;  // not zeroed, as in any placement heap
+    t_last_handle = 0;
+    auto [it, inserted] = g_placed.try_emplace(r.handle);
+    if (!inserted) {
+        ++g_st.pcollide;
+        unplace_locked(it->second);
+    }
+    Placed p;
+    p.heap = hp;
+    p.block = blk;
+    p.off = off;
+    p.size = rsize;
+    p.fixed = true;
+    p.counted = true;
+    it->second = std::move(p);
+    add_span_locked(h, r.handle, off, rsize, 'B', Desc{});  // overlap audit, as in the whole-block path
+    ++h.res;
+    ++g_st.cbuffers;
+    ++g_st.cplaced;
+    g_any.store(true, std::memory_order_relaxed);
+    out.memory = blk->chunks[c0];
+    out.offset = off - static_cast<VkDeviceSize>(c0) * csize;
+    out.mapped = blk->cmapped[c0] ? static_cast<uint8_t*>(blk->cmapped[c0]) + out.offset : nullptr;
+    return true;
 }
 
 // MemoryPlacer::place (ctx = the MTLHeap).
@@ -1485,6 +2010,9 @@ void give_back_chunks(std::vector<std::pair<VkDeviceMemory, VkDeviceSize>>& out)
         std::lock_guard lk(g_mtx);
         ++g_st.sbind_fail;
     }
+    // The caller frees `out` once the GPU is past the unbinds, so they must be on the queue when this returns, not
+    // sitting in the batch pending list: any positive binds waiting there go first, as the queue order had them.
+    if (!binds.empty()) g_vk->flush_sparse_binds();
 }
 
 // After a heap resource was created: what it is (the aliasing log). Logs a placement over live aliasable resources.
@@ -1575,7 +2103,14 @@ void heap_created(const void* heap, uint64_t type, uint64_t size, uint64_t stora
         h->id = s_next_id;
         h->storage = storage;
         h->placement = true;
-        h->sparse = g_vk && g_vk->sparse_heaps();  // place_sparse
+        h->chunked = chunked_heaps_on();  // wins over sparse: binding nothing beats binding it in pieces
+        h->sparse = g_vk && g_vk->sparse_heaps() && !h->chunked;  // place_sparse
+        static bool s_noted = false;
+        if (!s_noted && h->chunked) {
+            s_noted = true;
+            MLR_LOGI(kTag, "Chunked placement heaps on (MACHLATOR_CHUNKED_HEAPS): plain-bound chunks of %llu MiB, no "
+                     "sparse binding anywhere", static_cast<unsigned long long>(chunked_chunk_size() >> 20));
+        }
         g_heaps.emplace(heap, std::move(h));
         ++g_st.pheaps;
         return;
@@ -1888,7 +2423,7 @@ void log_sparse_use_locked() {
 void log_stats(double secs) {
     {
         std::lock_guard lk(g_mtx);
-        log_heap_use_locked();
+        if (g_perf_diag) log_heap_use_locked();  // sorts every placed resource (80000 in Cronos: 15 ms) under the lock
         log_sparse_use_locked();
     }
     scan_heap_pages();
@@ -1911,12 +2446,12 @@ void log_stats(double secs) {
     if (s.pheaps || s.pplaced) {
         MLR_LOGI(kTag, "Placement heaps %.1fs: %llu alive, %llu blocks %.1f MiB | buffers at the game's offsets alive "
                  "%llu (run %llu) | own memory instead: %llu textures, %llu offset off alignment, %llu past the end, "
-                 "%llu allocation / map failed | device address not base + offset: %llu",
+                 "%llu allocation / map failed | device address not base + offset: %llu | handle collisions %llu",
                  secs, static_cast<unsigned long long>(s.pheaps), static_cast<unsigned long long>(s.pblocks),
                  mib(s.pblock_bytes), static_cast<unsigned long long>(s.plive), static_cast<unsigned long long>(s.pplaced),
                  static_cast<unsigned long long>(s.pfb_tex), static_cast<unsigned long long>(s.pfb_align),
                  static_cast<unsigned long long>(s.pfb_end), static_cast<unsigned long long>(s.pfb_alloc),
-                 static_cast<unsigned long long>(s.pbda_bad));
+                 static_cast<unsigned long long>(s.pbda_bad), static_cast<unsigned long long>(s.pcollide));
     }
     if (s.sblocks || s.splaced || s.sfb_align || s.sfb_end || s.sfb_alloc || s.sfb_other) {
         MLR_LOGI(kTag, "Sparse placement heaps (runtime switch) %.1fs: %llu blocks, %.1f MiB declared, %.1f MiB backed in "
@@ -1924,8 +2459,8 @@ void log_stats(double secs) {
                  "%llu at the CPU's first touch (%llu could not be "
                  "made; %llu touches on anonymous pages, %llu of them after %d s without an answer; %llu reads into "
                  "them) | sparse buffers alive %llu (run %llu, %llu over half a heap) | binds: %llu calls, %llu ranges, "
-                 "%llu failed | own memory instead: %llu offset off alignment, %llu past the end, %llu chunk "
-                 "allocation / map failed, %llu other",
+                 "%llu failed, %llu vkQueueBindSparse in all (batched: one a commit) | own memory instead: %llu offset "
+                 "off alignment, %llu past the end, %llu chunk allocation / map failed, %llu other",
                  secs, static_cast<unsigned long long>(s.sblocks), mib(s.sdeclared), mib(s.scommitted),
                  static_cast<unsigned long long>(s.schunks),
                  s.sdeclared ? 100.0 * static_cast<double>(s.scommitted) / static_cast<double>(s.sdeclared) : 0.0,
@@ -1939,13 +2474,34 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(s.sbuffers), static_cast<unsigned long long>(s.splaced),
                  static_cast<unsigned long long>(s.sspan),
                  static_cast<unsigned long long>(s.sbind_calls), static_cast<unsigned long long>(s.sbind_ranges),
-                 static_cast<unsigned long long>(s.sbind_fail), static_cast<unsigned long long>(s.sfb_align),
+                 static_cast<unsigned long long>(s.sbind_fail),
+                 static_cast<unsigned long long>(g_vk ? g_vk->sparse_flush_calls() : 0),
+                 static_cast<unsigned long long>(s.sfb_align),
                  static_cast<unsigned long long>(s.sfb_end), static_cast<unsigned long long>(s.sfb_alloc),
                  static_cast<unsigned long long>(s.sfb_other));
         MLR_LOGI(kTag, "Sparse placement heaps, the GPU's own writes through buffers over half a heap (run): %llu chunks "
                  "backed for copies and fills, %llu for buffers bound to shaders, %llu without memory",
                  static_cast<unsigned long long>(s.sblit_chunks), static_cast<unsigned long long>(s.sbound_chunks),
                  static_cast<unsigned long long>(s.sgpu_fail));
+    }
+    if (s.cblocks || s.cplaced || s.cfb_cross || s.cfb_align || s.cfb_end || s.cfb_alloc) {
+        MLR_LOGI(kTag, "Chunked placement heaps (MACHLATOR_CHUNKED_HEAPS) %.1fs: %llu blocks, %.1f MiB declared, %.1f "
+                 "MiB backed in %llu chunks (%.0f %%, peak %.1f) | buffers inside chunks alive %llu (run %llu) | "
+                 "chunks freed empty, run: %llu (%.1f MiB) | own memory instead: %llu crossing a boundary (%.1f MiB, "
+                 "%llu over LIVE heap buffers - sharing broken there!), %llu offset off alignment, %llu past the end, "
+                 "%llu chunk allocation / map failed",
+                 secs, static_cast<unsigned long long>(s.cblocks), mib(s.cdeclared), mib(s.ccommitted),
+                 static_cast<unsigned long long>(s.cchunks),
+                 s.cdeclared ? 100.0 * static_cast<double>(s.ccommitted) / static_cast<double>(s.cdeclared) : 0.0,
+                 mib(s.cpeak), static_cast<unsigned long long>(s.cbuffers),
+                 static_cast<unsigned long long>(s.cplaced), static_cast<unsigned long long>(s.cfreed),
+                 mib(s.cfreed_bytes), static_cast<unsigned long long>(s.cfb_cross), mib(s.cfb_cross_bytes),
+                 static_cast<unsigned long long>(s.cfb_cross_live), static_cast<unsigned long long>(s.cfb_align),
+                 static_cast<unsigned long long>(s.cfb_end), static_cast<unsigned long long>(s.cfb_alloc));
+        MLR_LOGI(kTag, "Chunked placement heaps, the cross-buffer addressing watch: gpuAddress queries, run %llu "
+                 "(%llu of heap-born buffers; 0 = the game cannot be doing address arithmetic across them)",
+                 static_cast<unsigned long long>(g_gpuaddr_queries.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_gpuaddr_heap.load(std::memory_order_relaxed)));
     }
     if ((tex_place_on() && (s.pheaps || s.tplaced)) || s.stex_placed || (s.sblocks && s.tfb_size)) {
         MLR_LOGI(kTag, "Placement heap textures in heap memory (Debug switch; sparse ones are in the line above, what "

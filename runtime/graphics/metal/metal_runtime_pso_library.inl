@@ -34,6 +34,14 @@ size_t g_psolib_drawn_before = 0;                   // graphics states of earlie
 std::unordered_map<uint64_t, std::vector<std::array<uint32_t, 3>>> g_psolib_cs_sizes;
 thread_local bool t_psolib_warmup = false;          // set while recorded states are built: nothing is recorded
 
+// Fragment shaders of the query-free visibility-marking pipeline variants (sources: shaders/vis_mark_*.frag).
+const uint32_t kVisMarkStoreSpv[] = {
+#include "shaders/vis_mark_store.frag.spv.inc"
+};
+const uint32_t kVisMarkCountSpv[] = {
+#include "shaders/vis_mark_count.frag.spv.inc"
+};
+
 void psolib_index_compute_line(const std::string& s) {
     unsigned long long k = 0;
     unsigned x = 0, y = 0, z = 0;
@@ -268,6 +276,11 @@ void drop_fn_sources(MlrMTLFunction* fn) {
 // The words of a function whose sources were dropped: from its SPIR-V cache entry. If that cannot be read back (deleted or
 // damaged while the game runs), the AIR the PSO library keeps is translated again, which also rewrites the entry.
 bool fn_words_for_compile(const MlrMTLFunction* fn, std::vector<uint32_t>& words) {
+    if (!fn) return false;
+    if (!fn->spirv.empty()) {
+        words = fn->spirv;
+        return true;
+    }
     bool ok = read_cached_spirv(fn->spv_cache_path, words);
     if (!ok && fn->lib_key && !g_debug_opts.pso_library_dir.empty()) {
         MetallibFunction meta;
@@ -278,7 +291,7 @@ bool fn_words_for_compile(const MlrMTLFunction* fn, std::vector<uint32_t>& words
              info.fallback == fn->is_fallback;
         if (ok) g_stat_fn_module_retranslated.fetch_add(1, std::memory_order_relaxed);
     }
-    return ok;
+    return ok && !words.empty();
 }
 
 // The module to compile one pipeline stage from. A function that kept its module gives that one. A function whose
@@ -829,7 +842,9 @@ VkPipeline compile_graphics_pipeline_for_rp(
     bool debug_fullscreen_vs = false,
     bool depth_clamp = false,  // static depthClampEnable (g_static_depth_clamp drivers only)
     bool cache_only = false,     // only a pipeline-cache hit, never a compile (null = not cached); no stub retry
-    bool no_stub_retry = false) {  // a failed compile returns null instead of a pipeline with stub stages
+    bool no_stub_retry = false,  // a failed compile returns null instead of a pipeline with stub stages
+    const std::vector<uint32_t>* uniform_instance_vs = nullptr,  // replaces the vertex words (uniform instance)
+    uint8_t vis_fs = kVisFsNone) {  // kVisFsStore / kVisFsCount: the fragment stage is the visibility marker
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE || rp == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
         return VK_NULL_HANDLE;
     }
@@ -867,7 +882,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
     // The null-VS experiment (build_null_vs_spirv) takes the same pipelines and replaces both stages; its FS has no
     // inputs, since the null VS writes no varyings.
     const bool gbuffer_experiment =
-        (g_gbuffer_null_fs || g_gbuffer_null_vs || g_gbuffer_raster_discard) && !t_psolib_warmup &&
+        vis_fs == kVisFsNone && (g_gbuffer_null_fs || g_gbuffer_null_vs || g_gbuffer_raster_discard) && !t_psolib_warmup &&
         !debug_fullscreen_vs && rasterization_enabled && fn_has_module(fs_fn) && !fs_fn->is_fallback &&
         sig.color_count() >= 3 && sig.ds != VK_FORMAT_UNDEFINED &&
         (sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
@@ -885,6 +900,21 @@ VkPipeline compile_graphics_pipeline_for_rp(
     bool id_miss = false;
     auto build_with_stages = [&](bool force_stub, bool by_id = false) -> VkPipeline {
         std::vector<VkShaderModule> temp_modules;
+        VkShaderModule vis_mod = VK_NULL_HANDLE;
+        if (vis_fs != kVisFsNone) {
+            const bool count = vis_fs == kVisFsCount;
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smci.codeSize = count ? sizeof(kVisMarkCountSpv) : sizeof(kVisMarkStoreSpv);
+            smci.pCode = count ? kVisMarkCountSpv : kVisMarkStoreSpv;
+            if (vkCreateShaderModule(dev, &smci, nullptr, &vis_mod) != VK_SUCCESS || vis_mod == VK_NULL_HANDLE) {
+                static std::atomic<uint32_t> s_err{0};
+                if (s_err.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    MLR_LOGW(kTag, "Visibility marking: vkCreateShaderModule failed; hardware queries stay in use");
+                }
+                return VK_NULL_HANDLE;
+            }
+            temp_modules.push_back(vis_mod);
+        }
         VkPipelineShaderStageModuleIdentifierCreateInfoEXT vs_idci{}, fs_idci{};
         std::vector<VkPipelineShaderStageCreateInfo> stages;
         bool has_vs = false;
@@ -945,17 +975,41 @@ VkPipeline compile_graphics_pipeline_for_rp(
         }
         // Fragment inputs no vertex output feeds: logged (pipeline libraries leave such pairs to this path, which the
         // crash report lists).
-        if (!cache_only && !force_stub && !stub_vs_alone && !null_fs && !null_vs_used && !debug_fullscreen_vs) {
+        if (!cache_only && !force_stub && !stub_vs_alone && !null_fs && !null_vs_used && !debug_fullscreen_vs &&
+            vis_fs == kVisFsNone) {
             note_varying_gap(vs_fn, fs_fn);
         }
         // The game's own stages: their modules may have to be made from the SPIR-V cache (fn_module_for_compile). A vertex
         // function whose outputs are moved has another shader than its identifier names.
         const VaryingLink link = stub_vs_alone ? VaryingLink{} : fn_varying_link(vs_fn, fs_fn);
-        const bool vs_by_id = by_id && !force_stub && !has_vs && !link.moved && fn_has_identifier(vs_fn);
-        const bool fs_by_id = by_id && !force_stub && !null_fs && !stub_vs_alone && fn_has_identifier(fs_fn);
+        // A uniform-instance variant uses the patched vertex words instead; they are nobody else's module, so the
+        // stage can never be named by the identifier of the unpatched one.
+        VkShaderModule uniform_vs_mod = VK_NULL_HANDLE;
+        if (!force_stub && !has_vs && uniform_instance_vs) {
+            // The patched words have the function's own varying Locations: moved here like the ordinary pipeline's.
+            std::vector<uint32_t> linked;
+            if (link.moved) {
+                linked = *uniform_instance_vs;
+                move_varying_outputs(linked, link);
+            }
+            const std::vector<uint32_t>& vs_words = link.moved ? linked : *uniform_instance_vs;
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smci.codeSize = vs_words.size() * sizeof(uint32_t);
+            smci.pCode = vs_words.data();
+            if (vkCreateShaderModule(dev, &smci, nullptr, &uniform_vs_mod) == VK_SUCCESS &&
+                uniform_vs_mod != VK_NULL_HANDLE) {
+                temp_modules.push_back(uniform_vs_mod);
+            } else {
+                for (VkShaderModule m : temp_modules) vkDestroyShaderModule(dev, m, nullptr);
+                return VK_NULL_HANDLE;
+            }
+        }
+        const bool vs_by_id = by_id && vis_fs == kVisFsNone && !force_stub && !has_vs && !uniform_instance_vs && !link.moved && fn_has_identifier(vs_fn);
+        const bool fs_by_id = by_id && vis_fs == kVisFsNone && !force_stub && !null_fs && !stub_vs_alone && fn_has_identifier(fs_fn);
         const VkShaderModule vs_game =
-            (!force_stub && !has_vs && !vs_by_id) ? fn_module_linked(vs_fn, link, temp_modules) : VK_NULL_HANDLE;
-        const VkShaderModule fs_game = (!force_stub && !fs_by_id && !stub_vs_alone)
+            uniform_vs_mod != VK_NULL_HANDLE ? uniform_vs_mod
+            : (!force_stub && !has_vs && !vs_by_id) ? fn_module_linked(vs_fn, link, temp_modules) : VK_NULL_HANDLE;
+        const VkShaderModule fs_game = (vis_fs == kVisFsNone && !force_stub && !fs_by_id && !stub_vs_alone)
                                            ? fn_module_for_compile(fs_fn, temp_modules)
                                            : VK_NULL_HANDLE;
         if (vs_game != VK_NULL_HANDLE || vs_by_id) {
@@ -996,6 +1050,14 @@ VkPipeline compile_graphics_pipeline_for_rp(
             }
             stages.push_back(s);
         }
+        if (vis_mod != VK_NULL_HANDLE) {
+            VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            s.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            s.module = vis_mod;
+            s.pName = "main";
+            s.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_FRAGMENT_BIT);  // same lanes as the stage it replaces
+            stages.push_back(s);
+        }
         if (!has_vs) {
             auto vs_bytes = make_stub_spirv_bytes(ShaderStage::Vertex);
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -1011,8 +1073,8 @@ VkPipeline compile_graphics_pipeline_for_rp(
                 stages.push_back(s);
             }
         }
-        if (stages.size() == 1 && stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT && rasterization_enabled &&
-            !depth_only_pipeline) {
+        if (vis_fs == kVisFsNone && stages.size() == 1 && stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+            rasterization_enabled && !depth_only_pipeline) {
             auto fs_bytes = make_stub_spirv_bytes(ShaderStage::Fragment);
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             smci.codeSize = fs_bytes.size();
@@ -1101,7 +1163,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
         // heaviest depth pass (vs:153c917dddc3+-, 8.6 M indices a frame) had no driver statistics.
         const std::string pair_key =
             vs_fn ? trace_fn_tag(vs_fn) + "+" + (fs_fn ? trace_fn_tag(fs_fn) : std::string("-")) : std::string();
-        if (res == VK_SUCCESS && !force_stub && !debug_fullscreen_vs && !null_fs && !used_id &&
+        if (res == VK_SUCCESS && !force_stub && !debug_fullscreen_vs && !null_fs && !used_id && vis_fs == kVisFsNone &&
             (!t_psolib_warmup || (g_perf_diag && !pair_key.empty() && hot_pipeline_wanted(pair_key)))) {
             // Driver statistics of the first pipeline of this shader pair; a heavy spiller (or a hot pipeline of the
             // previous session, also inside the warm-up) gets its assembly logged (needs the shader modules, so
@@ -1130,11 +1192,12 @@ VkPipeline compile_graphics_pipeline_for_rp(
     // A hot pipeline of the previous session (hot_pipelines.txt) is compiled from its modules, even during the PSO
     // warm-up and when the pipeline cache has it: the driver-assembly dump (maybe_dump_driver_ir) needs the modules
     // and a real compile. Until 0.1.52 the hot render pipelines of LoP were never dumped (all were cache hits).
-    const bool hot_dump = g_perf_diag && vs_fn && !null_fs && !debug_fullscreen_vs &&
+    const bool hot_dump = g_perf_diag && vs_fn && !uniform_instance_vs && !null_fs && !debug_fullscreen_vs &&
+                          vis_fs == kVisFsNone &&
                           hot_pipeline_wanted(trace_fn_tag(vs_fn) + "+" +
                                               (fs_fn ? trace_fn_tag(fs_fn) : std::string("-")));
     if (cache_only) {
-        if (null_fs || raster_discard || debug_fullscreen_vs) return VK_NULL_HANDLE;  // experiments compile in full
+        if (uniform_instance_vs || null_fs || raster_discard || debug_fullscreen_vs) return VK_NULL_HANDLE;
         if (hot_dump) return VK_NULL_HANDLE;                        // compiled in full below for the dump
         return build_with_stages(false, /*by_id=*/true);  // an identifier miss = not cached as well
     }
@@ -1146,16 +1209,19 @@ VkPipeline compile_graphics_pipeline_for_rp(
                  fn_name_or(fs_fn, "stub"), fn_words(fs_fn), fn_tag(fs_fn),
                  debug_fullscreen_vs ? " [DEBUG fullscreen VS]" : "");
     }
-    VkPipeline pipe =
-        build_with_stages(false, /*by_id=*/!debug_fullscreen_vs && !null_fs && !raster_discard && !hot_dump);
+    VkPipeline pipe = build_with_stages(
+        false, /*by_id=*/!uniform_instance_vs && !debug_fullscreen_vs && !null_fs && !raster_discard && !hot_dump);
     if (pipe == VK_NULL_HANDLE && id_miss) pipe = build_with_stages(false);  // not cached: compile from the modules
-    if (pipe != VK_NULL_HANDLE && !debug_fullscreen_vs) {
+    if (pipe != VK_NULL_HANDLE && !debug_fullscreen_vs && !uniform_instance_vs && vis_fs == kVisFsNone) {
         psolib_record_graphics(vs_fn, fs_fn, rasterization_enabled, sig, blend, vin, depth_clamp, /*in_cache=*/true);
     }
     if (pipe == VK_NULL_HANDLE && no_stub_retry) {
         MLR_LOGW(kTag, "vkCreateGraphicsPipelines failed (vs=%s, fs=%s); the caller keeps its pipeline",
                  fn_name_or(vs_fn, "none"), fn_name_or(fs_fn, "none"));
         return VK_NULL_HANDLE;
+    }
+    if (pipe == VK_NULL_HANDLE && vis_fs != kVisFsNone) {
+        return VK_NULL_HANDLE;  // never a stub: a pipeline without the marking shader must never answer occlusion
     }
     if (pipe == VK_NULL_HANDLE) {
         MLR_LOGW(kTag, "vkCreateGraphicsPipelines failed (vs=%s, fs=%s) -> retrying with stub stages",
@@ -1418,6 +1484,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     hold_function(pso->fragment_fn, desc->fragment_fn);
     objc::set_object_dtor(pso, &render_pso_dtor);
     pso->rasterization_enabled = desc->rasterization_enabled;
+    pso->sample_count = desc->sample_count ? desc->sample_count : 1;
     pso->render_pass = compat_render_pass(sig);  // shared, owned by the compat cache
     pso->pipeline_layout = fetch ? g_fetch_pipeline_layout : g_shared_pipeline_layout;
     pso->vertex_input = build_vertex_input(desc->vertex_desc, pso->vertex_fn);
@@ -1446,6 +1513,8 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
             return pso;
         }
     }
+    pso->instu_state.store(make_instu_patch_state(pso), std::memory_order_release);
+    pso->merge_state.store(make_merge_patch_state(pso), std::memory_order_release);
     // Everything the build needs is in the PSO now. Read it through render_pso_main_pipeline().
     GfxBuild b = gfx_build_of(pso, pso->sig);
     if (gfx_no_wait()) {

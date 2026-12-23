@@ -2,6 +2,8 @@
 #include "metal_shaders.hpp"
 #include "function_index.hpp"
 #include "spirv_relaxed.hpp"
+#include "spirv_uniform_instance.hpp"
+#include "spirv_draw_merge.hpp"
 #include "metal_tess.hpp"
 #include "constexpr_sampler.hpp"
 #include "draw_trail.hpp"
@@ -56,6 +58,7 @@
 #include <vector>
 
 #include <climits>
+#include <dirent.h>
 #include <malloc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -482,6 +485,7 @@ void on_memory_trim(int level) {
         return;
     }
     const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
+    heapmem::heap_reserve::trim();  // the standing backing blocks are the easiest memory to give back
     g_vk->trim_memory();  // wakes the allocator's thread: it frees every empty block and the queued dedicated memory
     MLR_LOGI(kTag, "onTrimMemory(%d): GPU memory %llu MiB, of it %llu MiB free inside GPU allocator blocks: %s", level,
              static_cast<unsigned long long>(ms.device_total() >> 20),

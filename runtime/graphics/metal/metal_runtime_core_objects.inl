@@ -447,6 +447,7 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
 struct FullCompileTicket;  // metal_runtime_pso_gpl.inl
 struct GfxBuild;           // metal_runtime_pso_build.inl
 struct PsoVariant;         // metal_runtime_rec_cmd_buffer.inl
+struct InstuPatchState;    // metal_runtime_core_state.inl
 struct MlrMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;  // g_fetch_pipeline_layout when `fetch`
@@ -470,8 +471,13 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     MlrMTLFunction* vertex_fn = nullptr;
     MlrMTLFunction* fragment_fn = nullptr;
     bool rasterization_enabled = true;
+    uint64_t sample_count = 1;  // descriptor sampleCount / rasterSampleCount (eligibility of visibility marking)
     BlendStates blend{};  // per color slot; slots the descriptor leaves Invalid have writeMask 0
     const VertexInputState* vertex_input = nullptr;  // nullptr = no vertex buffers (vertex pulling only)
+    // Uniform-instance variant state (one reference; released by render_pso_dtor). Null: statically ineligible or
+    // the feature is off. Published before the first build; afterwards read without a lock.
+    std::atomic<InstuPatchState*> instu_state{nullptr};
+    std::atomic<InstuPatchState*> merge_state{nullptr};  // the same for draw merging (g_draw_merge)
     // Post-tessellation vertex function: the pipeline is VS (generated) + TCS (generated) + TES (vertex_fn) + FS
     // with a patch list (metal_tess.hpp); built outside the pipeline libraries.
     bool tess = false;
@@ -540,6 +546,11 @@ struct MlrCAMetalDrawable : objc::ObjcObject {
     bool acquire_taken = false;  // composite: acquire_sem already waited on by a submitted command buffer
     bool shown = false;  // a committed command buffer presents it; else drawable_dtor gives its swapchain image back
     bool texture_retained = false;  // composite: holds a reference on `texture` (released by drawable_dtor)
+    // early_present: command buffers that wrote `texture`, who presents it (early_present::Presenter: taken once, by the
+    // first who asks), and whether the game's own -present followed an early one.
+    std::atomic<uint32_t> writers;
+    std::atomic<uint8_t> presenter;
+    std::atomic<bool> early_confirmed;
     VkImage swap_image = VK_NULL_HANDLE;
     VkExtent2D swap_extent{};
 };
@@ -586,8 +597,9 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     bool graphics_desc_bound = false;
     bool compute_desc_bound = false;
     // Push constants last sent to `cmd` with the shared pipeline layout (push_shared_constants_locked,
-    // metal_runtime_core_state.inl): bytes [0, pc_known) of pc_sent, while pc_cmd is `cmd` and pc_epoch is the current
-    // g_pc_epoch. pc_known is also cleared wherever graphics_desc_bound / compute_desc_bound are (a new recording,
+    // metal_runtime_core_state.inl): bytes [0, pc_known & kPcKnownBytesMask) of pc_sent, while pc_cmd is `cmd` and
+    // pc_epoch is the current g_pc_epoch. The top bit of pc_known is the uniform-instance tail's valid bit. pc_known
+    // is also cleared wherever graphics_desc_bound / compute_desc_bound are (a new recording,
     // vkCmdExecuteCommands, internal passes and engines that record with entry points of their own). Same guard as
     // raster_owner.
     VkCommandBuffer pc_cmd = VK_NULL_HANDLE;
@@ -643,6 +655,22 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // next pass directly follows it) and that pass's attachment hash.
     uint32_t enc_since_rp = 1;
     uint64_t last_rp_att_hash = 0;
+    // Deferred render-pass end (pass merging): a pass whose encoder ended with an empty epilogue (no resolves,
+    // no shadow3d copies, no visibility slots, not swapchain/parallel/fetch) is left OPEN in cmd when its encoder
+    // ends, in the hope the next render encoder of this command buffer continues it (same attachment views, no
+    // clear). True only while no encoder owns the pass: a merging encoder takes it over (flag false while it
+    // records) and re-defers at its own endEncoding. Any other command recorded into cmd must end the pass first
+    // (flush_rp_end_locked); the flag being false makes every such check a no-op during active pass recording.
+    // The chain keeps the FIRST pass's VkRenderPass object: rp_def_stores is its per-attachment STORE bitmask
+    // (bit i = colour i, bit 8 = depth/stencil incl. its stencil aspect), which a joining pass may not outgrow.
+    bool rp_end_deferred = false;
+    VkRenderPass rp_def_rp = VK_NULL_HANDLE;
+    VkFramebuffer rp_def_fb = VK_NULL_HANDLE;
+    uint32_t rp_def_nviews = 0;
+    VkImageView rp_def_views[kMaxColorAttachments + 1]{};
+    uint32_t rp_def_stores = 0;
+    VkExtent2D rp_def_area{};
+    uint32_t rp_def_layers = 0;
     // Pipeline state last added to this command buffer's fault trace (trace_cb collapses repeats anyway): repeated
     // binds of one PSO skip the trace's string building and lock. Atomic: parallel sub-encoders share the buffer.
     std::atomic<const void*> last_traced_pso{nullptr};
@@ -701,11 +729,13 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // and called commit, from which thread, the recording-lock waits of all threads by then, and whether it presents.
     int64_t created_ns = 0;
     int64_t commit_call_ns = 0;      // top of cb_commit
+    std::atomic<int64_t> encoded_ns{0};  // when the game last ended an encoder of it (submit trace)
     bool signals_event = false;      // encodeSignalEvent:value: of a shared event was encoded ("GPU polls", gpu_polls_commit)
     int64_t commit_unlocked_ns = 0;  // after the frame-generation plan, before the recording lock
     uint64_t lock_wait_at_commit_ns = 0;
     int32_t commit_tid = 0;
     bool presents = false;
+    MlrCAMetalDrawable* wrote_drawable = nullptr;  // retained; early_present::submitted takes it
     // Recording target state (this object is either a primary command buffer or the recording wrapper of a parallel
     // sub-encoder's secondary): the pool `cmd` (and the primary's earlier chunks) come from, owned by this target
     // alone, and the lock recording threads hold in shared mode of g_vk_cmd_mtx (RecGuard). The object is calloc'ed

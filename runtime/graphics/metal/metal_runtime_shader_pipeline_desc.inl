@@ -276,6 +276,89 @@ const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, con
     return intern_vertex_input(std::move(vi));
 }
 
+// Uniform-instance eligibility of a pipeline state, decided once when it is made. The one per-instance attribute the
+// patched shader may read itself must be a static-stride R32 integer whose whole word lies inside one stride. More
+// than one such attribute, a dynamic stride, tessellation, framebuffer fetch or rasterization disabled keep the state
+// out of the variant path for good; a shader the patcher cannot rewrite joins them on the first build.
+InstuPatchState* make_instu_patch_state(const MlrMTLRenderPipelineState* pso) {
+    if (!g_instu_on || !pso || pso->tess || pso->fetch || !pso->rasterization_enabled) return nullptr;
+    const VertexInputState* vi = pso->vertex_input;
+    const VkVertexInputAttributeDescription* inst_attr = nullptr;
+    const VkVertexInputBindingDescription* inst_binding = nullptr;
+    uint32_t instance_attrs = 0;
+    if (vi) {
+        for (const auto& a : vi->attrs) {
+            const VkVertexInputBindingDescription* binding = nullptr;
+            for (const auto& b : vi->bindings) {
+                if (b.binding == a.binding) {
+                    binding = &b;
+                    break;
+                }
+            }
+            if (!binding || binding->inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) continue;
+            ++instance_attrs;
+            inst_attr = &a;
+            inst_binding = binding;
+        }
+    }
+    if (instance_attrs > 1) return nullptr;
+    auto st = std::make_unique<InstuPatchState>();
+    if (inst_attr) {
+        if ((inst_attr->format != VK_FORMAT_R32_UINT && inst_attr->format != VK_FORMAT_R32_SINT) ||
+            (vi->dyn_stride_mask & (1u << inst_binding->binding)) != 0 ||
+            static_cast<uint64_t>(inst_attr->offset) + 4 > inst_binding->stride) {
+            return nullptr;
+        }
+        st->has_attr = true;
+        st->attr_location = inst_attr->location;
+        st->binding = inst_binding->binding;
+        st->attr_offset = inst_attr->offset;
+        st->stride = inst_binding->stride;
+        st->attr_locations.push_back(inst_attr->location);
+    }
+    return st.release();
+}
+
+// Draw merging: what can be said when the state is made. The rest is up to the shader patcher and to each draw.
+InstuPatchState* make_merge_patch_state(const MlrMTLRenderPipelineState* pso) {
+    if (!g_draw_merge || !pso || pso->tess || pso->fetch || !pso->rasterization_enabled || g_rbuf_on) return nullptr;
+    if (pso->sig.ds != VK_FORMAT_UNDEFINED || !pso->fragment_fn || !pso->vertex_input) return nullptr;
+    if (pso->vertex_input->dyn_stride_mask != 0) return nullptr;
+    auto st = std::make_unique<InstuPatchState>();
+    st->merge = true;
+    for (const auto& b : pso->vertex_input->bindings) {
+        if (b.binding >= 32) return nullptr;
+        if (b.binding == kZeroVertexBinding) continue;
+        // Every draw of a run reads element 0 of a per-instance buffer; instance k of the merged draw would read element k.
+        if (b.stride != 0 && b.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) return nullptr;
+        // A buffer with stride 0 holds one value for the whole draw (Unreal: the draw's instance id).
+        if (b.stride != 0) continue;
+        for (const auto& a : pso->vertex_input->attrs) {
+            if (a.binding != b.binding) continue;
+            if (st->has_attr || (a.format != VK_FORMAT_R32_UINT && a.format != VK_FORMAT_R32_SINT)) return nullptr;
+            st->has_attr = true;
+            st->attr_location = a.location;
+            st->binding = a.binding;
+            st->attr_offset = a.offset;
+        }
+    }
+    st->any_order = true;
+    for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
+        const VkPipelineColorBlendAttachmentState& c = pso->blend[i];
+        if (pso->sig.color[i] == VK_FORMAT_UNDEFINED || c.colorWriteMask == 0) continue;
+        const auto adds = [](VkBlendOp op, VkBlendFactor src, VkBlendFactor dst) {
+            return op == VK_BLEND_OP_ADD && dst == VK_BLEND_FACTOR_ONE &&
+                   (src == VK_BLEND_FACTOR_ZERO || src == VK_BLEND_FACTOR_ONE || src == VK_BLEND_FACTOR_SRC_ALPHA ||
+                    src == VK_BLEND_FACTOR_SRC_COLOR);
+        };
+        if (!c.blendEnable || !adds(c.colorBlendOp, c.srcColorBlendFactor, c.dstColorBlendFactor) ||
+            !adds(c.alphaBlendOp, c.srcAlphaBlendFactor, c.dstAlphaBlendFactor)) {
+            st->any_order = false;
+        }
+    }
+    return st.release();
+}
+
 // A Metal Shader Converter vertex function that reads its attributes through a linked stage-in function: it calls a
 // declaration named "<name>.MTL_VISIBLE_FN_REF" (the name is in the module's string table).
 bool bitcode_links_stage_in(const std::vector<uint8_t>& bc) {

@@ -121,7 +121,9 @@ struct PsoVariant {
     RtSignature sig;
     bool debug_vs = false;  // built with the fullscreen debug vertex stub
     bool clamp = false;     // static depthClampEnable (g_static_depth_clamp)
+    uint8_t vis_fs = kVisFsNone;  // visibility-marking fragment stage (kVisFsStore / kVisFsCount)
     VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;  // points / lines: PrimitiveClassScope
+    const InstuPatchState* instu = nullptr;  // uniform-instance variant of this pipeline state (not owning)
     PsoPool::Slot slot{};
     PsoVariant* next = nullptr;
 };
@@ -141,6 +143,8 @@ void render_pso_dtor(objc::ObjcObject* o) {
         delete std::exchange(v, v->next);
     }
     retire_pipelines(std::move(pipes));
+    instu_release(pso->instu_state.exchange(nullptr, std::memory_order_acq_rel));
+    instu_release(pso->merge_state.exchange(nullptr, std::memory_order_acq_rel));
     hold_function(pso->vertex_fn, nullptr);
     hold_function(pso->fragment_fn, nullptr);
 }
@@ -186,16 +190,29 @@ VkPipeline render_pso_main_pipeline(const MlrMTLRenderCommandEncoder* enc, MlrMT
     return p;
 }
 
+PsoVariant* find_pso_variant(const MlrMTLRenderPipelineState* p, const RtSignature& s, bool debug_vs, bool clamp,
+                             VkPrimitiveTopology topo, const InstuPatchState* instu, uint8_t vis_fs) {
+    for (PsoVariant* v = p->variants.load(std::memory_order_acquire); v; v = v->next) {
+        if (v->clamp == clamp && v->topo == topo && v->debug_vs == debug_vs && v->instu == instu &&
+            v->vis_fs == vis_fs && v->sig == s) {
+            return v;
+        }
+    }
+    return nullptr;
+}
+
 // Adds the variant to the PSO and gives it a build: in the background when its draws do not wait for it where they stand.
 PsoVariant* add_pso_variant(MlrMTLRenderPipelineState* pso, const RtSignature& sig, bool debug_vs, bool clamp,
-                            VkPrimitiveTopology topo, bool background, PsoVariant* (*find)(const MlrMTLRenderPipelineState*,
-                            const RtSignature&, bool, bool, VkPrimitiveTopology)) {
+                            VkPrimitiveTopology topo, bool background, InstuPatchState* instu = nullptr,
+                            uint8_t vis_fs = kVisFsNone) {
     GfxBuild b = gfx_build_of(pso, sig);
+    if (instu) b.instu = InstuStateRef(instu);
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
         if (pso->sig.color[i] == VK_FORMAT_UNDEFINED) b.blend[i] = VkPipelineColorBlendAttachmentState{};
     }
     b.debug_vs = debug_vs;
     b.clamp = clamp;
+    b.vis_fs = vis_fs;
     b.topo = topo;
     static std::atomic<uint32_t> s_log{0};
     if (topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
@@ -213,14 +230,17 @@ PsoVariant* add_pso_variant(MlrMTLRenderPipelineState* pso, const RtSignature& s
                      "on this driver): vs=%s fs=%s", static_cast<unsigned long long>(n), fn_tag(pso->vertex_fn),
                      fn_tag(pso->fragment_fn));
         }
-    } else if (!debug_vs && s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+    } else if (!debug_vs && vis_fs == kVisFsNone && s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
         MLR_LOGI(kTag, "PSO variant for pass formats: pso c0=%d c1=%d c2=%d c3=%d ds=%d -> pass c0=%d c1=%d c2=%d c3=%d ds=%d "
                  "(fs=%s)", pso->sig.color[0], pso->sig.color[1], pso->sig.color[2], pso->sig.color[3], pso->sig.ds,
                  sig.color[0], sig.color[1], sig.color[2], sig.color[3], sig.ds, fn_name_or(pso->fragment_fn, "none"));
     }
-    const VkPipeline cached = background ? gfx_build_from_cache(b) : VK_NULL_HANDLE;
+    // Uniform-instance and visibility-marking variants are only for the background pool: even a cache lookup never
+    // makes a draw wait.
+    const VkPipeline cached =
+        background && !instu && vis_fs == kVisFsNone ? gfx_build_from_cache(b) : VK_NULL_HANDLE;
     std::lock_guard lock(g_pso_variant_mtx);
-    if (PsoVariant* v = find(pso, sig, debug_vs, clamp, topo)) {  // another recording thread was first
+    if (PsoVariant* v = find_pso_variant(pso, sig, debug_vs, clamp, topo, instu, vis_fs)) {  // another thread was first
         gfx_build_discard(cached);
         return v;
     }
@@ -228,11 +248,15 @@ PsoVariant* add_pso_variant(MlrMTLRenderPipelineState* pso, const RtSignature& s
     v->sig = sig;
     v->debug_vs = debug_vs;
     v->clamp = clamp;
+    v->vis_fs = vis_fs;
     v->topo = topo;
+    v->instu = instu;
     if (cached != VK_NULL_HANDLE) {
         v->slot.value = cached;
     } else {
-        g_pso_pool.submit(v->slot, std::move(b), nullptr, background);
+        // Uniform-instance variants too: kAside is only built in spare time, which a warm device never has (0.5.22:
+        // 2 variants in a whole session). resolve_alt_variant never waits for one.
+        g_pso_pool.submit(v->slot, std::move(b), nullptr, background, BuildRank::kCreated);
     }
     v->next = pso->variants.load(std::memory_order_relaxed);
     pso->variants.store(v, std::memory_order_release);
@@ -246,20 +270,26 @@ PsoVariant* add_pso_variant(MlrMTLRenderPipelineState* pso, const RtSignature& s
 VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, bool debug_vs,
                                bool clamp, VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
     const RtSignature& sig = (enc->active_render_pass != VK_NULL_HANDLE) ? enc->active_sig : pso->sig;
-    constexpr auto find = [](const MlrMTLRenderPipelineState* p, const RtSignature& s, bool dvs, bool cl,
-                             VkPrimitiveTopology t) -> PsoVariant* {
-        for (PsoVariant* v = p->variants.load(std::memory_order_acquire); v; v = v->next) {
-            if (v->clamp == cl && v->topo == t && v->debug_vs == dvs && v->sig == s) return v;
-        }
-        return nullptr;
-    };
     const DrawWait waits = debug_vs ? DrawWait::kDebugVs : draw_waits_because(enc, pso);
-    PsoVariant* v = find(pso, sig, debug_vs, clamp, topo);
+    PsoVariant* v = find_pso_variant(pso, sig, debug_vs, clamp, topo, nullptr, kVisFsNone);
     if (!v) {
         const bool background = waits == DrawWait::kNo || (can_be_put_off(waits) && !enc->draws_wait);
-        v = add_pso_variant(pso, sig, debug_vs, clamp, topo, background, find);
+        v = add_pso_variant(pso, sig, debug_vs, clamp, topo, background);
     }
     return gfx_slot_pipeline(v->slot, enc, waits);
+}
+
+// The pipeline's variant with another vertex stage (`instu`) or fragment stage (`vis_fs`) for this pass, or null while
+// the background pool is still building it, or after its compile failed. Never waited for: the ordinary draw is
+// already correct. Clamp as resolve_pso_pipeline chooses it.
+VkPipeline resolve_alt_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, VkPrimitiveTopology topo,
+                               InstuPatchState* instu, uint8_t vis_fs) {
+    const RtSignature& sig = (enc->active_render_pass != VK_NULL_HANDLE) ? enc->active_sig : pso->sig;
+    const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 &&
+                       g_depth_clamp_allowed.load(std::memory_order_relaxed);
+    PsoVariant* v = find_pso_variant(pso, sig, false, clamp, topo, instu, vis_fs);
+    if (!v) v = add_pso_variant(pso, sig, false, clamp, topo, /*background=*/true, instu, vis_fs);
+    return v->slot.pending() ? VK_NULL_HANDLE : v->slot.value;
 }
 
 VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
@@ -327,6 +357,29 @@ VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderP
     return render_pso_main_pipeline(enc, pso, DrawWait::kNoVariant);
 }
 
+// Back to the encoder's ordinary pipeline after a uniform-instance or visibility-marking variant was bound (caller
+// holds the recording lock). Called before every draw's state is flushed; a draw that is about to use the same variant
+// again (alt_wanted_pipeline) keeps it, so a run of such draws binds once.
+void rebind_after_alt_locked(MlrMTLRenderCommandEncoder* enc) {
+    if (!enc || enc->alt_bound_pipeline == VK_NULL_HANDLE) return;
+    if (enc->alt_bound_pipeline == enc->alt_wanted_pipeline) return;
+    if (enc->bound_pipeline != VK_NULL_HANDLE) {
+        vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, enc->bound_pipeline);
+        hot_add(kHotPipeBinds);
+    }
+    enc->alt_bound_pipeline = VK_NULL_HANDLE;
+    enc->vb_pipe_rebound = true;
+}
+
+// Binds the variant this draw uses, after its other state was flushed. bound_pipeline stays the ordinary pipeline.
+void bind_alt_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline pipe) {
+    if (enc->alt_bound_pipeline == pipe) return;
+    vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    hot_add(kHotPipeBinds);
+    enc->alt_bound_pipeline = pipe;
+    enc->vb_pipe_rebound = true;
+}
+
 // Sets the primitive type of one draw (cmd_set_primitive_type) and, for points and lines, binds the pipeline's variant of
 // that topology class; the encoder's own pipeline is bound again when the scope ends. Until 0.3.8 point and line draws
 // were dropped. Held under the recording lock, around the draw. A vertex shader that writes no [[point_size]] leaves
@@ -335,6 +388,7 @@ struct PrimitiveClassScope {
     MlrMTLRenderCommandEncoder* enc;
     bool ok = true, swapped = false;
     PrimitiveClassScope(MlrMTLRenderCommandEncoder* e, uint64_t prim, bool no_raster) : enc(e) {
+        rebind_after_alt_locked(enc);
         ok = cmd_set_primitive_type(enc->rec, prim, no_raster);
         MlrMTLRenderPipelineState* pso = enc->active_pso;
         if (!ok || no_raster || prim > 2 || !pso) return;
@@ -366,6 +420,7 @@ struct PrimitiveClassScope {
         if (!swapped) return;
         const VkPipeline p = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
         if (p != VK_NULL_HANDLE) vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        enc->alt_bound_pipeline = VK_NULL_HANDLE;
     }
     PrimitiveClassScope(const PrimitiveClassScope&) = delete;
     PrimitiveClassScope& operator=(const PrimitiveClassScope&) = delete;

@@ -2324,6 +2324,20 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     // alone, at either resolution), then the basic passes below.
     bool enlarge_only = false;  // the player's Off (kImplOff): the basic passes without history or motion
     if (s->temporal) {
+        // Test automation (machlator_env.txt): MACHLATOR_MTLFX_UPSCALER=<id> wins over the player's choice. Read late
+        // on purpose (the first temporal encode is long after the startup env files): the file always applies.
+        static const bool s_env_impl_once = [] {
+            const char* e = std::getenv("MACHLATOR_MTLFX_UPSCALER");
+            if (e && *e) {
+                const int v = std::atoi(e);
+                if (v >= static_cast<int>(kImplSgsr2) && v <= static_cast<int>(kImplLiteNpu)) {
+                    g_impl.store(static_cast<uint32_t>(v), std::memory_order_relaxed);
+                    MLR_LOGI(kTag, "MetalFX temporal upscaler: %s forced by MACHLATOR_MTLFX_UPSCALER", kImplNames[v]);
+                }
+            }
+            return true;
+        }();
+        (void)s_env_impl_once;
         uint32_t impl = g_impl.load(std::memory_order_relaxed);  // Vela FSR 4 that cannot run continues as FSR 3.1
         // MLR_VELA_FSR4=1: Vela's FSR 4 in place of FSR 3.1 / FSR 4 (a player's SGSR 2 stays).
         static const bool s_vela_env = ::machlator::gfx::vela::wanted();

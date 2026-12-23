@@ -1970,6 +1970,33 @@ bool is_turnip_driver(const RunnerConfig& cfg) {
            (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
 }
 
+// Cronos: The New Dawn on Turnip: the switches its frame rate was measured with (AYN Odin 3, Adreno 830). Only what is
+// not set already: a value from the launcher or from machlator_env.txt wins.
+bool is_cronos(const RunnerConfig& cfg) { return cfg.bundle_id == "com.bloober.Cronos"; }
+
+void apply_cronos_defaults(const RunnerConfig& cfg, bool turnip) {
+    if (!is_cronos(cfg) || !turnip) return;
+    static constexpr const char* kDefaults[][2] = {
+        {"MACHLATOR_VIS_MARK", "1"},        // occlusion results from the fragment shader, no query drains
+        {"MACHLATOR_VIS_MARK_COUNT", "0"},
+        {"MACHLATOR_DRAW_MERGE", "1"},      // volumetric fog slices in one instanced draw
+        {"MACHLATOR_RP_MERGE", "1"},
+        {"MACHLATOR_HEAP_RESERVE", "1"},    // heap blocks made ahead, off the game's threads
+        {"MACHLATOR_CLOCK_STARVED", "2"},   // CPU clock raised while the GPU waits for it
+        // The helper-pixel guard was made for Resident Evil Village and adds two quad swaps to every texture read of a
+        // pixel shader; Cronos never lost the GPU without it.
+        {"MACHLATOR_TURNIP_HELPER_TEX", "0"},
+    };
+    for (const auto& d : kDefaults) ::setenv(d[0], d[1], 0);
+    // Shadow cascades kept between frames: the engine's own switch. A line the player wrote for it stays.
+    const char* own = std::getenv("MACHLATOR_UE_PROFILE_CVARS");
+    const std::string cvars = own ? own : "";
+    if (cvars.find("r.Shadow.CSMCaching") == std::string::npos) {
+        ::setenv("MACHLATOR_UE_PROFILE_CVARS", (cvars + (cvars.empty() ? "" : "\n") + "r.Shadow.CSMCaching=1").c_str(), 1);
+    }
+    MLR_LOGI(kTag, "Cronos: performance defaults for Turnip applied where nothing else was set");
+}
+
 // The launcher's switch "MACHLATOR_TURNIP_NO_SCALAR_ALU" (configure_driver).
 bool no_scalar_alu_wanted() {
     const char* v = std::getenv("MACHLATOR_TURNIP_NO_SCALAR_ALU");
@@ -2031,12 +2058,19 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.dump_all_fallback_air = cfg.shader_debug;
     mdo.swap_fullscreen_debug_vs = cfg.shader_debug;
     mdo.perf_diagnostics = cfg.perf_diagnostics;
+    if (const char* text = std::getenv("MACHLATOR_PERF_DIAG")) {
+        if (std::strcmp(text, "1") == 0) {
+            mdo.perf_diagnostics = true;
+            MLR_LOGI(kTag, "Performance diagnostics: on (MACHLATOR_PERF_DIAG)");
+        }
+    }
     apply_ab_switches(cfg, mdo);
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs;
     if (cfg.gpu_breadcrumbs) MLR_LOGW(kTag, "GPU breadcrumbs: forensic, every run (launcher Debug switch; slower)");
     mdo.gbuffer_null_fs = m.gbuffer_null_fs;
     mdo.gbuffer_null_vs = m.gbuffer_null_vs;
+    mdo.gbuffer_raster_discard = m.gbuffer_raster_discard;
     mdo.heap_placement = m.heap_placement;
     mdo.heap_aliasing = m.heap_aliasing;
     // docs/memory-8gb.md: below 10 GiB of game memory (an 8 GB phone on Auto, the 8/6/4 GB settings, the 8 GB phone
@@ -2074,6 +2108,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     // Launcher Debug "Draw bounds check" (Adreno 830 DEVICE_LOST hunt): logged by the Metal layer when it turns on.
     mdo.draw_bounds_check = (cfg.ab_flags & RunnerConfig::kExpDrawBounds) != 0;
     mdo.placement_heap_textures = (cfg.ab_flags & RunnerConfig::kExpHeapTextures) != 0;
+    // Test automation (machlator_env.txt): the launcher Debug switch in env form, for A/B runs straight from tools.
+    if (const char* v = std::getenv("MACHLATOR_TEX_PLACE")) mdo.placement_heap_textures = v[0] == '1';
     mdo.slot_quarantine = m.slot_quarantine;
     // 0.1.76 launcher Debug switch of the texture garbage hunt (Lies of P / Stray).
     if (cfg.ab_flags & RunnerConfig::kExpBarriersAll) mdo.sync_test_sites |= 15u;  // rpbegin, rpend, dispatch, blit
@@ -2087,6 +2123,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     // its bit 0x20 is "Wait for the GPU at every commit" since 0.4.53.
     // The launcher's Debug switch (Auto / Off / On); logged by the Metal layer once the GPU is known.
     mdo.split_indexed_draws = cfg.split_indexed_draws <= 2 ? cfg.split_indexed_draws : 0;
+    // Test automation (machlator_env.txt): the same switch in env form, for A/B runs straight from tools.
+    if (const char* v = std::getenv("MACHLATOR_SPLIT_INDEXED_DRAWS"); v && v[0] >= '0' && v[0] <= '3' && v[1] == '\0') {
+        mdo.split_indexed_draws = static_cast<uint32_t>(v[0] - '0');
+    }
     mdo.split_indexed_threshold = m.split_indexed_threshold;
     mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
     const char* relaxed_list = profile ? profile->relaxed_precision_shaders() : nullptr;
@@ -2101,6 +2141,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     if (!m.thermal_guard) {
         MLR_LOGW(kTag, "machlator_no_thermal_guard exists: the thermal guard is off whatever the game's settings say");
         gfx::metal::set_thermal_guard(false);
+    }
+    if (const char* v = std::getenv("MACHLATOR_THERMAL_GUARD"); v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "1") == 0)) {
+        gfx::metal::set_thermal_guard(std::strcmp(v, "1") == 0);
+        MLR_LOGW(kTag, "Thermal guard: %s (MACHLATOR_THERMAL_GUARD)", std::strcmp(v, "1") == 0 ? "on" : "off");
     }
     if (cfg.ab_flags & RunnerConfig::kExpRtGpuFamily) gfx::metal::set_rt_gpu_family(true);
     MLR_LOGI("MLR_RUN", "MetalFX Frame Interpolation is reported as supported; the generator is a launcher / in-game "
@@ -2297,7 +2341,47 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
 // there). The PSO compile run presents nothing. Without the player's Lossless.dll frame generation is unavailable in
 // the run (the launcher and the in-game panel say so).
 void configure_frame_generation(const RunnerConfig& cfg) {
-    gfx::framegen::set_live(cfg.frame_gen, cfg.fg_flow_percent, cfg.fg_performance);
+    uint32_t frame_gen = cfg.frame_gen;
+    uint32_t flow_percent = cfg.fg_flow_percent;
+    bool performance = cfg.fg_performance;
+    auto env_long = [](const char* name, long lo, long hi, long& out) {
+        const char* text = std::getenv(name);
+        if (!text || !*text) return false;
+        char* end = nullptr;
+        const long value = std::strtol(text, &end, 10);
+        if (end == text || *end != '\0' || value < lo || value > hi) {
+            MLR_LOGW(kTag, "%s='%s' not in %ld..%ld: ignored", name, text, lo, hi);
+            return false;
+        }
+        out = value;
+        return true;
+    };
+    long value = 0;
+    if (env_long("MACHLATOR_FRAMEGEN", 0, 3, value) && (value == 0 || value == 2 || value == 3)) {
+        frame_gen = static_cast<uint32_t>(value);
+        MLR_LOGI(kTag, "Frame generation: multiplier %u (MACHLATOR_FRAMEGEN)", frame_gen);
+    }
+    if (env_long("MACHLATOR_FG_FLOW", 25, 100, value)) {
+        flow_percent = static_cast<uint32_t>(value);
+        MLR_LOGI(kTag, "Frame generation: motion flow %u%% (MACHLATOR_FG_FLOW)", flow_percent);
+    }
+    if (env_long("MACHLATOR_FG_PERF", 0, 1, value)) {
+        performance = value != 0;
+        MLR_LOGI(kTag, "Frame generation: performance mode %s (MACHLATOR_FG_PERF)", performance ? "on" : "off");
+    }
+    if (env_long("MACHLATOR_FG_ENGINE", 0, 1, value)) {
+        gfx::metal::set_present_fg_engine(static_cast<uint32_t>(value));
+        MLR_LOGI(kTag, "Frame generation: engine %s (MACHLATOR_FG_ENGINE)", value == 1 ? "FSR 3.1" : "LSFG");
+    }
+    if (env_long("MACHLATOR_PRESENT_UNLOCKED", 0, 1, value)) {
+        gfx::metal::set_present_unlocked(value != 0);
+        MLR_LOGI(kTag, "Present mode: %s (MACHLATOR_PRESENT_UNLOCKED)", value ? "unlocked" : "locked");
+    }
+    if (env_long("MACHLATOR_FPS_LIMIT", 0, 240, value)) {
+        gfx::metal::set_fps_limit(static_cast<uint32_t>(value));
+        MLR_LOGI(kTag, "Frame rate limit: %ld fps (MACHLATOR_FPS_LIMIT)", value);
+    }
+    gfx::framegen::set_live(frame_gen, flow_percent, performance);
     gfx::framegen::Config fgc;
     if (!cfg.pso_warmup_only) fgc.dll_path = cfg.lsfg_dll;
     fgc.display_hz = cfg.display_hz;
@@ -2933,6 +3017,7 @@ int run_game(const RunnerConfig& cfg) {
     }
     // prepare_process has now applied both launch-script and user environment variables.
     const bool turnip = is_turnip_driver(cfg);
+    apply_cronos_defaults(cfg, turnip);  // before anything reads the switches
     const auto tu = turnip_options(cfg.tu_debug, cfg.tu_autotune_algo, cfg.ir3_shader_debug, turnip, markers.turnip_gmem);
     configure_metal(cfg, markers, profile, tu);
     // Here: the switch is known, and the threads that exist now are Android's and the launcher's. This thread becomes

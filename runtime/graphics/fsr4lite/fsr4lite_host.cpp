@@ -142,6 +142,10 @@ std::shared_ptr<Context> build(vk::VkContext* vk, uint32_t out_w, uint32_t out_h
         std::lock_guard lock(g_mtx);
         dir = g_npu_dir;
     }
+    if (dir.empty()) {
+        // Test automation (machlator_env.txt): the pack folder straight, without the launcher's Components.
+        if (const char* e = std::getenv("MACHLATOR_NPU_DIR")) dir = e;
+    }
     std::thread([c, d, dir] {
         pthread_setname_np(pthread_self(), "mlr_fsr4l_make");
         setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);  // the game goes first

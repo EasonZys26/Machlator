@@ -14,7 +14,8 @@ inline constexpr uint32_t kVisNoQuery = UINT32_MAX;
 struct VisQuery {
     uint64_t offset;
     uint32_t mode;   // MTLVisibilityResultMode: 1 Boolean, 2 Counting
-    uint32_t query;  // index in the pass's pool, or kVisNoQuery
+    uint32_t query;  // hardware query in the pass's pool whose result is copied, or kVisNoQuery
+    uint32_t mark = kVisNoQuery;  // shader-marked slot in the pool's mark_buf to copy instead, or kVisNoQuery
 };
 
 // A draw was left out while `query` counted, because its pipeline is still being built. The count is then lower than what the

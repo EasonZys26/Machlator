@@ -517,6 +517,15 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              d[2], d[3], d[4], d[5], d[6]);
     s_sw = sw;
     s_sns = sns;
+    {
+        static uint64_t s_mg = 0, s_mf = 0;
+        const uint64_t mg = g_stat_rp_merged.load(std::memory_order_relaxed);
+        const uint64_t mf = g_stat_rp_merge_flush.load(std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Pass merging %.1fs: %.1f merged/frame, %.1f deferred-end flushes/frame", secs,
+                 static_cast<double>(mg - s_mg) / f, static_cast<double>(mf - s_mf) / f);
+        s_mg = mg;
+        s_mf = mf;
+    }
     // Store actions named after the pass began: what the game asked against what was done (all stored).
     {
         static uint64_t s_ls[3][2]{};
@@ -818,6 +827,7 @@ struct Present {
     int64_t ns = 0;          // CLOCK_MONOTONIC (VkContext::now_ns)
     uint64_t alloc_ns = 0;   // VkContext::alloc_busy_ns() at that present
 };
+std::mutex g_frames_mtx;  // what on_present writes and the report's thread reads: the ring, g_long*
 Present g_ring[kRing];
 uint64_t g_last_frame = 0;
 // Long frames of the window: present-to-present >= 50 ms.
@@ -830,6 +840,7 @@ std::string g_long_list;  // "120 ms (alloc 45.1)" for the first ones of the win
 void on_present(uint64_t frame, int64_t now) {
     if (!g_vk) return;
     const uint64_t busy = g_vk->alloc_busy_ns();
+    std::lock_guard lk(g_frames_mtx);
     const Present& prev = g_ring[(frame - 1) % kRing];
     if (frame > 1 && prev.frame == frame - 1) {
         const int64_t iv = now - prev.ns;
@@ -889,6 +900,7 @@ void log_gpu_allocator(double secs) {
              "large, %llu no fit, %llu unpooled type, "
              "%llu images the driver wants alone | dedicated memory freed on the allocator's thread: %llu (%.1f MiB, "
              "%.1f ms) | large buffers in a released one's memory %llu (%.1f MiB), kept for the next ones %llu (%.1f MiB) | "
+             "large images in a released one's memory %llu (%.1f MiB), kept %llu (%.1f MiB) | "
              "textures zeroed at creation %llu (%.1f MiB) | pools: %s",
              secs, s.pools, static_cast<unsigned long long>(s.blocks), mib(s.block_bytes), mib(s.mapped_block_bytes),
              mib(s.used_bytes), static_cast<unsigned long long>(s.live), mib(s.free_bytes), mib(s.largest_free),
@@ -901,8 +913,13 @@ void log_gpu_allocator(double secs) {
              static_cast<unsigned long long>(s.queued_frees), mib(s.queued_free_bytes),
              static_cast<double>(s.queued_free_ns) * 1e-6, static_cast<unsigned long long>(s.reused),
              mib(s.reused_bytes), static_cast<unsigned long long>(s.kept), mib(s.kept_bytes),
+             static_cast<unsigned long long>(s.reused_img), mib(s.reused_img_bytes),
+             static_cast<unsigned long long>(s.kept_img), mib(s.kept_img_bytes),
              static_cast<unsigned long long>(tex - s_prev_tex),
              mib(tex_bytes - s_prev_tex_bytes), s.per_pool.c_str());
+    if (!s.live_sizes.empty()) {
+        MLR_LOGI(kTag, "GPU allocator live ranges by size: %s", s.live_sizes.c_str());
+    }
     s_prev_tex = tex;
     s_prev_tex_bytes = tex_bytes;
 }
@@ -926,6 +943,7 @@ void log_window(double secs, uint64_t frames) {
                       static_cast<unsigned long long>(w.free_n[k]), ms(w.free_ns[k]));
         kinds += b;
     }
+    std::lock_guard lk(g_frames_mtx);
     const std::string long_list = g_long_list;
     const uint64_t n_long = g_long, n_long_100 = g_long_100, n_long_alloc = g_long_with_alloc;
     const int64_t longest = g_longest_ns;
@@ -983,19 +1001,46 @@ void log_window(double secs, uint64_t frames) {
 void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     struct Snap {
         uint64_t stood, cs_ns, cs, create_ns, translate_ns, translated, skipped, built, sims;
+        uint64_t alloc_ns, bind_ns, sparse_ns, io_ns, io_bytes, majflt;  // wave 1.2: memory / IO attribution
+        uint64_t memops_ns, minflt;  // wave 1.3: mmap family thread-time, minor faults (first-touch zeroing)
+        uint64_t mo_ns[4], mo_bytes[4];  // wave 4.1: per-op split (0=mmap 1=munmap 2=mprotect 3=madvise)
     };
     static Snap prev{};
     constexpr auto r = std::memory_order_relaxed;
     g_pso_pool.hurry(false);  // a picture: the game is no longer loading (pso_create_in_background)
     const auto& s = g_pso_pool.stats;
+    uint64_t io_ns = 0, io_calls = 0, io_bytes = 0;
+    machlator::darwin::io_read_stats(io_ns, io_calls, io_bytes);
+    // Major faults of the whole process (mmap'ed file reads never pass through read/pread): getrusage is a cheap
+    // syscall, once a present.
+    struct rusage ru {};
+    uint64_t majflt = 0, minflt = 0;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        majflt = static_cast<uint64_t>(ru.ru_majflt);
+        minflt = static_cast<uint64_t>(ru.ru_minflt);
+    }
+    uint64_t memops_ns = 0;
+    machlator::darwin::mem_ops_stats(memops_ns);
+    uint64_t mo_ns[4] = {}, mo_bytes[4] = {};
+    machlator::darwin::mem_ops_stats_per_op(mo_ns, mo_bytes);
     const Snap cur{s.stood_ns.load(r),          g_cs_dispatch_compile_ns.load(r), g_cs_dispatch_compiles.load(r),
                    g_pso_create_wait_ns.load(r), g_shader_translate_ns.load(r),    shader_translation_total(),
                    g_gfx_skipped_draws.load(r),  s.by_pool.load(r) + s.by_caller.load(r),
-                   g_cs_left_out_dispatches.load(r)};
+                   g_cs_left_out_dispatches.load(r),
+                   g_vk ? g_vk->alloc_busy_ns() : 0, g_vk ? g_vk->bind_busy_ns() : 0, g_vk ? g_vk->sparse_busy_ns() : 0,
+                   io_ns, io_bytes, majflt, memops_ns, minflt,
+                   {mo_ns[0], mo_ns[1], mo_ns[2], mo_ns[3]}, {mo_bytes[0], mo_bytes[1], mo_bytes[2], mo_bytes[3]}};
     const Snap d{cur.stood - prev.stood,               cur.cs_ns - prev.cs_ns,           cur.cs - prev.cs,
                  cur.create_ns - prev.create_ns,       cur.translate_ns - prev.translate_ns,
                  cur.translated - prev.translated,     cur.skipped - prev.skipped,       cur.built - prev.built,
-                 cur.sims - prev.sims};
+                 cur.sims - prev.sims,
+                 cur.alloc_ns - prev.alloc_ns,         cur.bind_ns - prev.bind_ns,       cur.sparse_ns - prev.sparse_ns,
+                 cur.io_ns - prev.io_ns,               cur.io_bytes - prev.io_bytes,     cur.majflt - prev.majflt,
+                 cur.memops_ns - prev.memops_ns,        cur.minflt - prev.minflt,
+                 {cur.mo_ns[0] - prev.mo_ns[0], cur.mo_ns[1] - prev.mo_ns[1], cur.mo_ns[2] - prev.mo_ns[2],
+                  cur.mo_ns[3] - prev.mo_ns[3]},
+                 {cur.mo_bytes[0] - prev.mo_bytes[0], cur.mo_bytes[1] - prev.mo_bytes[1],
+                  cur.mo_bytes[2] - prev.mo_bytes[2], cur.mo_bytes[3] - prev.mo_bytes[3]}};
     prev = cur;
     if (prev_present == 0 || now - prev_present < 100'000'000) return;
     static uint64_t s_n = 0;
@@ -1004,21 +1049,158 @@ void note_frame_gap(int64_t now, int64_t prev_present, uint64_t frame) {
     MLR_LOGW(kTag, "Late frame #%llu: %.0f ms after the one before (frame %llu). In that time: draws stood %.0f ms for render "
              "pipelines, %llu compute pipelines built at their dispatch in %.0f ms, creating calls waited %.0f ms, %llu shaders "
              "translated in %.0f ms (several threads together) | %llu render pipelines built, %llu draws and %llu particle "
-             "simulations left out",
+             "simulations left out | memory: alloc/free %.1f ms, binds %.1f ms, sparse %.1f ms, mmap-family %.1f ms | "
+             "IO: read/pread %.1f ms (%.1f MiB), major faults %llu, minor faults %llu",
              static_cast<unsigned long long>(s_n), ms(static_cast<uint64_t>(now - prev_present)),
              static_cast<unsigned long long>(frame), ms(d.stood), static_cast<unsigned long long>(d.cs), ms(d.cs_ns),
              ms(d.create_ns), static_cast<unsigned long long>(d.translated), ms(d.translate_ns),
              static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.skipped),
-             static_cast<unsigned long long>(d.sims));
+             static_cast<unsigned long long>(d.sims), ms(d.alloc_ns), ms(d.bind_ns), ms(d.sparse_ns), ms(d.memops_ns),
+             ms(d.io_ns), static_cast<double>(d.io_bytes) / (1024.0 * 1024.0),
+             static_cast<unsigned long long>(d.majflt), static_cast<unsigned long long>(d.minflt));
+    if (d.memops_ns >= 20'000'000) {  // a storm worth naming: which syscall and how much memory it moved
+        MLR_LOGW(kTag, "Late frame #%llu mmap detail: mmap %.1f ms (%.0f MiB), munmap %.1f ms (%.0f MiB), mprotect "
+                 "%.1f ms, madvise %.1f ms (%.0f MiB)", static_cast<unsigned long long>(s_n), ms(d.mo_ns[0]),
+                 static_cast<double>(d.mo_bytes[0]) / (1024.0 * 1024.0), ms(d.mo_ns[1]),
+                 static_cast<double>(d.mo_bytes[1]) / (1024.0 * 1024.0), ms(d.mo_ns[2]), ms(d.mo_ns[3]),
+                 static_cast<double>(d.mo_bytes[3]) / (1024.0 * 1024.0));
+    }
 }
 
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
 // present_after_commit).
-void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
+// --- Memory watch: the numbers the low memory killer decides by, sampled off the game threads ---------------------
+// The perf log's own /proc reads are point-in-time, once a window: a zone load can eat 2 GiB and swap it back
+// between two lines and the log would never know (Cronos, 2026-12-20: MemAvailable 1618 -> 414 MiB in 40 s, then the
+// killer). This thread samples /proc/meminfo once a second (MemAvailable, the window's lowest value, swap) and scans
+// the app's processes every ten (RSS/PSS of the game process AND the launcher: the killer sums them, the log used to
+// show only the game's own RSS). It touches nothing but its own atomics, so it is safe across teardown; reading two
+// small files a second costs nothing next to a frame.
+namespace memwatch {
+std::atomic<long> g_avail_mib{-1};
+std::atomic<long> g_min_avail_mib{-1};  // lowest MemAvailable since the log line last took it
+std::atomic<long> g_swap_total_mib{-1}, g_swap_free_mib{-1};
+struct ProcMem {
+    std::string label;
+    long rss_mib = -1, pss_mib = -1;
+};
+std::mutex g_procs_mtx;
+std::vector<ProcMem> g_procs;
+
+bool read_meminfo(long& avail_kb, long& swap_total_kb, long& swap_free_kb) {
+    FILE* f = std::fopen("/proc/meminfo", "re");
+    if (!f) return false;
+    avail_kb = swap_total_kb = swap_free_kb = -1;
+    char line[160];
+    while (std::fgets(line, sizeof(line), f)) {
+        long v = 0;
+        if (std::sscanf(line, "MemAvailable: %ld", &v) == 1) avail_kb = v;
+        else if (std::sscanf(line, "SwapTotal: %ld", &v) == 1) swap_total_kb = v;
+        else if (std::sscanf(line, "SwapFree: %ld", &v) == 1) swap_free_kb = v;
+    }
+    std::fclose(f);
+    return avail_kb >= 0;
+}
+
+long read_kb_field(const char* path, const char* key) {
+    FILE* f = std::fopen(path, "re");
+    if (!f) return -1;
+    char pat[64];
+    std::snprintf(pat, sizeof(pat), "%s: %%ld", key);
+    long out = -1;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        long v = 0;
+        if (std::sscanf(line, pat, &v) == 1) {
+            out = v;
+            break;
+        }
+    }
+    std::fclose(f);
+    return out;
+}
+
+std::string read_cmdline(const char* path) {
+    char buf[256];
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return {};
+    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return {};
+    buf[n] = 0;
+    return std::string(buf);  // up to the first NUL: the process name without arguments
+}
+
+void scan_procs() {
+    static const std::string prefix = [] {
+        const std::string own = read_cmdline("/proc/self/cmdline");
+        const size_t colon = own.find(':');
+        return colon == std::string::npos ? own : own.substr(0, colon);
+    }();
+    if (prefix.empty()) return;
+    DIR* d = opendir("/proc");
+    if (!d) return;
+    std::vector<ProcMem> out;
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char path[64];
+        std::snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
+        const std::string cl = read_cmdline(path);
+        if (cl.compare(0, prefix.size(), prefix) != 0) continue;
+        if (cl.size() > prefix.size() && cl[prefix.size()] != ':') continue;  // another app with the same head
+        ProcMem pm;
+        pm.label = cl.size() == prefix.size() ? "main" : cl.substr(prefix.size() + 1);
+        std::snprintf(path, sizeof(path), "/proc/%s/status", e->d_name);
+        const long rss = read_kb_field(path, "VmRSS");
+        pm.rss_mib = rss < 0 ? -1 : rss >> 10;
+        // Only for diagnostics: the kernel walks every page of the process under its memory map's lock (4 GiB in
+        // Cronos), and the game's threads that map memory or fault a page in stand meanwhile: a late frame every 10 s.
+        std::snprintf(path, sizeof(path), "/proc/%s/smaps_rollup", e->d_name);
+        const long pss = g_perf_diag ? read_kb_field(path, "Pss") : -1;
+        pm.pss_mib = pss < 0 ? -1 : pss >> 10;
+        out.push_back(std::move(pm));
+    }
+    closedir(d);
+    std::lock_guard lk(g_procs_mtx);
+    g_procs = std::move(out);
+}
+
+void watch_main() {
+    int tick = 0;
+    for (;;) {
+        long avail = -1, st = -1, sf = -1;
+        if (read_meminfo(avail, st, sf)) {
+            const long mib = avail >> 10;
+            g_avail_mib.store(mib, std::memory_order_relaxed);
+            if (st >= 0) g_swap_total_mib.store(st >> 10, std::memory_order_relaxed);
+            if (sf >= 0) g_swap_free_mib.store(sf >> 10, std::memory_order_relaxed);
+            long cur = g_min_avail_mib.load(std::memory_order_relaxed);
+            while ((cur < 0 || mib < cur) &&
+                   !g_min_avail_mib.compare_exchange_weak(cur, mib, std::memory_order_relaxed)) {
+            }
+        }
+        if (tick % 10 == 0) scan_procs();
+        ++tick;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+}
+
+void ensure_started() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread t(watch_main);
+        t.detach();
+    });
+}
+}  // namespace memwatch
+
+// The report of a window; frame_report_thread only, but for the first call.
+void report_frame_window(uint64_t frames_now, uint64_t draws_now) {
     struct Snap {
         int64_t ns = 0;
         uint64_t frames = 0, draws = 0, busy = 0, cbs = 0, wc = 0, wc_ns = 0, h = 0, sh = 0, ph = 0, l = 0, sig = 0;
         uint64_t pipe_ns = 0, tr_ns = 0, pipes = 0;
+        uint64_t instu_draws = 0, instu_eligible = 0, instu_indices = 0, instu_eligible_indices = 0, instu_extra = 0;
     };
     static Snap prev;
     Snap cur;
@@ -1037,12 +1219,17 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     cur.pipe_ns = g_pipeline_compile_ns.load(std::memory_order_relaxed);
     cur.tr_ns = g_shader_translate_ns.load(std::memory_order_relaxed);
     cur.pipes = g_pipelines_created.load(std::memory_order_relaxed);
+    cur.instu_draws = g_instu_draws.load(std::memory_order_relaxed);
+    cur.instu_eligible = g_instu_eligible_draws.load(std::memory_order_relaxed);
+    cur.instu_indices = g_instu_indices.load(std::memory_order_relaxed);
+    cur.instu_eligible_indices = g_instu_eligible_indices.load(std::memory_order_relaxed);
+    cur.instu_extra = g_instu_extra_instance_draws.load(std::memory_order_relaxed);
     if (prev.ns == 0) {
         prev = cur;
         return;
     }
     const int64_t dt = cur.ns - prev.ns;
-    if (dt < 10000000000LL) return;
+    if (dt <= 0) return;
     const double secs = static_cast<double>(dt) * 1e-9;
     const uint64_t df = std::max<uint64_t>(1, cur.frames - prev.frames);
     auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
@@ -1062,7 +1249,59 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.h - prev.h), static_cast<unsigned long long>(cur.sh - prev.sh),
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),
              static_cast<unsigned long long>(cur.sig - prev.sig));
+    if (g_draw_merge) {
+        static uint64_t s_runs = 0, s_draws = 0, s_elig = 0;
+        const uint64_t runs = g_merge_runs.load(std::memory_order_relaxed), draws = g_merge_draws.load(std::memory_order_relaxed),
+                       elig = g_merge_eligible.load(std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Draw merging %.1fs per frame: %.1f instanced draws took in %.1f more (%.1f began on their own)", secs,
+                 static_cast<double>(runs - s_runs) / static_cast<double>(df),
+                 static_cast<double>(draws - s_draws) / static_cast<double>(df),
+                 static_cast<double>(elig - s_elig) / static_cast<double>(df));
+        s_runs = runs;
+        s_draws = draws;
+        s_elig = elig;
+    }
+    if (g_instu_on) {
+        const double instu_draws = static_cast<double>(cur.instu_draws - prev.instu_draws) / static_cast<double>(df);
+        const double instu_eligible = static_cast<double>(cur.instu_eligible - prev.instu_eligible) / static_cast<double>(df);
+        const double instu_indices = static_cast<double>(cur.instu_indices - prev.instu_indices) / static_cast<double>(df);
+        const double instu_eligible_indices =
+            static_cast<double>(cur.instu_eligible_indices - prev.instu_eligible_indices) / static_cast<double>(df);
+        const double instu_extra = static_cast<double>(cur.instu_extra - prev.instu_extra) / static_cast<double>(df);
+        MLR_LOGI(kTag, "Uniform instance %.1fs: draws/frame %.1f (of eligible %.1f), indices/frame %.1fk of %.1fk, "
+                 "extra instance draws/frame %.1f, variants ready %llu / building %u / refused %llu", secs,
+                 instu_draws, instu_eligible, instu_indices / 1000.0, instu_eligible_indices / 1000.0, instu_extra,
+                 static_cast<unsigned long long>(g_instu_variants_ready.load(std::memory_order_relaxed)),
+                 g_instu_building.load(std::memory_order_relaxed),
+                 static_cast<unsigned long long>(g_instu_refused.load(std::memory_order_relaxed)));
+    }
     log_device_thermal_state();
+    {
+        memwatch::ensure_started();
+        const long avail = memwatch::g_avail_mib.load(std::memory_order_relaxed);
+        const long mn = memwatch::g_min_avail_mib.exchange(avail, std::memory_order_relaxed);
+        const long swap_t = memwatch::g_swap_total_mib.load(std::memory_order_relaxed);
+        const long swap_f = memwatch::g_swap_free_mib.load(std::memory_order_relaxed);
+        std::string procs;
+        {
+            std::lock_guard lk(memwatch::g_procs_mtx);
+            for (const memwatch::ProcMem& p : memwatch::g_procs) {
+                char b[96];
+                std::snprintf(b, sizeof(b), "%s%s %ld/%ld", procs.empty() ? "" : ", ", p.label.c_str(), p.rss_mib,
+                              p.pss_mib);
+                procs += b;
+            }
+        }
+        MLR_LOGI(kTag, "Mem watch %.1fs: MemAvailable %ld MiB (window min %ld) | swap used %ld of %ld MiB | RSS/PSS "
+                 "MiB: %s | heap reserve standing %llu MiB | heap textures counted twice %llu MiB | game textures "
+                 "%llu MiB in %llu | textures zeroed at creation, run: %.0f MiB",
+                 secs, avail, mn, swap_t >= 0 && swap_f >= 0 ? swap_t - swap_f : -1, swap_t, procs.c_str(),
+                 static_cast<unsigned long long>(heapmem::heap_reserve::standing_bytes() >> 20),
+                 static_cast<unsigned long long>(heap_use::g_outside.load(std::memory_order_relaxed) >> 20),
+                 static_cast<unsigned long long>(g_img_bytes_by_kind[2].load(std::memory_order_relaxed) >> 20),
+                 static_cast<unsigned long long>(g_img_count_by_kind[2].load(std::memory_order_relaxed)),
+                 static_cast<double>(g_stat_tex_gpu_zeroed_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
+    }
     log_cpu_threads_window(secs, df);
     log_swap_depth_state(secs);
     stage0::log_window(secs, df);
@@ -1438,7 +1677,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         // Who holds that memory, once a minute and off this thread (the present path): reading /proc/self/smaps
         // takes tens of milliseconds here.
         static uint32_t s_owner_tick = 0;
-        if (s_owner_tick++ % 6 == 0) std::thread(darwin_log_memory_owners).detach();
+        if (g_perf_diag && s_owner_tick++ % 6 == 0) std::thread(darwin_log_memory_owners).detach();
         s_prev_tlv = tlv.slow_calls;
         s_prev_big_n = big_n;
         s_prev_big_bytes = big_bytes;
@@ -1467,4 +1706,25 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         s_prev_qns = qns;
     }
     prev = cur;
+}
+
+// Called for every present, under the present statistics' lock. Every 10 s the report of the window is written on a
+// thread of its own: it reads /proc and walks tables for tens of milliseconds, which was a late frame each time.
+void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
+    static int64_t s_last_ns = 0;
+    static std::atomic<bool> s_writing{false};
+    const int64_t now = mono_now_ns();
+    if (s_last_ns == 0) {
+        s_last_ns = now;
+        report_frame_window(frames_now, draws_now);  // takes the first snapshot
+        return;
+    }
+    if (now - s_last_ns < 10000000000LL || s_writing.exchange(true, std::memory_order_acquire)) return;
+    s_last_ns = now;
+    std::thread([frames_now, draws_now] {
+        pthread_setname_np(pthread_self(), "mlr-report");
+        machlator::darwin::reset_inherited_affinity();
+        report_frame_window(frames_now, draws_now);
+        s_writing.store(false, std::memory_order_release);
+    }).detach();
 }

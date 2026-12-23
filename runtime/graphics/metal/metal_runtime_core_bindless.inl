@@ -1705,6 +1705,7 @@ void args_release_refs(MlrMTLCommandBuffer* cb) MLR_EXCLUDES(g_bindless_mtx) {
 
 // Copies `size` bytes into the args ring; returns their device address (0 = failed). `target` / `owner`: the recording
 // target the data is for and its Metal command buffer (nullptr: a direct allocation, as with legacy_record_paths).
+// `out_host`: where the CPU may go on writing the bytes until the command buffer is committed (never read it back).
 uint64_t alloc_args_ring(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, const void* data, size_t size,
                          VkBuffer* out_buf = nullptr, VkDeviceSize* out_off = nullptr, uint8_t** out_host = nullptr) {
     if (!data || size == 0 || !ensure_bindless_infra() || !g_args_ring.mapped) return 0;

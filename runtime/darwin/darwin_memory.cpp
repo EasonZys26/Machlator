@@ -129,6 +129,28 @@ constexpr int kDarwinMadvNormal = 0, kDarwinMadvRandom = 1, kDarwinMadvSequentia
 #define MADV_PAGEOUT 21
 #endif
 
+// Hitch attribution: thread-time inside the mmap family — the 2 s load hitches of
+// 2026-12-21 carried no IO/alloc/shader time at all, and a mapping storm is one of the remaining suspects.
+// Wave 4.1: per-op split — the reload teardown storm of 2026-12-21 (100-160 ms a frame) needs to name its syscall
+// before anyone can treat it: 0=mmap 1=munmap 2=mprotect 3=madvise, thread-time and bytes each.
+constexpr size_t kMemOpMmap = 0, kMemOpMunmap = 1, kMemOpMprotect = 2, kMemOpMadvise = 3, kMemOpCount = 4;
+std::atomic<uint64_t> g_mem_ops_ns[kMemOpCount] = {};
+std::atomic<uint64_t> g_mem_ops_bytes[kMemOpCount] = {};
+inline int64_t mem_ops_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct MemOpsTimer {
+    size_t op = 0;
+    size_t bytes = 0;
+    int64_t t0 = mem_ops_now_ns();
+    explicit MemOpsTimer(size_t op, size_t bytes = 0) : op(op), bytes(bytes) {}
+    ~MemOpsTimer() {
+        g_mem_ops_ns[op].fetch_add(static_cast<uint64_t>(mem_ops_now_ns() - t0), std::memory_order_relaxed);
+        if (bytes) g_mem_ops_bytes[op].fetch_add(bytes, std::memory_order_relaxed);
+    }
+};
+
 // Darwin mmap() flags beyond those in darwin_abi.hpp (xnu bsd/sys/mman.h).
 constexpr int kDarwinMapRename = 0x0020, kDarwinMapNoReserve = 0x0040, kDarwinMapNoExtend = 0x0100,
               kDarwinMapHasSemaphore = 0x0200, kDarwinMapNoCache = 0x0400, kDarwinMapResilientCodesign = 0x2000,
@@ -198,6 +220,26 @@ int madvise_zero(void* addr, size_t len) {
 }
 
 }  // namespace
+
+void mem_ops_stats(uint64_t& ns) {
+    ns = 0;
+    for (size_t i = 0; i < kMemOpCount; ++i) ns += g_mem_ops_ns[i].load(std::memory_order_relaxed);
+}
+void mem_ops_stats_per_op(uint64_t ns[4], uint64_t bytes[4]) {
+    for (size_t i = 0; i < kMemOpCount; ++i) {
+        ns[i] = g_mem_ops_ns[i].load(std::memory_order_relaxed);
+        bytes[i] = g_mem_ops_bytes[i].load(std::memory_order_relaxed);
+    }
+}
+
+// The Mach VM entry points (compat_mach_vm_allocate/deallocate) don't pass through darwin_mmap/munmap but move the
+// same memory — UE5's allocator lives on mach_vm_*, without these hooks the storm attribution is blind to it.
+int64_t mem_ops_now() { return mem_ops_now_ns(); }
+void mem_ops_add(size_t op, size_t bytes, int64_t t0) {
+    if (op >= kMemOpCount) return;
+    g_mem_ops_ns[op].fetch_add(static_cast<uint64_t>(mem_ops_now_ns() - t0), std::memory_order_relaxed);
+    if (bytes) g_mem_ops_bytes[op].fetch_add(bytes, std::memory_order_relaxed);
+}
 
 // The low 4 GiB are __PAGEZERO in every macOS arm64 process: a game never owns memory there. On Android it holds the
 // Java heap and the boot image of this very process (ART). 0.1.59: Stray's second start (log 151412, 0.1.58) died in
@@ -421,6 +463,7 @@ static void* mmap_apple_aligned(size_t len, int prot, int lflags) {
 }
 
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    const MemOpsTimer mem_ops_timer(kMemOpMmap, len);
     if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -498,6 +541,7 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
 }
 
 extern "C" int darwin_munmap(void* addr, size_t len) {
+    const MemOpsTimer mem_ops_timer(kMemOpMunmap, len);
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("munmap", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -525,6 +569,7 @@ extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller)
 extern "C" void darwin_note_vm_deallocate(void* p, size_t len) { note_guest_unmap(p, len); }
 
 extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
+    const MemOpsTimer mem_ops_timer(kMemOpMprotect, len);
     if (in_art_low_range(addr, len)) {
         log_low_range_refused("mprotect", addr, len);
         *darwin_errno_ptr() = kDarwinEINVAL;
@@ -579,6 +624,7 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
 //   ZERO (11)             -> the range reads as zeros (madvise_zero).
 //   anything else         -> EINVAL, as xnu; named in the log once per value.
 extern "C" int darwin_madvise(void* addr, size_t len, int advice) {
+    const MemOpsTimer mem_ops_timer(kMemOpMadvise, len);
     if (advice >= 0 && advice < kAdviceSlots) {
         g_madv_calls[advice].fetch_add(1, std::memory_order_relaxed);
         g_madv_bytes[advice].fetch_add(len, std::memory_order_relaxed);

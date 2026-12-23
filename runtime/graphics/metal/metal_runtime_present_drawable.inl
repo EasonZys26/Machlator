@@ -78,7 +78,18 @@ int64_t game_period_ns(int64_t now);
 // When exactly: HeatHold (heat_hold.hpp).
 namespace thermal_guard {
 std::atomic<bool> g_on{true};  // launcher: game settings -> "Thermal guard" (nativeSetThermalGuard)
-constexpr uint32_t kCapFps = 30;
+// 30 was empirical (Lies of P on the OPPO K13 Turbo Pro, 2026-12-06: a third under its 40-45 fps gameplay). It is not
+// physics: a game that natively sits at 30-40 (Cronos on the Odin 3) loses its light-scene fps the moment the hold
+// engages, so the cap is configurable (MACHLATOR_THERMAL_CAP_FPS; 0 would be nonsense - the guard itself is
+// MACHLATOR_THERMAL_GUARD=0).
+uint32_t cap_fps() {
+    static const uint32_t s_cap = [] {
+        const char* v = std::getenv("MACHLATOR_THERMAL_CAP_FPS");
+        const long n = v ? std::strtol(v, nullptr, 10) : 30;
+        return static_cast<uint32_t>(std::max<long>(10, std::min<long>(n, 120)));
+    }();
+    return s_cap;
+}
 std::atomic<bool> g_capped{false};
 std::mutex g_hold_mtx;
 HeatHold g_hold MLR_GUARDED_BY(g_hold_mtx);
@@ -94,7 +105,7 @@ int64_t game_period_ns(int64_t now) {
                 g_hold.let_go();
             }
             vk::gpu_turbo_thermal_hold(false);
-            MLR_LOGI(kTag, "Thermal guard turned off: the %u fps hold is lifted", kCapFps);
+            MLR_LOGI(kTag, "Thermal guard turned off: the %u fps hold is lifted", cap_fps());
         }
         return 0;
     }
@@ -112,14 +123,14 @@ int64_t game_period_ns(int64_t now) {
         if (changed) {
             g_capped.store(held, std::memory_order_relaxed);
             if (held) {
-                MLR_LOGW(kTag, "Thermal guard: headroom %.2f, %+.2f a minute: game frames held to %u fps", h, rise, kCapFps);
+                MLR_LOGW(kTag, "Thermal guard: headroom %.2f, %+.2f a minute: game frames held to %u fps", h, rise, cap_fps());
             } else {
-                MLR_LOGI(kTag, "Thermal guard: headroom %.2f <= %.2f, the %u fps hold is lifted", h, HeatHold::kRelease, kCapFps);
+                MLR_LOGI(kTag, "Thermal guard: headroom %.2f <= %.2f, the %u fps hold is lifted", h, HeatHold::kRelease, cap_fps());
             }
             vk::gpu_turbo_thermal_hold(held);
         }
     }
-    return g_capped.load(std::memory_order_relaxed) ? 1'000'000'000LL / kCapFps : 0;
+    return g_capped.load(std::memory_order_relaxed) ? 1'000'000'000LL / cap_fps() : 0;
 }
 }  // namespace thermal_guard
 
@@ -149,6 +160,88 @@ bool active(int64_t now) {
     return g_on.load(std::memory_order_relaxed);
 }
 }  // namespace external_fg
+
+// Early present (0.5.15). UE's Mac viewport draws its back buffer into the drawable and calls -[CAMetalDrawable present]
+// from that command buffer's completed handler. On a Mac the window server shows it, outside the game's queue; here the
+// copy into the swapchain image is GPU work, and submitted from the handler it queued behind whatever the game had
+// committed meanwhile. Cronos on the Odin 3 commits frame N+1 about 3 ms before frame N completes: in 10 % of the frames
+// it was earlier, and frame N then stood behind 25 ms of frame N+1 (52-57 ms on screen, the next frame 5 ms).
+// So the present is submitted right behind the command buffer that wrote the drawable, and the game's -present, which
+// comes when that buffer completed, finds it done. Only after the game showed kLearn drawables in a row exactly this way
+// (one writing command buffer, -present from a completed handler); a drawable that breaks the pattern turns it off for the
+// run. MACHLATOR_EARLY_PRESENT=0 keeps the old path.
+namespace early_present {
+constexpr uint32_t kLearn = 8;
+std::mutex g_mtx;
+std::unordered_map<const MlrMTLTexture*, MlrCAMetalDrawable*> g_live;  // backing texture -> its drawable, not retained
+std::atomic<uint32_t> g_streak{0};
+std::atomic<bool> g_on{false}, g_refused{false};
+thread_local bool t_completion_thread = false;
+thread_local bool t_submitting = false;  // inside submitted(): the present on this thread is ours, not the game's
+
+// A light frame (a loading screen) can complete, and the game call -present, before submitted() ran on the committing
+// thread: both then presented the image, and the second vkQueuePresentKHR cost the surface (0.5.16). One of them wins.
+enum Presenter : uint8_t { kNobody = 0, kEarly = 1, kGame = 2 };
+bool is_early(const MlrCAMetalDrawable* d) { return d->presenter.load(std::memory_order_acquire) == kEarly; }
+bool claim(MlrCAMetalDrawable* d, Presenter who) {  // true: `who` presents it (the early present: once only)
+    uint8_t cur = kNobody;
+    return d->presenter.compare_exchange_strong(cur, who, std::memory_order_acq_rel) || (cur == kGame && who == kGame);
+}
+
+bool allowed() {
+    static const bool s_env = [] {
+        const char* e = std::getenv("MACHLATOR_EARLY_PRESENT");
+        return !(e && e[0] == '0');
+    }();
+    return s_env && !g_refused.load(std::memory_order_relaxed);
+}
+void refuse(const char* why) {
+    if (g_refused.exchange(true, std::memory_order_relaxed)) return;
+    if (g_on.exchange(false, std::memory_order_relaxed)) MLR_LOGW(kTag, "Early present: off for this run (%s)", why);
+}
+void track(MlrCAMetalDrawable* d) {
+    if (!allowed()) return;
+    std::lock_guard lk(g_mtx);
+    g_live[d->texture] = d;
+}
+void forget(MlrCAMetalDrawable* d) {
+    if (is_early(d) && !d->early_confirmed.load(std::memory_order_acquire)) {
+        refuse("the game dropped a drawable without presenting it");
+    }
+    std::lock_guard lk(g_mtx);
+    if (auto it = g_live.find(d->texture); it != g_live.end() && it->second == d) g_live.erase(it);
+}
+// `cb` records a write into a drawable's texture (the game holds that drawable while it does).
+void note_write(MlrMTLCommandBuffer* cb, const MlrMTLTexture* tex) {
+    if (!cb || !allowed()) return;
+    std::lock_guard lk(g_mtx);
+    auto it = g_live.find(tex);
+    if (it == g_live.end() || cb->wrote_drawable == it->second) return;
+    if (is_early(it->second)) refuse("a drawable was written after its present");
+    if (cb->wrote_drawable) {
+        refuse("one command buffer wrote two drawables");
+        return;
+    }
+    objc::retain_object(it->second);
+    cb->wrote_drawable = it->second;
+}
+void submitted(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_commit.inl
+// The game called -present on `d`. True: already submitted, nothing left to do.
+bool confirm(MlrCAMetalDrawable* d) {
+    if (!claim(d, kGame)) {
+        d->early_confirmed.store(true, std::memory_order_release);
+        return true;
+    }
+    if (!allowed() || g_on.load(std::memory_order_relaxed)) return false;
+    if (!t_completion_thread || !d->composite || d->writers.load(std::memory_order_relaxed) != 1) {
+        g_streak.store(0, std::memory_order_relaxed);
+    } else if (g_streak.fetch_add(1, std::memory_order_relaxed) + 1 == kLearn) {
+        g_on.store(true, std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Early present: on, a drawable's present goes right behind the command buffer that wrote it");
+    }
+    return false;
+}
+}  // namespace early_present
 
 void pace_next_drawable() {
     static std::mutex s_mtx;      // nextDrawable comes from one thread; the lock only keeps the statics honest
@@ -359,6 +452,7 @@ MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const 
             drw->composite = true;
             drw->swap_image = from.image;
             drw->swap_extent = sc_ext;
+            early_present::track(drw);
             return drw;
         }
     }

@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
 
 #include "../../core/logger.hpp"
 #include "../../core/thread_annotations.hpp"
@@ -24,10 +26,24 @@ constexpr const char* kTag = "MLR_VK";
 struct KindLimits {
     VkDeviceSize block, max_alloc, low_water;
 };
-constexpr KindLimits kLimits[2] = {
-    {16ULL << 20, 2ULL << 20, 4ULL << 20},  // kLinear
-    {32ULL << 20, 8ULL << 20, 8ULL << 20},  // kOptimal
-};
+// Low water is the burst shield: the reserve thread starts a new block when free space drops below it, so the pool
+// should hold about a block and a half of slack - a streaming burst that eats several blocks in one frame (Cronos,
+// 2026-12-21: 5 x 32 MiB of image blocks in one 691 ms hitch, each dry-pool vkAllocateMemory 15-23 ms on a game
+// thread) then takes ready memory while the thread makes more. The slack is held only while the pool is active
+// (the idle-block reaper watches the same mark), so a calm game does not pay for it. Env for field tuning.
+inline VkDeviceSize env_mib(const char* name, VkDeviceSize fallback_mib) {
+    const char* v = std::getenv(name);
+    if (!v) return fallback_mib << 20;
+    const long n = std::strtol(v, nullptr, 10);
+    return static_cast<VkDeviceSize>(std::max<long>(0, n)) << 20;
+}
+inline KindLimits limits_for(int kind) {
+    static const KindLimits s_limits[2] = {
+        {16ULL << 20, 2ULL << 20, env_mib("MACHLATOR_GPU_LOW_WATER_BUF_MIB", 20)},   // kLinear
+        {32ULL << 20, 8ULL << 20, env_mib("MACHLATOR_GPU_LOW_WATER_IMG_MIB", 40)},   // kOptimal
+    };
+    return s_limits[kind];
+}
 constexpr int64_t kActiveNs = 10'000'000'000LL;    // a pool allocated from this recently is "in use"
 constexpr int64_t kIdleBlockNs = 4'000'000'000LL;  // an empty block older than this is freed (unless needed)
 constexpr int64_t kTickNs = 500'000'000LL;          // the reserve thread looks at the pools at least this often
@@ -35,9 +51,14 @@ constexpr int64_t kTickNs = 500'000'000LL;          // the reserve thread looks 
 // 50-60 MiB, and a busy GPU gives two or three frames back at once: with a fixed 96 MiB every sixth buffer still went to
 // the kernel (0.3.73, Valheim: 1.5 ms a frame to allocate, 0.6 ms to free). Everything kept goes back once nothing has
 // asked for it this long, or at once when the phone runs low on memory (trim).
-constexpr VkDeviceSize kKeptCap = 96ULL << 20;
-constexpr VkDeviceSize kKeptMost = 256ULL << 20;  // the cap grows up to here for a game that needs it
-constexpr int64_t kKeptNs = 1'500'000'000LL;
+constexpr VkDeviceSize kKeptCap = 128ULL << 20;  // cap/4 = 32 MiB pieces: Cronos streams buffers of exactly that
+constexpr VkDeviceSize kKeptMost = 384ULL << 20;  // the cap grows up to here for a game that needs it
+constexpr int64_t kKeptNs = 60'000'000'000LL;
+// Dedicated image memory of the streaming churn (13-25 ms of vkAllocateMemory apiece without it). Pieces up to
+// 48 MiB: the hitch logs show 16-43 MiB textures, the rare 56-64 MiB one is not worth holding cap room for.
+constexpr VkDeviceSize kKeptImgCap = 192ULL << 20;
+constexpr VkDeviceSize kKeptImgMost = 448ULL << 20;
+constexpr VkDeviceSize kKeptImgPiece = 48ULL << 20;
 
 // TLSF classes: below 4 KiB one class per 256 B granule (first level 0), above that 16 classes per power of two.
 constexpr unsigned kSlLog = 4;
@@ -291,17 +312,18 @@ void GpuAllocator::start() {
     {
         std::lock_guard lk(kept_mtx_);
         kept_.set_cap(kKeptCap, kKeptMost);
+        kept_img_.set_cap(kKeptImgCap, kKeptImgMost, kKeptImgPiece);
     }
     thread_ = std::thread([this] { reserve_main(); });
     MLR_LOGI(kTag, "GPU allocator (M1): on | buffers in %llu MiB blocks (up to %llu MiB each, %llu MiB kept free in a "
              "pool in use), images in %llu MiB blocks (up to %llu MiB, %llu MiB kept free) | blocks made and freed on "
              "thread mlr-gpu-reserve",
-             static_cast<unsigned long long>(kLimits[kLinear].block >> 20),
-             static_cast<unsigned long long>(kLimits[kLinear].max_alloc >> 20),
-             static_cast<unsigned long long>(kLimits[kLinear].low_water >> 20),
-             static_cast<unsigned long long>(kLimits[kOptimal].block >> 20),
-             static_cast<unsigned long long>(kLimits[kOptimal].max_alloc >> 20),
-             static_cast<unsigned long long>(kLimits[kOptimal].low_water >> 20));
+             static_cast<unsigned long long>(limits_for(kLinear).block >> 20),
+             static_cast<unsigned long long>(limits_for(kLinear).max_alloc >> 20),
+             static_cast<unsigned long long>(limits_for(kLinear).low_water >> 20),
+             static_cast<unsigned long long>(limits_for(kOptimal).block >> 20),
+             static_cast<unsigned long long>(limits_for(kOptimal).max_alloc >> 20),
+             static_cast<unsigned long long>(limits_for(kOptimal).low_water >> 20));
 }
 
 void GpuAllocator::shutdown() {
@@ -316,6 +338,7 @@ void GpuAllocator::shutdown() {
     {
         std::lock_guard lk(kept_mtx_);
         kept_.clear(gone);
+        kept_img_.clear(gone);
     }
     for (const KeptMemory::Piece& p : gone) {
         ctx_.free_device_memory(reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer);
@@ -360,7 +383,7 @@ GpuAllocator::Pool* GpuAllocator::pool(Kind kind, uint32_t type, bool mapped) {
     p->type = type;
     p->mapped = mapped;
     p->host_visible = (ctx_.memory_type_flags(type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-    p->lim = kLimits[kind];
+    p->lim = limits_for(kind);
     slot.store(p, std::memory_order_release);
     return p;
 }
@@ -401,7 +424,7 @@ std::unique_ptr<GpuAllocator::Block> GpuAllocator::make_block(Pool& p) {
             }
         }
         if (b->whole != VK_NULL_HANDLE) vkDestroyBuffer(dev, b->whole, nullptr);
-        ctx_.free_pool_block(b->mem, b->size, false);
+        ctx_.free_pool_block(b->mem, b->size, p.type, false);
         return nullptr;
     }
     if (ctx_.supports_bda()) {
@@ -459,14 +482,14 @@ void GpuAllocator::destroy_block(std::unique_ptr<Block> b) {
     VkDevice dev = ctx_.device();
     if (b->whole != VK_NULL_HANDLE) vkDestroyBuffer(dev, b->whole, nullptr);
     if (b->map) vkUnmapMemory(dev, b->mem);
-    ctx_.free_pool_block(b->mem, b->size, b->map != nullptr);
+    ctx_.free_pool_block(b->mem, b->size, b->pool ? b->pool->type : 0, b->map != nullptr);
 }
 
 bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkMemoryRequirements& req,
                             Allocation& out) {
     out = {};
     if (!running_.load(std::memory_order_relaxed) || mem_type >= kMaxTypes) return false;
-    const KindLimits& lim = kLimits[kind];
+    const KindLimits lim = limits_for(kind);
     const VkDeviceSize size = round_up(std::max<VkDeviceSize>(1, req.size), kGranule);
     const VkDeviceSize align = std::max<VkDeviceSize>(kGranule, req.alignment);
     if (size > lim.max_alloc || (align & (align - 1)) != 0 || align > lim.block / 4) {
@@ -634,6 +657,32 @@ bool GpuAllocator::reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkD
     return true;
 }
 
+void GpuAllocator::release_image_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind) {
+    if (mem == VK_NULL_HANDLE) return;
+    if (!running_.load(std::memory_order_relaxed) || mem_type >= kMaxTypes) {
+        queue_free(mem, bytes, kind);
+        return;
+    }
+    std::vector<KeptMemory::Piece> gone;
+    {
+        std::lock_guard lk(kept_mtx_);
+        kept_img_.keep({reinterpret_cast<uint64_t>(mem), bytes, mem_type, now_ns()}, gone);
+    }
+    free_kept(gone);
+}
+
+bool GpuAllocator::reuse_image_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
+                                      VkDeviceSize& bytes) {
+    std::lock_guard lk(kept_mtx_);
+    KeptMemory::Piece p;
+    if (!kept_img_.take(mem_type, need, most, p)) return false;
+    mem = reinterpret_cast<VkDeviceMemory>(p.mem);
+    bytes = p.bytes;
+    ++w_reused_img_;
+    w_reused_img_bytes_ += p.bytes;
+    return true;
+}
+
 void GpuAllocator::free_kept(const std::vector<KeptMemory::Piece>& gone) {
     for (const KeptMemory::Piece& p : gone) {
         queue_free(reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer);
@@ -688,8 +737,10 @@ void GpuAllocator::reserve_main() {
                 std::lock_guard lk(kept_mtx_);
                 if (trim_all) {
                     kept_.clear(gone);
+                    kept_img_.clear(gone);
                 } else {
                     kept_.expire(now_ns() - kKeptNs, gone);
+                    kept_img_.expire(now_ns() - kKeptNs, gone);
                 }
             }
             if (!gone.empty()) {
@@ -768,6 +819,9 @@ void GpuAllocator::tick(bool trim_all) {
 
 GpuAllocator::Stats GpuAllocator::take_window() {
     Stats s;
+    // Live range sizes per kind, rounded up to a power of two (4 KiB and up): bucket -> (ranges, bytes).
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> sizes[2];
+    uint64_t kind_bytes[2] = {}, kind_ranges[2] = {};
     for (auto& by_kind : pools_) {
         for (auto& by_map : by_kind) {
             for (auto& slot : by_map) {
@@ -783,6 +837,16 @@ GpuAllocator::Stats GpuAllocator::take_window() {
                 s.largest_free = std::max<uint64_t>(s.largest_free, p->largest_free());
                 for (const auto& b : p->blocks) {
                     if (b->map) s.mapped_block_bytes += b->size;
+                    for (const Node* n = b->first; n; n = n->next_phys) {
+                        if (n->free || n->fence) continue;
+                        uint64_t bucket = 4096;
+                        while (bucket < n->size) bucket <<= 1;
+                        auto& e = sizes[p->kind][bucket];
+                        ++e.first;
+                        e.second += n->size;
+                        kind_bytes[p->kind] += n->size;
+                        ++kind_ranges[p->kind];
+                    }
                 }
                 s.allocs += p->w_allocs;
                 s.frees += p->w_frees;
@@ -820,6 +884,35 @@ GpuAllocator::Stats GpuAllocator::take_window() {
             }
         }
     }
+    for (int k = 0; k < 2; ++k) {
+        if (!kind_ranges[k]) continue;
+        // Top five buckets by bytes held.
+        std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> v(sizes[k].begin(), sizes[k].end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+        std::string t = k ? "img" : "buf";
+        char head[96];
+        std::snprintf(head, sizeof(head), "%s %.0f MiB in %llu ranges [", t.c_str(),
+                      static_cast<double>(kind_bytes[k]) / (1024.0 * 1024.0),
+                      static_cast<unsigned long long>(kind_ranges[k]));
+        t = head;
+        size_t shown = 0;
+        for (const auto& e : v) {
+            if (++shown > 5) break;
+            char b[64];
+            const uint64_t sz = e.first;
+            if (sz >= (1u << 20)) {
+                std::snprintf(b, sizeof(b), "%s%lluMiB x%llu", shown > 1 ? " " : "", static_cast<unsigned long long>(sz >> 20),
+                              static_cast<unsigned long long>(e.second.first));
+            } else {
+                std::snprintf(b, sizeof(b), "%s%lluKiB x%llu", shown > 1 ? " " : "", static_cast<unsigned long long>(sz >> 10),
+                              static_cast<unsigned long long>(e.second.first));
+            }
+            t += b;
+        }
+        t += "]";
+        if (!s.live_sizes.empty()) s.live_sizes += "; ";
+        s.live_sizes += t;
+    }
     s.oversize = w_oversize_.exchange(0, std::memory_order_relaxed);
     s.unpooled = w_unpooled_.exchange(0, std::memory_order_relaxed);
     s.queued_frees = w_queued_frees_.exchange(0, std::memory_order_relaxed);
@@ -832,6 +925,11 @@ GpuAllocator::Stats GpuAllocator::take_window() {
         s.reused = w_reused_;
         s.reused_bytes = w_reused_bytes_;
         w_reused_ = w_reused_bytes_ = 0;
+        s.kept_img = kept_img_.count();
+        s.kept_img_bytes = kept_img_.bytes();
+        s.reused_img = w_reused_img_;
+        s.reused_img_bytes = w_reused_img_bytes_;
+        w_reused_img_ = w_reused_img_bytes_ = 0;
     }
     return s;
 }

@@ -1698,6 +1698,14 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     if (extra_swapchain_images_ == 0 && img_cnt < 4 && (caps.maxImageCount == 0 || caps.maxImageCount >= 4)) {
         img_cnt = 4;
     }
+    // Diagnostic: more images make the buffer queued by a present older, so its fence wait inside queueBuffer (under
+    // queue_mutex) is more often already over.
+    if (const char* e = std::getenv("MACHLATOR_SWAPCHAIN_IMAGES")) {
+        const int want = std::atoi(e);
+        if (want > 0 && want <= 8) img_cnt = std::max(img_cnt, static_cast<uint32_t>(want));
+        MLR_LOGI(kTag, "Swapchain images: MACHLATOR_SWAPCHAIN_IMAGES=%d, asking for %u (surface min %u max %u)", want,
+                 img_cnt, caps.minImageCount, caps.maxImageCount);
+    }
     if (caps.maxImageCount > 0) img_cnt = std::min(img_cnt, caps.maxImageCount);
 
     VkSwapchainCreateInfoKHR swci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -2594,7 +2602,7 @@ bool VkContext::create_buffer(
                 return true;
             }
             if (!sparse && !pl.sparse && (!pr.need_map || pl.mapped) &&
-                vkBindBufferMemory(device_, out_buf.buffer, pl.memory, pl.offset) == VK_SUCCESS) {
+                bind_buffer_timed(out_buf.buffer, pl.memory, pl.offset) == VK_SUCCESS) {
                 out_buf.memory = VK_NULL_HANDLE;  // the placer's
                 out_buf.bound_memory = pl.memory;
                 out_buf.bound_offset = pl.offset;
@@ -2633,7 +2641,7 @@ bool VkContext::create_buffer(
         GpuAllocator::Allocation a;
         if (allocator_->allocate(GpuAllocator::kLinear, mem_type, host_visible, req, a)) {
             if ((!host_visible || a.mapped) &&
-                vkBindBufferMemory(device_, out_buf.buffer, a.memory, a.offset) == VK_SUCCESS) {
+                bind_buffer_timed(out_buf.buffer, a.memory, a.offset) == VK_SUCCESS) {
                 out_buf.memory = VK_NULL_HANDLE;  // the allocator's block
                 out_buf.bound_memory = a.memory;
                 out_buf.bound_offset = a.offset;
@@ -2674,7 +2682,7 @@ bool VkContext::create_buffer(
         out_buf.buffer = VK_NULL_HANDLE;
         return false;
     }
-    const VkResult bind_res = vkBindBufferMemory(device_, out_buf.buffer, out_buf.memory, 0);
+    const VkResult bind_res = bind_buffer_timed(out_buf.buffer, out_buf.memory, 0);
     void* mapped = nullptr;
     const VkResult map_res = bind_res == VK_SUCCESS && host_visible
                                  ? vkMapMemory(device_, out_buf.memory, 0, size, 0, &mapped)
@@ -2748,6 +2756,13 @@ void VkContext::destroy_buffer(VkAllocatedBuffer& buf) {
 bool VkContext::allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out) {
     out = VK_NULL_HANDLE;
     if (device_ == VK_NULL_HANDLE || size == 0 || mem_type >= mem_props_.memoryTypeCount) return false;
+    // A block the trim just released, if one of this size and type is kept: the pools breathe with the streaming
+    // zones, and a dry-pool vkAllocateMemory on a game thread is 15-23 ms where the cache lookup is nothing.
+    VkDeviceSize kept_bytes = 0;
+    if (allocator_ && allocator_->reuse_buffer_memory(mem_type, size, size, out, kept_bytes)) {
+        mem_pool_blocks_.fetch_add(size, std::memory_order_relaxed);
+        return true;
+    }
     VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -2762,11 +2777,19 @@ bool VkContext::allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDevi
     return true;
 }
 
-void VkContext::free_pool_block(VkDeviceMemory mem, VkDeviceSize size, bool /*mapped: unmapped by the caller*/) {
+void VkContext::free_pool_block(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type,
+                                bool /*mapped: unmapped by the caller*/) {
     if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
-    free_memory(mem, size, kAllocPool);
     mem_pool_blocks_.fetch_sub(std::min<uint64_t>(size, mem_pool_blocks_.load(std::memory_order_relaxed)),
                                std::memory_order_relaxed);
+    // Kept for the next block of this pool rather than freed: the trim lets a burst's blocks go minutes before the
+    // next one asks for exactly them again (allocate_pool_block takes them back). What the cache does not hold is
+    // freed on the allocator's thread.
+    if (allocator_) {
+        allocator_->release_buffer_memory(mem, size, mem_type, kAllocPool);
+        return;
+    }
+    free_memory(mem, size, kAllocPool);
 }
 
 void VkContext::free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind) {
@@ -2806,6 +2829,16 @@ void VkContext::trim_memory() {
 bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out) {
     out = VK_NULL_HANDLE;
     if (device_ == VK_NULL_HANDLE || size == 0 || mem_type >= mem_props_.memoryTypeCount) return false;
+    // The same cache as large buffers' (both are device-address memory): heap backing blocks churn with the zones
+    // too (8-16 MiB ones, 4-10 ms of vkAllocateMemory apiece on a game thread without it). The slack is tight -
+    // a heap block lives long, unlike the transient pieces the cache turns over.
+    VkDeviceSize piece = 0;
+    if (allocator_ && allocator_->reuse_buffer_memory(mem_type, size, size + size / 8, out, piece)) {
+        std::lock_guard lk(block_types_mtx_);
+        block_types_[out] = {mem_type, piece};
+        mem_heaps_.fetch_add(size, std::memory_order_relaxed);
+        return true;
+    }
     VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -2815,6 +2848,10 @@ bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMem
     if (alloc_memory(mai, out, kAllocBlock) != VK_SUCCESS) {
         out = VK_NULL_HANDLE;
         return false;
+    }
+    {
+        std::lock_guard lk(block_types_mtx_);
+        block_types_[out] = {mem_type, size};
     }
     mem_heaps_.fetch_add(size, std::memory_order_relaxed);
     return true;
@@ -2908,9 +2945,72 @@ void VkContext::log_recent_binds(uint64_t finished) {
     }
 }
 
+// MACHLATOR_SPARSE_BATCH=0: back to a vkQueueBindSparse per placement. Batching is off under MACHLATOR_SPARSE_SYNC=1
+// too: its ordering games want the bind on the queue right away.
+bool sparse_batching() {
+    static const bool off = [] {
+        const char* v = std::getenv("MACHLATOR_SPARSE_BATCH");
+        return v && std::strcmp(v, "0") == 0;
+    }();
+    return !off && !bind_waits_for_idle();
+}
+// A burst with no commits (a loading screen that places thousands of buffers before the first frame) flushes anyway:
+// past this many pending ranges bind_sparse_buffers() flushes in line instead of piling higher.
+constexpr size_t kSparseBatchMax = 2048;
+
 bool VkContext::bind_sparse_buffers(std::vector<SparseBufferBind>& binds) {
     if (binds.empty()) return true;
     if (!sparse_heaps_ || device_ == VK_NULL_HANDLE) return false;
+    if (!sparse_batching()) return submit_sparse_binds_now(binds);
+    bool full = false;
+    {
+        std::lock_guard lk(pending_binds_mtx_);
+        pending_binds_.insert(pending_binds_.end(), binds.begin(), binds.end());
+        full = pending_binds_.size() >= kSparseBatchMax;
+    }
+    if (full) flush_sparse_binds();
+    return true;
+}
+
+void VkContext::flush_sparse_binds() {
+    if (!sparse_heaps_) return;  // nothing can be pending (bind_sparse_buffers leaves early); most commits are this
+    std::vector<SparseBufferBind> binds;
+    {
+        std::lock_guard lk(pending_binds_mtx_);
+        if (pending_binds_.empty()) return;
+        binds = std::move(pending_binds_);
+        pending_binds_.clear();
+    }
+    if (!submit_sparse_binds_now(binds)) {
+        static std::atomic<uint32_t> s_n{0};
+        if (s_n.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "A batched sparse bind flush of %zu ranges failed", binds.size());
+        }
+    }
+}
+
+void VkContext::drop_sparse_binds_of(uint64_t handle) {
+    if (!sparse_heaps_ || !handle) return;
+    std::lock_guard lk(pending_binds_mtx_);
+    if (pending_binds_.empty()) return;
+    std::erase_if(pending_binds_, [handle](const SparseBufferBind& b) {
+        return reinterpret_cast<uint64_t>(b.buffer) == handle ||
+               (b.image != VK_NULL_HANDLE && reinterpret_cast<uint64_t>(b.image) == handle);
+    });
+}
+
+bool VkContext::submit_sparse_binds_now(std::vector<SparseBufferBind>& binds) {
+    if (binds.empty()) return true;
+    if (!sparse_heaps_ || device_ == VK_NULL_HANDLE) return false;
+    // Hitch attribution (wave 1.2): the whole submission — sort, the queue mutex, the idle wait, the driver call —
+    // is what the calling (game) thread stands.
+    struct SparseTimer {
+        std::atomic<uint64_t>& sink;
+        int64_t t0;
+        ~SparseTimer() { sink.fetch_add(static_cast<uint64_t>(steady_ns() - t0), std::memory_order_relaxed); }
+    } sparse_timer{sparse_busy_ns_, steady_ns()};
+    sparse_flush_calls_.fetch_add(1, std::memory_order_relaxed);
+    sparse_flush_ranges_.fetch_add(binds.size(), std::memory_order_relaxed);
     // Buffers first, then images; each resource's ranges together.
     std::stable_sort(binds.begin(), binds.end(), [](const SparseBufferBind& a, const SparseBufferBind& b) {
         const bool ai = a.image != VK_NULL_HANDLE, bi = b.image != VK_NULL_HANDLE;
@@ -3006,7 +3106,26 @@ void VkContext::free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped) {
         vkUnmapMemory(device_, mem);
         mem_heaps_mapped_.fetch_sub(size, std::memory_order_relaxed);
     }
-    free_memory(mem, size, kAllocBlock);
+    // Into the kept-memory cache when the type is known (it always is for a block of allocate_block's): the next
+    // zone's blocks take it in microseconds. What the cache does not hold is freed on the allocator's thread -
+    // vkFreeMemory has no business costing milliseconds on a game thread either.
+    uint32_t mem_type = UINT32_MAX;
+    VkDeviceSize piece_bytes = size;
+    {
+        std::lock_guard lk(block_types_mtx_);
+        if (auto it = block_types_.find(mem); it != block_types_.end()) {
+            mem_type = it->second.first;
+            piece_bytes = it->second.second;
+            block_types_.erase(it);
+        }
+    }
+    if (allocator_ && mem_type != UINT32_MAX) {
+        allocator_->release_buffer_memory(mem, piece_bytes, mem_type, kAllocBlock);
+    } else if (allocator_) {
+        allocator_->queue_free(mem, size, kAllocBlock);
+    } else {
+        free_memory(mem, size, kAllocBlock);
+    }
     mem_heaps_.fetch_sub(size, std::memory_order_relaxed);
 }
 
@@ -3390,7 +3509,7 @@ bool VkContext::create_image(
         pr.requires_dedicated = requires_dedicated;
         MemoryPlacement pl;
         if (placer->place(placer->ctx, pr, pl)) {
-            if (vkBindImageMemory(device_, out_img.image, pl.memory, pl.offset) == VK_SUCCESS) {
+            if (bind_image_timed(out_img.image, pl.memory, pl.offset) == VK_SUCCESS) {
                 placed = true;
                 noted(pl.memory, pl.offset);
                 out_img.memory = VK_NULL_HANDLE;  // the placer's
@@ -3409,7 +3528,7 @@ bool VkContext::create_image(
         } else {
             GpuAllocator::Allocation a;
             if (allocator_->allocate(GpuAllocator::kOptimal, mem_type, false, req, a)) {
-                if (vkBindImageMemory(device_, out_img.image, a.memory, a.offset) == VK_SUCCESS) {
+                if (bind_image_timed(out_img.image, a.memory, a.offset) == VK_SUCCESS) {
                     noted(a.memory, a.offset);
                     out_img.memory = VK_NULL_HANDLE;  // the allocator's block
                     out_img.suballoc = a.handle;
@@ -3426,15 +3545,24 @@ bool VkContext::create_image(
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = mem_type;
-        if (alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+        // Memory a just-released image of about this size left behind, if one did: vkAllocateMemory of a streamed
+        // texture costs 13-25 ms on this driver, the cache lookup nothing (GpuAllocator's kept pieces).
+        const bool reused = allocator_ && allocator_->reuse_image_memory(mem_type, req.size, req.size + req.size / 4,
+                                                                         out_img.memory, out_img.memory_bytes);
+        if (!reused) out_img.memory_bytes = req.size;
+        if (!reused && alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
             vkDestroyImage(device_, out_img.image, nullptr);
             out_img.image = VK_NULL_HANDLE;
             return false;
         }
-        if (const VkResult br = vkBindImageMemory(device_, out_img.image, out_img.memory, 0); br != VK_SUCCESS) {
+        if (const VkResult br = bind_image_timed(out_img.image, out_img.memory, 0); br != VK_SUCCESS) {
             MLR_LOGE(kTag, "create_image: vkBindImageMemory failed (VkResult %d, %llu bytes)", static_cast<int>(br),
                      static_cast<unsigned long long>(req.size));
-            free_memory(out_img.memory, req.size, kAllocImage);
+            if (reused && allocator_) {
+                allocator_->release_image_memory(out_img.memory, out_img.memory_bytes, mem_type, kAllocImage);
+            } else {
+                free_memory(out_img.memory, out_img.memory_bytes, kAllocImage);
+            }
             out_img.memory = VK_NULL_HANDLE;
             vkDestroyImage(device_, out_img.image, nullptr);
             out_img.image = VK_NULL_HANDLE;
@@ -3442,6 +3570,7 @@ bool VkContext::create_image(
         }
         noted(out_img.memory, 0);
         out_img.alloc_bytes = req.size;
+        out_img.mem_type = mem_type;
         mem_images_.fetch_add(req.size, std::memory_order_relaxed);
     }
     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -3525,7 +3654,7 @@ bool VkContext::create_dmabuf_image(uint32_t width, uint32_t height, VkFormat fo
     VkMemoryGetFdInfoKHR gfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
     gfi.memory = out_img.memory;
     gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-    if (vkBindImageMemory(device_, out_img.image, out_img.memory, 0) != VK_SUCCESS ||
+    if (bind_image_timed(out_img.image, out_img.memory, 0) != VK_SUCCESS ||
         get_fd(device_, &gfi, &out_buf.fd) != VK_SUCCESS) {
         MLR_LOGE(kTag, "create_dmabuf_image: binding or exporting the memory of %ux%u failed", width, height);
         out_buf.fd = -1;
@@ -3640,7 +3769,7 @@ bool VkContext::create_linear_shared_image(uint32_t width, uint32_t height, VkFo
         mem_images_.fetch_add(mai.allocationSize, std::memory_order_relaxed);
         out.memory_size = mai.allocationSize;
         out.dedicated = dedicated;
-        if (vkBindImageMemory(device_, out_img.image, out_img.memory, 0) != VK_SUCCESS) {
+        if (bind_image_timed(out_img.image, out_img.memory, 0) != VK_SUCCESS) {
             destroy_image(out_img);
             return false;
         }
@@ -3740,7 +3869,7 @@ bool VkContext::create_linear_alias_image(const VkAllocatedBuffer& buf, VkDevice
     vkGetImageSubresourceLayout(device_, out_img.image, &sub, &lay);
     if (lay.offset != 0) return fail("the driver puts the texels at an offset of the image's memory");
     if (height > 1 && lay.rowPitch != row_pitch) return fail("the driver's row pitch differs from bytesPerRow");
-    if (vkBindImageMemory(device_, out_img.image, buf.bound_memory, mem_off) != VK_SUCCESS) {
+    if (bind_image_timed(out_img.image, buf.bound_memory, mem_off) != VK_SUCCESS) {
         return fail("vkBindImageMemory failed");
     }
     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -3823,13 +3952,19 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
             mem_images_.fetch_sub(img.alloc_bytes, std::memory_order_relaxed);
             img.alloc_bytes = 0;
         }
-        // On the allocator's thread when it runs: vkFreeMemory of a large image takes milliseconds.
-        if (allocator_) {
+        // Kept for the next image of about this size (the streaming churn never stops asking); what the cache does
+        // not take is freed on the allocator's thread: vkFreeMemory of a large image takes milliseconds.
+        const VkDeviceSize piece = img.memory_bytes ? img.memory_bytes : freed_bytes;
+        if (allocator_ && img.mem_type != UINT32_MAX) {
+            allocator_->release_image_memory(img.memory, piece, img.mem_type, kAllocImage);
+        } else if (allocator_) {
             allocator_->queue_free(img.memory, freed_bytes, kAllocImage);
         } else {
             free_memory(img.memory, freed_bytes, kAllocImage);
         }
         img.memory = VK_NULL_HANDLE;
+        img.mem_type = UINT32_MAX;
+        img.memory_bytes = 0;
     }
 }
 
@@ -3853,6 +3988,7 @@ MLR_NO_THREAD_SAFETY_ANALYSIS VkCommandBuffer VkContext::begin_one_time_commands
 
 MLR_NO_THREAD_SAFETY_ANALYSIS void VkContext::end_one_time_commands(VkCommandBuffer cmd) {
     vkEndCommandBuffer(cmd);
+    flush_sparse_binds();  // a copy / fill here may write the memory pending binds attach (same reasoning as commits)
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;

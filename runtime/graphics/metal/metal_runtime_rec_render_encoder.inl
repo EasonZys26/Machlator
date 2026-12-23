@@ -7,6 +7,38 @@
 void flush_compute_writes_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx);
 void upload_run_close_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx);
 
+// Pass merging (MACHLATOR_RP_MERGE, default on): a pass whose encoder ends with an empty epilogue is left open
+// (its vkCmdEndRenderPass deferred); a directly following render encoder of the same command buffer on the same
+// attachment views, without any CLEAR, continues the open VkRenderPass instead of beginning a new one. On tile
+// GPUs every skipped boundary is a GMEM store+load of every attachment less, plus the pass begin/end dependency
+// barriers. Merged-away passes keep the first pass's render pass object: a joining pass may only LOAD or not care
+// (never CLEAR, which only a pass begin executes) and may not STORE an attachment the chain's render pass does not
+// store already.
+bool rp_merge_on() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_RP_MERGE");
+        // off by default since 0.4.87: the 2026-12-20 A/B (auto-rpmerge0 vs auto-rpmerge1) merged 25-30 passes/frame
+        // (render passes/frame 111 -> 76) with zero fps or GPU-ms change - pass boundaries cost nothing on Turnip,
+        // the micro-pass cost is dependent work, not overhead. MACHLATOR_RP_MERGE=1 re-enables.
+        const bool on = v && v[0] == '1';
+        MLR_LOGI(kTag, "Render pass merging: %s", on ? "deferred pass ends, back-to-back passes on the same "
+                 "attachments continue one VkRenderPass" : "OFF (MACHLATOR_RP_MERGE=0)");
+        return on;
+    }();
+    return s_on;
+}
+
+// Ends the open pass a deferred end is waiting on (the caller holds the command buffer's recording lock).
+// Anything but a merging render encoder needs the pass closed before its own commands are recorded.
+void flush_rp_end_locked(MlrMTLCommandBuffer* cb) {
+    if (!cb || !cb->rp_end_deferred) return;
+    cb->rp_end_deferred = false;
+    if (cb->cmd != VK_NULL_HANDLE) {
+        vkCmdEndRenderPass(cb->cmd);
+        g_stat_rp_merge_flush.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 // Game frame generation (metal_runtime_mtlfx.inl, fg_snap; 0.1.201): a render pass that writes one of the game
 // interpolator's HUD-free colour textures ties that colour to the newest depth / motion snapshot (taken at the MetalFX
 // upscaler's encode, or here from the interpolator's depth when there is no upscaler). fg_snap_on(): the game's frame
@@ -113,6 +145,24 @@ std::unordered_map<uint64_t, uint32_t> g_vis_pass_need;  // guarded by g_vis_mtx
 
 void drop_postponed(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_postponed.inl
 
+// The query pool's shader-marked visibility slots (MACHLATOR_VIS_MARK). Device-local memory is enough: the GPU clears
+// the pass's slots, the fragment shaders write them, and a buffer copy puts them into the game's visibility buffer.
+void vis_pool_make_mark_buffer(VisQueryPool* p) {
+    if (!g_vis_mark || !p || p->mark_buf.buffer != VK_NULL_HANDLE || p->mark_buf_failed) return;
+    if (!g_vk->create_buffer(kVisPoolQueries * 8ull,
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, p->mark_buf) ||
+        p->mark_buf.device_address == 0) {
+        if (p->mark_buf.buffer != VK_NULL_HANDLE) g_vk->destroy_buffer(p->mark_buf);
+        p->mark_buf_failed = true;
+        static std::atomic<uint32_t> s_err{0};
+        if (s_err.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "Occlusion queries: visibility-mark buffer could not be created; hardware queries stay in use");
+        }
+    }
+}
+
 // Object destructor of an encoder that took its command buffer's query pool or has put draws off: runs when its last
 // reference goes, which the command buffer holds until the GPU completed it (or until it dies uncommitted), so the pool
 // is idle.
@@ -124,6 +174,7 @@ void render_encoder_dtor(objc::ObjcObject* o) {
     enc->vis_pool = nullptr;
     enc->vis_pool_owner = false;
     delete enc->vis_slots;
+    delete std::exchange(enc->merge_runs, nullptr);
     enc->vis_slots = nullptr;
 }
 
@@ -177,6 +228,7 @@ void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer*
             return;
         }
         p = new VisQueryPool{qp};
+        vis_pool_make_mark_buffer(p);
         cb->vis_pool = p;
         cb->vis_pool_next = 0;
         enc->vis_pool_owner = true;
@@ -196,10 +248,24 @@ void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer*
         }
         return;
     }
+    vis_pool_make_mark_buffer(p);  // a pool whose first allocation failed is not retried (mark_buf_failed)
     enc->vis_base = cb->vis_pool_next;
     enc->vis_reset = reserve;
     cb->vis_pool_next += reserve;
     vkCmdResetQueryPool(cb->cmd, p->pool, enc->vis_base, reserve);
+    if (g_vis_mark && p->mark_buf.buffer != VK_NULL_HANDLE) {
+        const VkDeviceSize off = static_cast<VkDeviceSize>(enc->vis_base) * 8;
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(reserve) * 8;
+        vkCmdFillBuffer(cb->cmd, p->mark_buf.buffer, off, bytes, 0);
+        VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        bb.buffer = p->mark_buf.buffer;
+        bb.offset = off;
+        bb.size = bytes;
+        vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                             nullptr, 1, &bb, 0, nullptr);
+    }
 }
 
 // --- Render passes into 3D textures through a 2D-array shadow image (0.2.22, Frostpunk 2) ---------------------------------
@@ -238,7 +304,23 @@ bool take(VkImage image3d, vk::VkAllocatedImage& shadow, std::vector<VkImageView
     return true;
 }
 
+// Draw into 2D-array views of the 3D image itself instead. The shadow costs two copies of every slice per pass: Cronos
+// adds each light to its 64^3 translucency volumes in a pass of one draw, 27 a frame, 160 us each (4.4 of 36 ms). On by
+// itself on Adreno 830 + Turnip, where BENCH2 rt3d compares every texel (2026-12-21); the Adreno 825 showed a black
+// Frostpunk 2 this way, so the rest keeps the shadow. MACHLATOR_RT3D_DIRECT=0/1 decides on any GPU.
+bool direct() {
+    static const bool on = [] {
+        const char* e = std::getenv("MACHLATOR_RT3D_DIRECT");
+        const bool v = e && (e[0] == '0' || e[0] == '1') ? e[0] == '1'
+                                                         : g_vk->is_mesa_turnip() && device::gpu_model_code() == 0x830;
+        MLR_LOGI(kTag, "3D render targets: %s", v ? "drawn into directly" : "drawn through a 2D-array shadow image");
+        return v;
+    }();
+    return on;
+}
+
 bool eligible(const MlrMTLTexture* tex, uint64_t level) {
+    if (direct()) return false;
     if (!tex || !tex->rt_slices_3d || tex->vk_img.depth <= 1) return false;
     if (static_cast<uint64_t>(tex->view_base_mip) + level != 0) return false;  // level 0 only (UE's LUT and volumes)
     const VkImageUsageFlags need = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -487,12 +569,22 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     note_other_work(cb);
     if (!cb || cb->cmd == VK_NULL_HANDLE || !rpd || !g_vk) return enc;
     enc->vis_buf = static_cast<MlrMTLBuffer*>(rpd->visibility_buffer);
+    enc->parallel_root_self = parallel;
     {
         // Recording mode, like the blit encoder's creation: the flush only touches `cb`. Until 0.1.95 this took the
         // lock exclusively, which stopped every recording thread once per render pass (~130 times per frame in log
         // 204307) on top of the section below (exclusive too until 2026-11-28).
         RecGuard rg(cb);
-        flush_compute_writes_locked(cb);  // a compute encoder that was never ended
+        // Pass merging: a deferred pass end means nothing is pending here (any intervening compute / transfer work
+        // would have ended the pass where it was recorded), so the flush is a no-op either way — except it must not
+        // close the pass this encoder may continue.
+        if (!cb->rp_end_deferred) flush_compute_writes_locked(cb);  // a compute encoder that was never ended
+        // Pre-pass recording below (frame-generation snapshot tags, HUD-less capture, frame-probe attachment reads)
+        // cannot land inside the open pass: with any of those features on, merging is simply off.
+        if (cb->rp_end_deferred &&
+            (fg_snap_on() || fsr_hudless_wanted() || frame_probe::active() || parallel)) {
+            flush_rp_end_locked(cb);
+        }
     }
     if (fg_snap_velocity_capture() && rpd->color_attachments && rpd->depth_attachment && rpd->depth_attachment->texture) {
         MlrMTLTexture* dtex = rpd->depth_attachment->texture;
@@ -636,6 +728,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         // Frame generation: which frame the drawable holds (also when written through a view of its image).
         if (tex->fg_drawable) {
             fsr_note_drawable_write(tex);
+            early_present::note_write(cb, tex);
         } else {
             fsr_note_image_write(tex);
         }
@@ -942,7 +1035,12 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         s.n = n;
         s.w = tex->vk_img.width;
         s.h = tex->vk_img.height;
-        if (catts[i]->load_action == 1) shadow3d::load(cb->cmd, s);
+        // A shadow-array load copy cannot land inside a pass whose end is deferred — and a 3D-shadow pass
+        // never joins a merge chain anyway, so closing it here costs nothing.
+        if (catts[i]->load_action == 1) {
+            flush_rp_end_locked(cb);
+            shadow3d::load(cb->cmd, s);
+        }
         cviews[i] = v;
         shadowed[i] = true;
         enc->shadow3d[enc->shadow3d_n++] = s;
@@ -1242,29 +1340,74 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         enc->draws_wait = enc->probe_pass != 0 || g_draw_bc_on || g_draw_bounds_check.load(std::memory_order_relaxed);
         bool any_clear = false;
         uint64_t loads = 0, clears_n = 0, stores = 0;
-        for (const auto& ad : ads) {
-            const bool ld = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-            const bool cl = ad.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
-            loads += ld;
-            clears_n += cl;
-            any_clear |= cl;
-            stores += ad.storeOp == VK_ATTACHMENT_STORE_OP_STORE || ad.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE;
+        uint32_t store_mask = 0;  // bit per attachment of `ads` (same order as `views`) that this pass stores
+        {
+            uint32_t bit = 0;
+            for (const auto& ad : ads) {
+                const bool ld = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+                const bool cl = ad.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+                loads += ld;
+                clears_n += cl;
+                any_clear |= cl;
+                const bool st = ad.storeOp == VK_ATTACHMENT_STORE_OP_STORE || ad.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE;
+                stores += st;
+                if (st && bit < 31) store_mask |= 1u << bit;
+                ++bit;
+            }
         }
-        g_stat_rp_begun.fetch_add(1, std::memory_order_relaxed);
-        g_stat_rp_atts.fetch_add(ads.size(), std::memory_order_relaxed);
-        g_stat_rp_att_load.fetch_add(loads, std::memory_order_relaxed);
-        g_stat_rp_att_clear.fetch_add(clears_n, std::memory_order_relaxed);
-        g_stat_rp_att_store.fetch_add(stores, std::memory_order_relaxed);
+        // Pass merging: a directly following encoder on the same attachment views, without any CLEAR, continues
+        // the open pass instead of beginning a new one. It may not outgrow the chain render pass's STORE set
+        // (the merged end is the chain's only one), a CLEAR would never execute, visibility-query passes need
+        // their reset outside a pass, and shadow3d / swapchain / fetch / parallel passes keep their own machinery.
+        bool merge = false;
+        if (rp_merge_on() && cb->rp_end_deferred && !parallel && !enc->is_swapchain_pass && !sig.fetch &&
+            !any_clear && enc->shadow3d_n == 0 && views.size() == cb->rp_def_nviews &&
+            views.size() * sizeof(VkImageView) <= sizeof(cb->rp_def_views) &&
+            std::memcmp(views.data(), cb->rp_def_views, views.size() * sizeof(VkImageView)) == 0 &&
+            area.width == cb->rp_def_area.width && area.height == cb->rp_def_area.height &&
+            fb_layers == cb->rp_def_layers && (store_mask & ~cb->rp_def_stores) == 0) {
+            merge = true;
+            {
+                std::lock_guard lock(g_vis_mtx);
+                auto it = g_vis_pass_need.find(h);
+                if (it != g_vis_pass_need.end() && it->second != 0) merge = false;
+            }
+        }
+        if (merge) {
+            g_stat_rp_merged.fetch_add(1, std::memory_order_relaxed);
+            enc->rp_chain_stores = cb->rp_def_stores;  // the chain's render pass is the first pass's one
+        } else {
+            flush_rp_end_locked(cb);
+            g_stat_rp_begun.fetch_add(1, std::memory_order_relaxed);
+            g_stat_rp_atts.fetch_add(ads.size(), std::memory_order_relaxed);
+            g_stat_rp_att_load.fetch_add(loads, std::memory_order_relaxed);
+            g_stat_rp_att_clear.fetch_add(clears_n, std::memory_order_relaxed);
+            g_stat_rp_att_store.fetch_add(stores, std::memory_order_relaxed);
+            enc->rp_chain_stores = store_mask;
+        }
         if (cb->enc_since_rp == 0 && cb->last_rp_att_hash == h) {
             g_stat_rp_b2b_same.fetch_add(1, std::memory_order_relaxed);
             if (!any_clear) g_stat_rp_b2b_mergeable.fetch_add(1, std::memory_order_relaxed);
         }
         cb->enc_since_rp = 1;
+        enc->rp_merged = merge;
+        enc->rp_nviews = static_cast<uint32_t>(views.size());
+        for (size_t i = 0; i < views.size() && i < 9; ++i) enc->rp_views[i] = views[i];
+        enc->rp_area = area;
+        enc->rp_layers = fb_layers;
     }
     for (size_t i = 0; i < att_tex.size(); ++i) {
         if (att_tex[i]) set_layout(att_tex[i]->vk_img, ads[i].finalLayout);
     }
 
+    if (enc->rp_merged) {
+        // The pass never ended: this encoder draws in it as is — no visibility reset (its passes never merge),
+        // no clear values, no begin; the first pass's render pass / framebuffer stay the active ones.
+        enc->active_render_pass = cb->rp_def_rp;
+        enc->active_fb = cb->rp_def_fb;
+        cb->rp_end_deferred = false;  // this encoder owns the open pass now; its endEncoding re-defers
+        enc->in_render_pass = true;
+    } else {
     VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rpbi.renderPass = rp;
     rpbi.framebuffer = enc->active_fb;
@@ -1276,6 +1419,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
+    }
     trail::on_pass(enc, cb);
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).
@@ -1335,6 +1479,7 @@ void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipeline
     // apply_raster_state_locked when the encoder takes ownership back.
     if (target_pipe == enc->bound_pipeline && target_pipe != VK_NULL_HANDLE) return;
     enc->bound_pipeline = target_pipe;
+    enc->alt_bound_pipeline = VK_NULL_HANDLE;  // a pipeline switch forgets the variant
     enc->vb_pipe_rebound = true;
     if (enc->in_render_pass && target_pipe != VK_NULL_HANDLE && enc->rec) {
         if (!legacy_record_paths()) {
@@ -1496,6 +1641,7 @@ void enc_set_vertex_buffer(MlrMTLRenderCommandEncoder* enc, MlrMTLBuffer* buf, u
     enc->vs_buf_base[idx] = base;
     ubo_slot_set_buffer(enc->vs_ubo, idx, buf);
     enc->vb_buf[idx] = buf ? buf->vk_buf.buffer : VK_NULL_HANDLE;
+    enc->vb_addr[idx] = base;
     enc->vb_end[idx] = buf ? buf->vk_buf.size : 0;
     enc->vb_bytes_mask &= ~(1u << idx);
     enc->vb_base_off[idx] = 0;
@@ -1540,17 +1686,21 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, enc->bound_pipeline);
             hot_add(kHotPipeBinds);
         }
+        enc->alt_bound_pipeline = VK_NULL_HANDLE;
         vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
         vkCmdSetScissor(cmd, 0, 1, &enc->cur_sc);
         calls += 2;
         enc->pipe_pending = enc->vp_pending = enc->sc_pending = false;
     } else {
+        // A variant (uniform instance, visibility marking) may still be bound from the draw before.
+        rebind_after_alt_locked(enc);
         // R5: what the setters left for this draw. Flushed in either mode, so a mode switch leaves nothing behind.
         if (enc->pipe_pending) {
             if (enc->bound_pipeline != VK_NULL_HANDLE) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, enc->bound_pipeline);
                 hot_add(kHotPipeBinds);
             }
+            enc->alt_bound_pipeline = VK_NULL_HANDLE;
             enc->pipe_pending = false;
         }
         if (enc->vp_pending) {
@@ -1610,7 +1760,7 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SHA
         v.st_op[f][2] = faces[f]->depth_fail;
         v.st_op[f][3] = faces[f]->cmp;
         v.st_cmp_mask[f] = faces[f]->read_mask;
-        v.st_write_mask[f] = faces[f]->write_mask;
+        v.st_write_mask[f] = faces[f]->write_mask & ~uint32_t{g_stencil_kill};
         v.st_ref[f] = refs[f];
     }
     v.cull = static_cast<uint8_t>(r.cull == 1 ? VK_CULL_MODE_FRONT_BIT : (r.cull == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE));
@@ -1842,6 +1992,13 @@ void resolve_draw_push_constants(MlrMTLRenderCommandEncoder* enc, PushConstantsD
     std::memcpy(pc.bufs_b, enc->fs_args.buffers, sizeof(pc.bufs_b));
     std::memcpy(pc.views_a, enc->vs_args.buf_views, sizeof(pc.views_a));
     std::memcpy(pc.views_b, enc->fs_args.buf_views, sizeof(pc.views_b));
+    if (g_vis_mark && enc->vis_enabled && enc->vis_lazy_query != kVisNoQuery) {
+        MlrMTLRenderCommandEncoder* owner = enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
+        VisQueryPool* vp = owner->vis_pool;
+        if (vp && vp->mark_buf.device_address != 0 && enc->vis_lazy_query < kVisPoolQueries) {
+            pc.vis_slot_addr = vp->mark_buf.device_address + static_cast<uint64_t>(enc->vis_lazy_query) * 8;
+        }
+    }
 }
 
 // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): pushes the uniform buffers a pipeline's shaders read. `mask`

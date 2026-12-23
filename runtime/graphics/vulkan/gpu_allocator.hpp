@@ -69,8 +69,14 @@ public:
         uint64_t waited_grow = 0;  // found a pool dry, then took from the block another thread was making
         uint64_t kept = 0, kept_bytes = 0;      // released buffers' memory held for the next ones now
         uint64_t reused = 0, reused_bytes = 0;  // large buffers that took such memory (window)
+        uint64_t kept_img = 0, kept_img_bytes = 0;      // the same for released images' memory
+        uint64_t reused_img = 0, reused_img_bytes = 0;  // images that took such memory (window)
         // Per pool: "buf t1 map: 3 x 16 MiB, used 40.1, free 7.9 (largest 4.0)" joined by "; ".
         std::string per_pool;
+        // Live ranges by size, per kind (what the block memory actually holds): "img 1456 MiB in 820 ranges
+        // [8MiB x90, 4MiB x120]; buf ..." - the question "what are the 2 GiB of allocator blocks" (Cronos, the
+        // low-memory-killed runs of 2026-12-20) cannot be answered from per-pool totals alone.
+        std::string live_sizes;
     };
 
     explicit GpuAllocator(VkContext& ctx);
@@ -99,6 +105,12 @@ public:
     // Such memory of `need` to `most` bytes for a new buffer. Its contents are what the last buffer left.
     bool reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
                              VkDeviceSize& bytes);
+    // The same pair for the dedicated memory of images (no device-address flag on it: a cache of its own, or an
+    // image's piece could land under a buffer whose shaders read its address). Cronos streams its big textures in
+    // both directions at every zone line: 13-25 ms of vkAllocateMemory apiece on the game threads without this.
+    void release_image_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind);
+    bool reuse_image_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
+                            VkDeviceSize& bytes);
     // Frees every empty block now and wakes the reserve thread for queued frees (onTrimMemory).
     void trim();
 
@@ -141,6 +153,8 @@ private:
     std::mutex kept_mtx_;
     KeptMemory kept_;
     uint64_t w_reused_ = 0, w_reused_bytes_ = 0;
+    KeptMemory kept_img_;  // dedicated image memory (no device-address flag: never under a buffer)
+    uint64_t w_reused_img_ = 0, w_reused_img_bytes_ = 0;
 
     // Window counters that are not per pool.
     std::atomic<uint64_t> w_oversize_{0}, w_unpooled_{0}, w_queued_frees_{0}, w_queued_free_bytes_{0},

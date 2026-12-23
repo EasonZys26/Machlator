@@ -1218,7 +1218,10 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask, const void
     return kKernSuccess;
 }
 int compat_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) {
-    return vm_alloc(addr, size, flags, 0, __builtin_return_address(0));
+    const int64_t t0 = darwin::mem_ops_now();
+    const int rc = vm_alloc(addr, size, flags, 0, __builtin_return_address(0));
+    darwin::mem_ops_add(0, static_cast<size_t>(size), t0);  // mmap
+    return rc;
 }
 int compat_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
     if (size == 0) return kKernSuccess;
@@ -1227,7 +1230,10 @@ int compat_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
         return kKernInvalidArgument;
     }
     core::before_unmap(reinterpret_cast<void*>(addr), round_page(size));
-    if (::munmap(reinterpret_cast<void*>(addr), round_page(size)) != 0) return kKernInvalidArgument;
+    const int64_t t0 = darwin::mem_ops_now();
+    const int rc = ::munmap(reinterpret_cast<void*>(addr), round_page(size));
+    darwin::mem_ops_add(1, static_cast<size_t>(round_page(size)), t0);  // munmap
+    if (rc != 0) return kKernInvalidArgument;
     darwin_note_vm_deallocate(reinterpret_cast<void*>(addr), round_page(size));
     return kKernSuccess;
 }

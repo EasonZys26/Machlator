@@ -47,7 +47,7 @@ void run() {
 }
 
 void enqueue(MlrCAMetalDrawable* d) {
-    if (!d) return;
+    if (!d || early_present::confirm(d)) return;
     objc::retain_object(d);
     std::lock_guard lock(g_mtx);
     if (!g_started) {
@@ -414,8 +414,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                  static_cast<unsigned long long>(d->mipmap_level_count),
                                  static_cast<unsigned long long>(d->usage), static_cast<unsigned long long>(off),
                                  tbuf ? " (texture buffer: at the game's offset)"
-                                 : g_vk && g_vk->sparse_heaps()
-                                     ? " (in the sparse heap's memory: runtime switch)"
+                                 : g_vk && g_vk->sparse_heaps() && std::getenv("MACHLATOR_SPARSE_TEX")
+                                     ? " (in the sparse heap's memory: MACHLATOR_SPARSE_TEX)"
                                  : heapmem::tex_place_on()
                                      ? " (at the game's offset if it fits, uncompressed: Debug switch)"
                                      : " (memory of its own)");
@@ -429,7 +429,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                      heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
                 // Sparse placement heaps (runtime switch): a sparse-binding image over the heap's chunks at the game's
                 // offset (heapmem::place_sparse), uncompressed and only if it fits what the game was told, as in_heap.
-                const bool sparse_heap = g_vk && g_vk->sparse_heaps() &&
+                // Textures skip sparse heaps unless MACHLATOR_SPARSE_TEX=1: an uncompressed image costs the GPU
+                // its compression bandwidth (2026-12-20, Cronos: gpu ms/frame doubled, texplace/sparse runs), while
+                // a texture in its own compressed memory leaves its heap reservation an unbacked hole, which is free.
+                static const bool sparse_tex = [] {
+                    const char* e = std::getenv("MACHLATOR_SPARSE_TEX");
+                    return e && std::strcmp(e, "1") == 0;
+                }();
+                const bool sparse_heap = sparse_tex && g_vk && g_vk->sparse_heaps() &&
                                          heapmem::g_placement_heaps.load(std::memory_order_relaxed) && d;
                 void* nt = nullptr;
                 if (in_heap || sparse_heap) {
@@ -2191,6 +2198,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }));
     objc::register_method(cls_parallel_enc, "endEncoding", reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL) {
         if (!pe) return;
+        if (pe->cmd_buf) pe->cmd_buf->encoded_ns.store(mono_now_ns(), std::memory_order_relaxed);
         MlrMTLRenderCommandEncoder* root = pe->root_enc;
         std::vector<MlrMTLRenderCommandEncoder*>* subs = nullptr;
         if (pe->cmd_buf) {
@@ -3076,6 +3084,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         // Frame generation: which frame the drawable holds (also when copied into through a view of its image).
         if (dst->fg_drawable) {
             fsr_note_drawable_write(dst);
+            early_present::note_write(be->cmd_buf, dst);
         } else {
             fsr_note_image_write(dst);
         }
@@ -3529,6 +3538,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             // The encoder's last run of texture uploads ends here: the image is back in its home layout before any
             // other encoder of the command buffer can use it. (Deferred buffer copies stay deferred, as before.)
             if (!be || !be->cmd_buf) return;
+            be->cmd_buf->encoded_ns.store(mono_now_ns(), std::memory_order_relaxed);
             RecGuard rg(be->cmd_buf);
             upload_run_close_locked(be->cmd_buf);
         }));
@@ -3696,6 +3706,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc_set_view_word(enc->vs_args, enc->vs_args_dirty, idx, 0, 0);
             ubo_slot_set_ring(enc->vs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             enc->vb_buf[idx] = vb;
+            enc->vb_addr[idx] = bda >= vo ? bda - vo : 0;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
             enc->vb_end[idx] = vo + len;
@@ -3722,6 +3733,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc_set_view_word(enc->vs_args, enc->vs_args_dirty, idx, 0, 0);
             ubo_slot_set_ring(enc->vs_ubo, idx, vb, bda, vo, kArgsRingBytes);
             enc->vb_buf[idx] = vb;
+            enc->vb_addr[idx] = bda >= vo ? bda - vo : 0;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
             enc->vb_end[idx] = vo + len;

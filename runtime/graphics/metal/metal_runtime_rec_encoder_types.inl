@@ -72,8 +72,17 @@ inline void ubo_slot_set_ring(UboSlot* slots, uint64_t idx, VkBuffer vb, uint64_
 // buffer holds its encoders until then). Each pass reserves (and resets) its own range of the pool.
 struct VisQueryPool {
     VkQueryPool pool = VK_NULL_HANDLE;
+    // Query-free occlusion marking (MACHLATOR_VIS_MARK): 8 bytes per query index, cleared with the pass's query
+    // range and copied into the game's slots after the pass. Same lifetime as the query pool it belongs to.
+    vk::VkAllocatedBuffer mark_buf{};
+    bool mark_buf_failed = false;
 };
 inline constexpr uint32_t kVisPoolQueries = 8192;  // the slots: vis_slots.hpp
+// Fragment shader of a visibility-marking pipeline variant (0 = the game's pipeline). Store: the slot becomes 1.
+// Count: one atomic add per non-helper fragment invocation that passed the early depth/stencil tests.
+inline constexpr uint8_t kVisFsNone = 0, kVisFsStore = 1, kVisFsCount = 2;
+// State of an enable whose hardware query MACHLATOR_VIS_MARK begins lazily at its first draw.
+inline constexpr uint32_t kVisUndecided = 0, kVisByShader = 1, kVisByQuery = 2, kVisForcedVisible = 3;
 
 // Debug: looks at what every draw reads before it is recorded (draw_bounds_check).
 std::atomic<bool> g_draw_bounds_check{false};
@@ -82,6 +91,35 @@ struct PushConstantsData;  // metal_runtime_core_state.inl
 namespace gbuf_log {
 struct DrawRec;  // metal_runtime_diag_draw_stats.inl
 }
+
+// A run of draws recorded as one instanced indirect draw whose arguments and table the CPU goes on writing while the
+// run lasts (metal_runtime_rec_draw_dispatch.inl).
+struct DrawMergeRun {
+    static constexpr uint32_t kMax = 96, kEntry = 32;
+    uint32_t count;
+    VkCommandBuffer cmd;
+    const MlrMTLRenderPipelineState* pso;
+    uint8_t* host;  // VkDrawIndexedIndirectCommand, then at kTable the entries (kEntry bytes, spirv_draw_merge.hpp); write only
+    const void* ib;
+    uint64_t ib_off, ib_type, idx_count, prim;
+    int64_t base_vertex;
+    StageArgs vs, fs;
+    VkBuffer vb[32];
+    VkDeviceSize vb_off[32];
+    EncoderRasterState raster;
+    VkViewport vp;
+    VkRect2D sc;
+    VkBuffer ib_vk;       // with ib and pso: an object released and made again at the same address is not the same
+    VkPipeline pipeline;  // the encoder's ordinary pipeline
+    bool any_order;
+};
+// The open runs of an encoder. Any other draw ends them all: the encoder's draw counters are not what the last merged
+// draw left then. `open` grows, the newest run is [(open - 1) % kRuns].
+struct DrawMergeRuns {
+    static constexpr uint32_t kRuns = 16;
+    uint32_t open, prof_draws, prof_indirect;
+    DrawMergeRun run[kRuns];
+};
 
 struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLCommandBuffer* cmd_buf = nullptr;
@@ -92,6 +130,10 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLRenderCommandEncoder* parallel_root = nullptr;  // root encoder when parallel_child == true
     MlrMTLRenderPipelineState* active_pso = nullptr;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
+    // Uniform-instance or visibility-marking variant that rec->cmd holds instead of bound_pipeline (null: none), and
+    // the one the draw being recorded will use (null outside such a draw). rebind_after_alt_locked / bind_alt_locked.
+    VkPipeline alt_bound_pipeline = VK_NULL_HANDLE;
+    VkPipeline alt_wanted_pipeline = VK_NULL_HANDLE;
     VkFramebuffer active_fb = VK_NULL_HANDLE;
     // Framebuffer fetch (active_sig.fetch): set kFetchSet with the pass's color attachments as input attachments,
     // owned by the framebuffer cache entry (fetch_set_for_fb). Bound before each draw of a fetch pipeline.
@@ -102,6 +144,18 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint64_t att_hash = 0;  // attachment views + extent of the pass (render pass statistics)
     bool in_render_pass = false;
     bool parallel_child = false;
+    bool parallel_root_self = false;  // the root of a parallelRenderCommandEncoder (pass merging never touches it)
+    // Pass merging: this encoder continued the open pass of the one before it (no vkCmdBeginRenderPass of its own).
+    // rp_chain_stores: the STORE bitmask (bit per attachment) of the merge chain's render pass — this encoder's own
+    // for an unmerged pass, the chain's first pass's for a merged one; the chain end applies it.
+    bool rp_merged = false;
+    uint32_t rp_chain_stores = 0;
+    // The pass's attachment views (same order as the render pass's attachments), render area and layer count:
+    // what a merge chain keeps. Identical for every encoder of a chain (merging compares them exactly).
+    uint32_t rp_nviews = 0;
+    VkImageView rp_views[9]{};
+    VkExtent2D rp_area{};
+    uint32_t rp_layers = 0;
     uint32_t parallel_idx = 0;  // sub-encoder: 1-based place in its parallel encoder (frame probe lines)
     bool is_swapchain_pass = false;
     bool is_velocity_pass = false;
@@ -131,6 +185,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // Vertex buffers as VkBuffer + offset, for the PSO's vertex input bindings (vkCmdBindVertexBuffers).
     VkBuffer vb_buf[32]{};
     VkDeviceSize vb_off[32]{};
+    uint64_t vb_addr[32]{};          // device address of vb_buf's allocation base (uniform-instance attribute reads)
     VkDeviceSize vb_base_off[32]{};  // offset of the bound MTLBuffer inside vb_buf (setVertexBufferOffset: adds to it)
     // The tessellation factor buffer as the CPU sees it (null: not mapped), for the log of the first drawPatches only.
     const uint8_t* tess_factor_host = nullptr;
@@ -259,6 +314,13 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint32_t vis_active_mode = 0;
     bool vis_lacks_draw = false;
     uint64_t vis_active_off = 0;
+    // MACHLATOR_VIS_MARK only: an enable is active before its lazy hardware query begins (vis_enabled), with this
+    // reserved pool query / vis_slots entry and this first-draw decision (kVisUndecided / kVisByShader /
+    // kVisByQuery / kVisForcedVisible). Zero (calloc) = no lazy enable.
+    uint32_t vis_enabled = 0;
+    uint32_t vis_lazy_query = kVisNoQuery;
+    uint32_t vis_slot_index = 0;
+    uint32_t vis_decision = kVisUndecided;
     // Vertex source statistics of this encoder's draws (count_vertex_source), added to the run-wide counters when the
     // encoder ends: a draw only touches its own encoder.
     uint32_t vsrc_draws_vin = 0, vsrc_draws_pulled = 0;
@@ -274,8 +336,19 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint8_t pso_why = 0;
     CompileSlot<VkPipeline>* pso_slot = nullptr;
     PostponedDraws* postponed = nullptr;         // null: none, and every draw is recorded at once
+    DrawMergeRuns* merge_runs = nullptr;         // open runs of merged draws (draw_merge_*), null: never had one
     const PushConstantsData* draw_pc = nullptr;  // arguments of the put-off draw that is being recorded
     uint32_t pass_w = 0, pass_h = 0;  // the pass's size, for the log (note_draw_wait)
+    // Draw series statistics (series_stats, MACHLATOR_DRAW_SERIES=1): the open run of consecutive same-PSO draws of
+    // one class (direct/indirect) on this encoder. ser_pc: raw bytes of the last draw's PushConstantsData (the type
+    // is incomplete at this point of the translation unit; sized with headroom, the copy takes sizeof()).
+    const void* ser_pso = nullptr;
+    uint32_t ser_len = 0;
+    uint8_t ser_cls = 0;        // 0 none, 1 direct, 2 indirect
+    uint64_t ser_vb_hash = 0;   // vertex-buffer bindings of the last draw (folded device addresses, slots 8..31)
+    uint64_t ser_vb[32]{};            // raw per-slot bases of the last draw, for the per-slot diff counters
+    uint64_t ser_ib = 0;        // index buffer identity of the last draw (device address + offset), 0 = none
+    uint64_t ser_pc[32]{};      // PushConstantsData of the last draw (static_assert in series_stats)
     uint32_t trail_pass = 0;   // draw trail: the number of this pass (0 = the trail is off)
     bool trail_begun = false;  // ... and whether this encoder has drawn
 };

@@ -272,6 +272,9 @@ std::atomic<uint64_t> g_stat_rp_created{0}, g_stat_fb_created{0}, g_stat_rp_cach
 // encoder in between) - with no CLEAR such a pair could continue one VkRenderPass instead of a GMEM store+load.
 std::atomic<uint64_t> g_stat_rp_begun{0}, g_stat_rp_atts{0}, g_stat_rp_att_load{0}, g_stat_rp_att_clear{0},
     g_stat_rp_att_store{0}, g_stat_rp_b2b_same{0}, g_stat_rp_b2b_mergeable{0};
+// Pass merging (rp_end_deferred): encoders that continued the open pass instead of beginning a new VkRenderPass,
+// and deferred ends flushed without a merge (any other command needed the pass closed).
+std::atomic<uint64_t> g_stat_rp_merged{0}, g_stat_rp_merge_flush{0};
 // Store actions a game sets after its pass began (note_late_store_action): [colour, depth, stencil] x [0 = the game
 // drops the attachment (MTLStoreActionDontCare), 1 = it keeps or resolves it]. Every one of them is stored today, so
 // the first column is what is written to memory for nothing ("Late store actions" line).
@@ -438,11 +441,46 @@ bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     return v && *v && std::strcmp(v, "0") != 0;
 }
-const bool g_no_depth = env_flag("MACHLATOR_NO_DEPTH");
-const bool g_no_blend = env_flag("MACHLATOR_NO_BLEND");
+// Read at the first use, not when the library loads: the settings file next to the game (machlator_env.txt) reaches the
+// environment only after that, and a plain global initialiser misses it (0.5.21 ran with its switches off this way).
+template <class F>
+struct LazySwitch {
+    F read;
+    operator auto() const {
+        static const auto value = F{}();
+        return value;
+    }
+};
+template <class F>
+LazySwitch(F) -> LazySwitch<F>;
+const LazySwitch g_no_depth{[] { return env_flag("MACHLATOR_NO_DEPTH"); }};
+// Diagnostic: MACHLATOR_VIS_SKIP=1 begins no occlusion query at all; every slot is written "visible". Unlike the marker
+// machlator_vis_all_visible this also removes the queries' cost (Turnip: a wait for idle at each end), so the game draws
+// what it would have culled, but no drain is left in the pass.
+const LazySwitch g_vis_skip{[] { return env_flag("MACHLATOR_VIS_SKIP"); }};
+// MACHLATOR_VIS_MARK=1: eligible draws of an occlusion enable mark an 8-byte slot from their fragment shader instead
+// of draining the GPU with a hardware query per enable (metal_runtime_rec_draw_dispatch.inl). Read once; 0 keeps the
+// hardware queries exactly as they are. MACHLATOR_VIS_MARK_COUNT chooses the Counting-mode marker: 1 (default) adds
+// one per sample that passed, 0 uses the Boolean marker (the slot becomes 1).
+const LazySwitch g_vis_mark{[] { return env_flag("MACHLATOR_VIS_MARK"); }};
+const LazySwitch g_vis_mark_count{[] {
+    const char* v = std::getenv("MACHLATOR_VIS_MARK_COUNT");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+}};
+inline uint8_t vis_fs_kind_for_mode(uint32_t mode) {
+    return (mode == 2 && g_vis_mark_count) ? kVisFsCount : kVisFsStore;
+}
+const LazySwitch g_no_blend{[] { return env_flag("MACHLATOR_NO_BLEND"); }};
+// MACHLATOR_STENCIL_KILL (hex or decimal, diagnostic for the Cronos LRZ work, 2026-12-20): bits masked out of every
+// stencil write mask. A bit that is written but never read costs LRZ writes in its render passes for nothing; with
+// the bit never written the depth-dependent stencil analysis no longer fires. 0 = off.
+const LazySwitch g_stencil_kill{[] {
+    const char* v = std::getenv("MACHLATOR_STENCIL_KILL");
+    return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) & 0xFFu : 0u;
+}};
 // MACHLATOR_SWAP_CLEAR=magenta (diagnostic, 2026-12-17): the swapchain pass's clear is forced magenta. Read once,
 // not per attachment - it is read for every colour attachment of every swapchain pass otherwise.
-const bool g_swap_clear_magenta = env_flag("MACHLATOR_SWAP_CLEAR");
+const LazySwitch g_swap_clear_magenta{[] { return env_flag("MACHLATOR_SWAP_CLEAR"); }};
 // Depth state of the swapchain draws since the last 10 s report: (compare function & 7) * 2 + write. A game whose
 // picture never appears while its draws do is usually a compare function its geometry cannot pass (and the log's first
 // five draws only ever showed the fullscreen ones, which run with the test off).
@@ -692,16 +730,29 @@ struct PushConstantsData {
     // Read-only buffer view words of the same slots (rbuf_views(), metal_shaders.hpp; 0 = no view).
     uint32_t views_a[kPcInlineBufs]{};
     uint32_t views_b[kPcInlineBufs]{};
+    // Uniform-instance pipelines (metal_runtime_rec_draw_dispatch.inl): the patched vertex shader reads its
+    // per-instance attribute through this device address, and InstanceIndex / BaseInstance from the two words.
+    // They are appended after the block the translator declares, so ordinary draws keep pushing the same bytes.
+    uint64_t instu_attr_addr = 0;
+    uint32_t instu_instance = 0;
+    uint32_t instu_base_instance = 0;
+    // Query-free occlusion marking (MACHLATOR_VIS_MARK): runtime-owned 8-byte mark slot of the active enable, or 0.
+    uint64_t vis_slot_addr = 0;
 };
 static_assert(offsetof(PushConstantsData, bufs_a) == kPcFirstInlineBuf * 8 &&
                   offsetof(PushConstantsData, bufs_b) == (kPcFirstInlineBuf + kPcInlineBufs) * 8 &&
                   offsetof(PushConstantsData, views_a) == kPcInlineViewOffset &&
                   offsetof(PushConstantsData, views_b) == kPcInlineViewOffset + 4 * kPcInlineBufs,
               "PushConstantsData layout must match the AIR->SPIR-V translator");
+constexpr uint32_t kPcInstuOffset = static_cast<uint32_t>(offsetof(PushConstantsData, instu_attr_addr));
+constexpr uint32_t kPcInstuBytes = 16;
+static_assert(kPcInstuOffset == 232 && offsetof(PushConstantsData, vis_slot_addr) == 248 &&
+                  sizeof(PushConstantsData) == 256,
+              "uniform-instance tail u64 + u32 + u32 at 232, visibility slot u64 at 248 (shaders/vis_mark_*.frag)");
 // Bytes of PushConstantsData a draw / dispatch pushes: the view words only where shaders read them (rbuf_views).
+// Offsets 232..255 are pushed separately, and only by the draws whose variant shader reads them.
 inline uint32_t pc_push_bytes() {
-    return g_rbuf_on ? static_cast<uint32_t>(sizeof(PushConstantsData))
-                     : static_cast<uint32_t>(offsetof(PushConstantsData, views_a));
+    return g_rbuf_on ? kPcInstuOffset : static_cast<uint32_t>(offsetof(PushConstantsData, views_a));
 }
 
 // Push constants a draw or dispatch repeats are not sent again (2026-12-15). Games give many draws in a row the same
@@ -720,6 +771,8 @@ PFN_vkCmdPushConstants g_pc_send = nullptr;  // where kept pushes go: the driver
 PFN_vkBeginCommandBuffer g_pc_orig_begin = nullptr;
 PFN_vkCmdExecuteCommands g_pc_orig_execute = nullptr;
 static_assert(sizeof(PushConstantsData) <= sizeof(MlrMTLCommandBuffer::pc_sent), "pc_sent holds a whole block");
+constexpr uint32_t kPcInstuKnownBit = 0x80000000u;
+constexpr uint32_t kPcKnownBytesMask = ~kPcInstuKnownBit;
 
 void VKAPI_PTR pc_other_push(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags st, uint32_t off,
                              uint32_t size, const void* data) {
@@ -1074,15 +1127,117 @@ void push_shared_constants_locked(MlrMTLCommandBuffer* cb, const PushConstantsDa
         cb->pc_epoch = epoch;
         cb->pc_known = 0;
     }
-    if (size <= cb->pc_known && std::memcmp(cb->pc_sent, &pc, size) == 0) {
+    const uint32_t known = cb->pc_known & kPcKnownBytesMask;
+    if (size <= known && std::memcmp(cb->pc_sent, &pc, size) == 0) {
         ts->add(ts->hot[kHotPcSkipped], 1);
         return;
     }
     g_pc_send(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, size, &pc);
     std::memcpy(cb->pc_sent, &pc, size);
-    if (size > cb->pc_known) cb->pc_known = size;
+    cb->pc_known = (cb->pc_known & kPcInstuKnownBit) | std::max(known, size);
     ts->add(ts->hot[kHotPcSent], 1);
 }
+
+// The uniform-instance tail [kPcInstuOffset, sizeof(PushConstantsData)) of pc. Kept in pc_sent as well; its valid bit
+// is the top bit of pc_known, so every place that forgets push constants by clearing pc_known forgets it too. The
+// prefix push above never covers these bytes, and the tail push below never rewrites the prefix: between the draws of
+// a split instance group only the 16 bytes that change go to the driver.
+void push_instu_constants_locked(MlrMTLCommandBuffer* cb, const PushConstantsData& pc) {
+    ThreadStatSlot* ts = thread_stat();
+    const uint8_t* tail = reinterpret_cast<const uint8_t*>(&pc) + kPcInstuOffset;
+    PFN_vkCmdPushConstants send = g_pc_send ? g_pc_send : vkCmdPushConstants;
+    if (g_pc_send != nullptr && !legacy_record_paths()) {
+        const uint64_t epoch = g_pc_epoch.load(std::memory_order_relaxed);
+        if (cb->pc_cmd != cb->cmd || cb->pc_epoch != epoch) {
+            cb->pc_cmd = cb->cmd;
+            cb->pc_epoch = epoch;
+            cb->pc_known = 0;
+        }
+        if ((cb->pc_known & kPcInstuKnownBit) != 0 &&
+            std::memcmp(cb->pc_sent + kPcInstuOffset, tail, kPcInstuBytes) == 0) {
+            ts->add(ts->hot[kHotPcSkipped], 1);
+            return;
+        }
+    }
+    send(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, kPcInstuOffset, kPcInstuBytes, tail);
+    if (g_pc_send != nullptr && !legacy_record_paths()) {
+        std::memcpy(cb->pc_sent + kPcInstuOffset, tail, kPcInstuBytes);
+        cb->pc_known |= kPcInstuKnownBit;
+    }
+    ts->add(ts->hot[kHotPcSent], 1);
+}
+// The mark slot of one occlusion draw. Every enable has its own slot, so nothing is remembered about it.
+void push_vis_slot_locked(MlrMTLCommandBuffer* cb, const PushConstantsData& pc) {
+    PFN_vkCmdPushConstants send = g_pc_send ? g_pc_send : vkCmdPushConstants;
+    send(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, offsetof(PushConstantsData, vis_slot_addr),
+         sizeof(pc.vis_slot_addr), &pc.vis_slot_addr);
+}
+// Uniform-instance pipeline variants. The switches are read once, like the other MACHLATOR_ switches; off by
+// default while the shader patcher is new. The minima are indices of one game draw.
+uint32_t env_u32(const char* name, uint32_t def) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def;
+    return static_cast<uint32_t>(std::min<unsigned long>(std::strtoul(v, nullptr, 0), UINT32_MAX));
+}
+const LazySwitch g_instu_on{[] { return env_flag("MACHLATOR_INSTU"); }};
+const LazySwitch g_instu_min_indices{[] { return env_u32("MACHLATOR_INSTU_MIN", 1500); }};
+const LazySwitch g_instu_min_instanced{[] { return env_u32("MACHLATOR_INSTU_MIN_INSTANCED", 3000); }};
+std::atomic<uint64_t> g_instu_draws{0}, g_instu_eligible_draws{0};
+std::atomic<uint64_t> g_instu_indices{0}, g_instu_eligible_indices{0}, g_instu_extra_instance_draws{0};
+std::atomic<uint64_t> g_instu_variants_ready{0}, g_instu_refused{0};
+std::atomic<uint32_t> g_instu_building{0};
+
+// What one render pipeline state needs for its uniform-instance variant. `attr_locations` is what the shader patcher
+// gets; the binding description is what a draw needs to form the attribute's device address. The object is shared by
+// the pipeline state and the background builds of its variants; patching happens once, on a build thread.
+struct InstuPatchState {
+    std::atomic<uint32_t> refs{1};  // one reference is the pipeline state's
+    std::atomic<uint32_t> eligible_draws{0};
+    std::atomic<uint8_t> patch_status{0};  // 0 not tried, 1 ready, 2 refused for good
+    bool has_attr = false;
+    uint32_t attr_location = 0;
+    uint32_t binding = 0;
+    uint32_t attr_offset = 0;
+    uint32_t stride = 0;
+    std::vector<uint32_t> attr_locations;
+    std::mutex patch_mtx;
+    std::vector<uint32_t> words;
+    std::string patch_why;
+    // Draw merging (spirv_draw_merge.hpp) uses the same variants: the patch is that one then, and fs_live is written
+    // before patch_status says ready: the [[buffer(0..7)]] whose addresses the fragment shader needs.
+    bool merge = false;
+    uint32_t fs_live = 0xFF;
+    bool any_order = false;  // its colour is only added up, so runs of different draws may stay open side by side
+};
+// MACHLATOR_DRAW_MERGE=1: a run of small draws into a layered target without depth that differ only in vertex buffers
+// 7 and 8 and in the address of their one attribute with a value per draw becomes one instanced draw. Unreal's volumetric fog draws
+// each slice of each fog volume that way (Cronos: ~490 draws a frame, 4 us each, for the constants every one of them
+// loads again).
+const LazySwitch g_draw_merge{[] { return env_flag("MACHLATOR_DRAW_MERGE"); }};
+std::atomic<uint64_t> g_merge_runs{0}, g_merge_draws{0}, g_merge_eligible{0};
+inline InstuPatchState* instu_retain(InstuPatchState* s) {
+    if (s) s->refs.fetch_add(1, std::memory_order_relaxed);
+    return s;
+}
+inline void instu_release(InstuPatchState* s) {
+    if (s && s->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete s;
+}
+// RAII reference in GfxBuild (which is copied/moved through the compile pool).
+struct InstuStateRef {
+    InstuPatchState* s = nullptr;
+    InstuStateRef() = default;
+    explicit InstuStateRef(InstuPatchState* state) : s(instu_retain(state)) {}
+    InstuStateRef(const InstuStateRef& o) : s(instu_retain(o.s)) {}
+    InstuStateRef(InstuStateRef&& o) noexcept : s(std::exchange(o.s, nullptr)) {}
+    InstuStateRef& operator=(InstuStateRef o) noexcept {
+        std::swap(s, o.s);
+        return *this;
+    }
+    ~InstuStateRef() { instu_release(s); }
+    explicit operator bool() const { return s != nullptr; }
+    InstuPatchState* get() const { return s; }
+};
+
 std::atomic<bool> g_fb_fetch_on{false};
 // VK_EXT_rasterization_order_attachment_access (rasterizationOrderColorAttachmentAccess): fetch pipelines read what
 // earlier fragments of the same pixel wrote, in primitive order, like Metal. Without it a by-region barrier separates
@@ -1331,7 +1486,7 @@ void init_indexed_draw_split(const MetalDebugOptions& opts) {
     const uint32_t model = device::gpu_model_code();
     const draw_split::Decision d =
         draw_split::decide(marker, opts.split_indexed_draws == 3, turnip, model, driver_version,
-                           draw_split::kTurnipFixedVersion, turnip && msm);
+                           draw_split::kTurnipFixedVersion, turnip && msm, driver_info);
     uint32_t threshold = opts.split_indexed_threshold ? opts.split_indexed_threshold : draw_split::kDefaultThreshold;
     threshold = std::max(threshold, draw_split::kMinThreshold);
     g_split_threshold = d.mode == draw_split::Mode::Off ? 0 : threshold;
