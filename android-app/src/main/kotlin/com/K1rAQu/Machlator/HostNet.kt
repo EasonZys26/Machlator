@@ -155,22 +155,28 @@ object HostNet {
         return chain.toList()
     }
 
-    /**
-     * Checks a server's chain (DER, the server's certificate first) for [host] ("" = no name check): against the
-     * phone's trusted authorities, or against the game's own [anchors] (only them when [anchorsOnly]). Trusted: "+"
-     * followed by the leaf's subject, its issuer and the root (for the log); else why not.
-     */
+    /** [verify] for a chain and anchors in DER. */
     @JvmStatic
     fun verifyChain(chain: Array<ByteArray>, host: ByteArray, anchors: Array<ByteArray>, anchorsOnly: Boolean): String? {
         return try {
             val cf = CertificateFactory.getInstance("X.509")
             fun parse(b: ByteArray) = cf.generateCertificate(ByteArrayInputStream(b)) as X509Certificate
-            if (chain.isEmpty()) return "no certificates"
-            val certs = chain.map(::parse).toTypedArray()
-            val own = anchors.map(::parse)
-            val h = String(host, Charsets.UTF_8)
+            verify(chain.map(::parse).toTypedArray(), String(host, Charsets.UTF_8), anchors.map(::parse), anchorsOnly)
+        } catch (e: Throwable) {
+            e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    /**
+     * Checks a server's chain (the server's certificate first) for [h] ("" = no name check): against the phone's trusted
+     * authorities, or against the game's own anchors [own] (only them when [anchorsOnly]). Trusted: "+" followed by the
+     * leaf's subject, its issuer and the root (for the log); else why not.
+     */
+    fun verify(certs: Array<X509Certificate>, h: String, own: List<X509Certificate>, anchorsOnly: Boolean): String {
+        return try {
+            if (certs.isEmpty()) return "no certificates"
             if (certs.size == 1 && h.isEmpty() && !anchorsOnly) {
-                TlsNames.appleRootTrustName(chain[0])?.let { rootName ->
+                TlsNames.appleRootTrustName(certs[0].encoded)?.let { rootName ->
                     certs[0].checkValidity()
                     return "+" + certs[0].subjectX500Principal.name + " | issued by " +
                         certs[0].issuerX500Principal.name + " | " + rootName

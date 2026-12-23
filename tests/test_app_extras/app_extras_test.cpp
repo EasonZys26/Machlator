@@ -26,6 +26,7 @@
 #include "core/logger.hpp"
 #include "darwin/darwin_abi.hpp"
 #include "frameworks/frameworks_core.hpp"
+#include "frameworks/host_net.hpp"
 #include "loader/macho_mapper.hpp"
 #include "loader/symbol_resolver.hpp"
 #include "objc/objc_runtime.hpp"
@@ -1255,6 +1256,112 @@ static void test_set_bridge() {
     CHECK(msg<uint64_t>(s, "count") == 0);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Security's SSL functions in the order libcurl calls them, over a made-up TLS that is connected at once. The records
+// and codes are tested in tests/test_tls.
+static std::string g_tls_sent, g_tls_got;
+static int g_tls_open = 0;
+static void test_secure_transport() {
+    fw::register_host_net_shims(g_resolver);
+    static const fw::HostTlsFns host{
+        +[](const fw::HostTlsOptions& o, std::string&) -> uint64_t {
+            CHECK_TEXT(o.host, "api.example.com");
+            CHECK(o.alpn == std::vector<std::string>{"http/1.1"});
+            CHECK(o.min_version == 0x0301 && o.max_version == 0x0303 && o.check_trust);
+            ++g_tls_open;
+            return 1;
+        },
+        +[](uint64_t, fw::HostTlsOp op, const uint8_t* data, size_t n, fw::HostTlsStep& r) {
+            r.status = fw::HostTlsStatus::kOk;
+            r.connected = true;
+            if (op == fw::HostTlsOp::kReceived) r.plain.assign(data + 5, data + n);
+            if (op == fw::HostTlsOp::kSend) r.to_net.assign(data, data + n);
+        },
+        +[](uint64_t, fw::HostTlsPeer& p) { p = {0x0303, 0xC02F, "http/1.1", {{0x30, 0x00}, {0x30, 0x01, 0x00}}}; },
+        +[](uint64_t) { --g_tls_open; }};
+    fw::set_host_tls(&host);
+
+    void* ctx = sym<void* (*)(void*, int, int)>("Security", "_SSLCreateContext")(nullptr, 1, 0);
+    CHECK(ctx != nullptr);
+    CHECK(sym<int32_t (*)(void*, int)>("Security", "_SSLSetProtocolVersionMax")(ctx, 8) == 0);
+    CHECK(sym<int32_t (*)(void*, int)>("Security", "_SSLSetProtocolVersionMin")(ctx, 4) == 0);
+    void* names = msg(cls("NSArray"), "arrayWithObject:", str("http/1.1"));
+    CHECK(sym<int32_t (*)(void*, void*)>("Security", "_SSLSetALPNProtocols")(ctx, names) == 0);
+    CHECK(sym<int32_t (*)(void*, int, uint8_t)>("Security", "_SSLSetSessionOption")(ctx, 0, 0) == 0);
+    CHECK(sym<int32_t (*)(void*, const char*, size_t)>("Security", "_SSLSetPeerDomainName")(ctx, "api.example.com", 15) == 0);
+    size_t n = 0;
+    CHECK(sym<int32_t (*)(void*, size_t*)>("Security", "_SSLGetNumberSupportedCiphers")(ctx, &n) == 0 && n > 4);
+    std::vector<uint16_t> ciphers(n);
+    CHECK(sym<int32_t (*)(void*, uint16_t*, size_t*)>("Security", "_SSLGetSupportedCiphers")(ctx, ciphers.data(), &n) == 0);
+    CHECK(sym<int32_t (*)(void*, const uint16_t*, size_t)>("Security", "_SSLSetEnabledCiphers")(ctx, ciphers.data(), n) == 0);
+    CHECK(sym<int32_t (*)(void*, const void*, size_t)>("Security", "_SSLSetPeerID")(ctx, "id", 2) == 0);
+    using Read = int32_t (*)(const void*, void*, size_t*);
+    using Write = int32_t (*)(const void*, const void*, size_t*);
+    CHECK(sym<int32_t (*)(void*, Read, Write)>("Security", "_SSLSetIOFuncs")(
+              ctx,
+              +[](const void* c, void* data, size_t* k) -> int32_t {
+                  CHECK(c == &g_tls_got);
+                  const size_t have = std::min(*k, g_tls_got.size());
+                  const bool all = have == *k;
+                  std::memcpy(data, g_tls_got.data(), have);
+                  g_tls_got.erase(0, have);
+                  *k = have;
+                  return all ? 0 : -9803;
+              },
+              +[](const void*, const void* data, size_t* k) -> int32_t {
+                  g_tls_sent.append(static_cast<const char*>(data), *k);
+                  return 0;
+              }) == 0);
+    CHECK(sym<int32_t (*)(void*, const void*)>("Security", "_SSLSetConnection")(ctx, &g_tls_got) == 0);
+    auto* handshake = sym<int32_t (*)(void*)>("Security", "_SSLHandshake");
+    CHECK(handshake(ctx) == 0);
+    int state = -1, protocol = 0;
+    uint16_t cipher = 0;
+    CHECK(sym<int32_t (*)(void*, int*)>("Security", "_SSLGetSessionState")(ctx, &state) == 0 && state == 2);
+    CHECK(sym<int32_t (*)(void*, int*)>("Security", "_SSLGetNegotiatedProtocolVersion")(ctx, &protocol) == 0 && protocol == 8);
+    CHECK(sym<int32_t (*)(void*, uint16_t*)>("Security", "_SSLGetNegotiatedCipher")(ctx, &cipher) == 0 && cipher == 0xC02F);
+    void* chosen = nullptr;
+    CHECK(sym<int32_t (*)(void*, void**)>("Security", "_SSLCopyALPNProtocols")(ctx, &chosen) == 0);
+    CHECK(msg<uint64_t>(chosen, "count") == 1);
+    CHECK_TEXT(text(msg(chosen, "firstObject")), "http/1.1");
+    msg<void>(chosen, "release");
+    void* trust = nullptr;
+    CHECK(sym<int32_t (*)(void*, void**)>("Security", "_SSLCopyPeerTrust")(ctx, &trust) == 0 && trust);
+    CHECK(sym<long (*)(void*)>("Security", "_SecTrustGetCertificateCount")(trust) == 2);
+    void* cert = sym<void* (*)(void*, long)>("Security", "_SecTrustGetCertificateAtIndex")(trust, 1);
+    void* der = sym<void* (*)(void*)>("Security", "_SecCertificateCopyData")(cert);
+    CHECK(msg<size_t>(der, "length") == 3);
+    msg<void>(der, "release");
+    msg<void>(trust, "release");
+    void* certs = nullptr;
+    CHECK(sym<int32_t (*)(void*, void**)>("Security", "_SSLCopyPeerCertificates")(ctx, &certs) == 0);
+    CHECK(msg<uint64_t>(certs, "count") == 2);
+    msg<void>(certs, "release");
+
+    CHECK(sym<int32_t (*)(void*, const void*, size_t, size_t*)>("Security", "_SSLWrite")(ctx, "GET /", 5, &n) == 0 && n == 5);
+    CHECK_TEXT(g_tls_sent, "GET /");
+    g_tls_got = std::string("\x17\x03\x03\x00\x06", 5) + "answer";
+    char b[16] = {};
+    auto* read = sym<int32_t (*)(void*, void*, size_t, size_t*)>("Security", "_SSLRead");
+    CHECK(read(ctx, b, 4, &n) == 0 && n == 4);
+    size_t left = 0;
+    CHECK(sym<int32_t (*)(void*, size_t*)>("Security", "_SSLGetBufferedReadSize")(ctx, &left) == 0 && left == 2);
+    CHECK(read(ctx, b + 4, 12, &n) == 0 && n == 2);
+    CHECK_TEXT(b, "answer");
+    CHECK(read(ctx, b, 4, &n) == -9803 && n == 0);
+    CHECK(g_tls_open == 1);
+    CHECK(sym<int32_t (*)(void*)>("Security", "_SSLClose")(ctx) == 0);
+    CHECK(g_tls_open == 0);
+    sym<void (*)(const void*)>("CoreFoundation", "_CFRelease")(ctx);
+    // What is no SSL context: refused, not used. (1 was the answer of the stub until 0.5.77.)
+    CHECK(handshake(nullptr) == -50);
+    CHECK(handshake(names) == -50);
+    fw::set_host_tls(nullptr);
+    void* bare = sym<void* (*)(void*, int, int)>("Security", "_SSLCreateContext")(nullptr, 1, 0);
+    CHECK(handshake(bare) == -50);  // no callbacks yet
+    CHECK(sym<int32_t (*)(void*)>("Security", "_SSLDisposeContext")(bare) == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1286,6 +1393,7 @@ int main(int argc, char** argv) {
     test_view_frames();
     test_window_queries();
     test_wait_for_events();
+    test_secure_transport();
     g_log.clear();
     test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

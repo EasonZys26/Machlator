@@ -60,6 +60,7 @@
 #include "host_net_util.hpp"
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
+#include "secure_transport.hpp"
 #include "vsync_pacer.hpp"
 #include "zip_extract.hpp"
 
@@ -4481,6 +4482,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
+#include "frameworks_tls.inl"
 #include "frameworks_app_extra.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"

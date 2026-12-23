@@ -60,6 +60,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/frameworks/steam_bridge.cpp"
     "${RUNTIME_DIR}/frameworks/steam_cloud.cpp"
     "${RUNTIME_DIR}/frameworks/host_net_util.cpp"
+    "${RUNTIME_DIR}/frameworks/secure_transport.cpp"
     "${RUNTIME_DIR}/frameworks/curl_shims.cpp"
     "${RUNTIME_DIR}/frameworks/carbon_keylayout.cpp"
     "${RUNTIME_DIR}/frameworks/core_haptics.cpp"

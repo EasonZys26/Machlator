@@ -455,12 +455,15 @@ bool host_trust(const machlator::frameworks::HostTrustQuery& q, std::string& why
     return ok;
 }
 
+#include "host_tls_jni.inl"
+
 }  // namespace
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHostNet(JNIEnv* env, jclass /*clazz*/, jboolean on) {
     if (on != JNI_TRUE) {
         machlator::frameworks::set_host_net(nullptr, nullptr);
+        machlator::frameworks::set_host_tls(nullptr);
         return;
     }
     if (!g_vm) env->GetJavaVM(&g_vm);
@@ -491,6 +494,9 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetHostNet(JNIEnv* env, jclass /*cl
         g_hostnet_cls = static_cast<jclass>(env->NewGlobalRef(c));
     }
     machlator::frameworks::set_host_net(&host_http, &host_trust);
+    const auto* tls = find_host_tls(env);
+    if (!tls) MLR_LOGE("MLR_NET", "HostTls not found: no TLS for programs that use Secure Transport");
+    machlator::frameworks::set_host_tls(tls);
 }
 
 // HostNet.perform, while it reads an answer's body: how far it has come (HostHttpProgress of the request it runs, alive

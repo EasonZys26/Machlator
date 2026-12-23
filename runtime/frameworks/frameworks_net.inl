@@ -13,6 +13,7 @@
 //    -performDefaultHandlingForAuthenticationChallenge: would.
 //  - SecCertificate / SecPolicy / SecTrust / SecKey: a chain is checked by the host against the system's authorities
 //    (or the game's own anchors) and the host name; the keys are read out of the certificates (host_net_util.cpp).
+//  - Secure Transport (SSLHandshake, SSLRead, SSLWrite): frameworks_tls.inl.
 //  - The keychain: generic passwords (service + account -> data), kept in the game's home folder in one file
 //    (Library/Keychains/machlator-keychain.bin, mode 0600). Nothing leaves the app's private storage.
 //
@@ -1055,6 +1056,10 @@ void set_host_net(HostHttpFn http, HostTrustFn trust) {
              trust ? "from the launcher" : "none");
 }
 
+namespace {
+void register_secure_transport(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj);  // frameworks_tls.inl
+}
+
 void register_host_net_shims(loader::SymbolResolver& resolver) {
     using objc::IMP;
     using objc::ObjcClass;
@@ -1253,6 +1258,7 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     reg_text("_kSecPolicyAppleX509Basic", "1.2.840.113635.100.1.2");
 #undef M
 #undef CM
-    MLR_LOGI(kNetTag, "NSURLConnection, SecTrust and the keychain registered (host network: %s)",
-             g_host_http.load() ? "yes" : "not set yet");
+    register_secure_transport(resolver, nsobj);
+    MLR_LOGI(kNetTag, "NSURLConnection, SecTrust, Secure Transport and the keychain registered (host network: %s, TLS: %s)",
+             g_host_http.load() ? "yes" : "not set yet", host_tls() ? "yes" : "none");
 }
