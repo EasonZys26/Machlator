@@ -844,6 +844,7 @@ namespace fg_present {
 constexpr uint32_t kMaxGen = 2;  // x3: two generated frames per game frame
 // How long the game waited for swapchain images since its last frame (own_pace reads and clears it).
 std::atomic<int64_t> g_image_wait_ns{0};
+std::atomic<int64_t> g_fed_ns{0};  // when the generator last took a game frame (even_presents)
 
 struct Target {
     vk::VkAllocatedImage img{};
@@ -1174,6 +1175,7 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
 // caller) and, for every swapchain image plan() acquired, the generated frame composited into it.
 void record(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d, Frame& out) MLR_REQUIRES(g_vk_cmd_mtx) {
     if (!out.engine_fed && !out.fsr.feed) return;
+    g_fed_ns.store(mono_now_ns(), std::memory_order_relaxed);
     MlrMTLTexture* src = d->texture;
     const uint32_t got = out.count;
     // The image as acquired in plan() (no recording lock there): after a swapchain change in between, the current

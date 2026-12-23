@@ -1,6 +1,7 @@
 // When the frames of the runtime's own frame generation (FSR 3.1 / LSFG at present) go to the display: how far apart the
-// presents of one game frame lie, and when each of them may go out. No Vulkan and no clock here, so tests/test_metal_logic
-// runs it on a PC against a model of game, GPU and display; metal_runtime_submit_commit.inl uses it.
+// presents of one game frame lie, and when each of them may go out; and the same for ordinary frames under a frame rate
+// limit (EvenGrid). No Vulkan and no clock here, so tests/test_metal_logic runs it on a PC against a model of game, GPU and
+// display; metal_runtime_submit_commit.inl and metal_runtime_submit_completion.inl use it.
 #pragma once
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
 
 namespace machlator::gfx::metal {
 
@@ -125,6 +127,56 @@ public:
 
 private:
     int64_t delay_ = 0;
+};
+
+// When an ordinary present goes out under a frame rate limit (MACHLATOR_EVEN_PRESENTS). The limit makes the game's frames
+// start evenly; they are finished now earlier, now later, and shown at once some stay on screen for a refresh too few or too
+// many (phone logs, limits of 30 and 60 on 120 Hz panels: 68 - 90 % stay for the usual number).
+// Here a frame goes out on a grid of the limit's period that lies as late as most frames need. The few worst of the last
+// kWindow do not move it: such a frame goes out as soon as it is finished and the next one is on the grid again (with
+// vsync::ShownGrid, which waits for the latest frame of all, one long frame in a hundred makes every picture 25 ms older).
+// No grid while the finish times are spread over more than a refresh and a quarter: a game slower than its limit is shown
+// as it comes.
+class EvenGrid {
+public:
+    // The frame is finished at `now`; period: the limit in whole refreshes; refresh: the panel's (0 = not known). Returns
+    // when it goes out. All ns.
+    int64_t slot(int64_t now, int64_t period, int64_t refresh) {
+        const int64_t away = std::llabs(now - last_);
+        if (last_ == 0 || refresh <= 0 || std::llabs(period - period_) * 50 > period || away > 4 * period) {
+            period_ = period;  // the first one, another limit, a pause
+            seen_ = 0;
+            on_ = false;
+            return last_ = now;
+        }
+        last_ += period;
+        off_[seen_++ % kWindow] = now - last_;
+        if (seen_ % kLook == 0) look(refresh);
+        return on_ ? std::max(now, last_) : now;
+    }
+    void reset() { last_ = 0; }
+
+private:
+    static constexpr size_t kWindow = 32, kLook = 8, kWorst = 6;  // one frame in kWorst may be later than the grid
+
+    void look(int64_t refresh) {
+        const size_t n = std::min(seen_, kWindow);
+        std::array<int64_t, kWindow> s = off_;
+        std::sort(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(n));
+        const int64_t late = s[n - 1 - n / kWorst], middle = s[n / 2];
+        const bool was = std::exchange(on_, late - middle <= refresh * 5 / 4);
+        const int64_t move = on_ ? late + refresh / 32 : middle;
+        // Later as soon as it is needed, earlier only by most of a refresh: each move is a picture that stays too long or
+        // too short (in the test's model smaller steps gain 0 - 2.5 ms and lose up to 5 points of evenness).
+        if (on_ && was && move <= 0 && move > -refresh * 3 / 4) return;
+        last_ += move;
+        for (int64_t& o : off_) o -= move;
+    }
+
+    std::array<int64_t, kWindow> off_{};  // when the last frames were finished, against the grid
+    int64_t last_ = 0, period_ = 0;
+    size_t seen_ = 0;
+    bool on_ = false;
 };
 
 }  // namespace machlator::gfx::metal

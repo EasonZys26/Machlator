@@ -48,6 +48,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
                 RuntimeSwitch("MACHLATOR_APPLE8", "1", str(R.string.switch_apple8)))),
         str(R.string.picture_checks) to listOf(
             RuntimeSwitch("MACHLATOR_EVENT_ORDER", "0", str(R.string.switch_event_order), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_EVEN_PRESENTS", "1", str(R.string.switch_even_presents)),
             RuntimeSwitch("MACHLATOR_ICB_UNPACK", "1", str(R.string.switch_icb_unpack)),
             RuntimeSwitch("MACHLATOR_VRS", "1", str(R.string.test_the_game_s_3d_scene)),
             RuntimeSwitch("MACHLATOR_VRS_4X4", "1", str(R.string.the_same_test_at_4x4_pixels)),

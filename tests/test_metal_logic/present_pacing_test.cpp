@@ -191,10 +191,98 @@ void check(bool ok, const char* what, const Case& c, const Result& r) {
     if (!ok) ++g_failed;
 }
 
+// Ordinary frames under a frame rate limit (EvenGrid): the game starts them on the limit's grid, one frame ahead of the GPU at
+// most; the display takes at each refresh what was presented 8 ms before it.
+struct Plain {
+    const char* name;
+    double limit_ms, vsync_ms;
+    double cpu_ms, gpu_ms, jitter_ms;  // jitter: the spread of each of the two
+    double long_frame;                 // the share of frames that take 30 ms longer
+    bool scenes = false;               // every 150 frames a scene a quarter heavier or lighter
+};
+struct Shown {
+    double fps = 0, even = 0, age_ms = 0;  // age: from the frame's start to the screen
+};
+
+Shown show(const Plain& c, bool on_grid) {
+    Shown sum;
+    constexpr int kRuns = 16, kFrames = 2000, kSkip = 200;
+    for (unsigned seed = 1; seed <= kRuns; ++seed) {  // the refreshes at sixteen moments, evenly spread over one
+        std::mt19937 rng(seed);
+        std::normal_distribution<double> noise(0, 1);
+        std::uniform_real_distribution<double> any(0, 1);
+        const auto ns = [](double ms) { return static_cast<int64_t>(ms * kMs); };
+        const int64_t vsync = ns(c.vsync_ms), phase = ns((seed - 0.5) / kRuns * c.vsync_ms);
+        const int64_t period = std::max<int64_t>(1, (ns(c.limit_ms) + vsync / 2) / vsync) * vsync;
+        EvenGrid grid;
+        int64_t target = 0, t = kMs, gpu_free = 0, done_before = 0, sent = 0, on_screen = 0, first = 0;
+        double age = 0;
+        std::vector<int> refreshes;
+        for (int i = 0; i < kFrames; ++i) {
+            target = target ? std::max(target + period, t - period) : t;  // vsync::limit_slot
+            const int64_t start = std::max(t, target) + ns(any(rng) * 0.3);
+            const double load = c.scenes && (i / 150) % 2 ? 1.25 : 1.0;
+            const double cpu = std::max(1.0, c.cpu_ms * load + noise(rng) * c.jitter_ms) + (any(rng) < c.long_frame ? 30 : 0);
+            const int64_t commit = start + ns(cpu);
+            const int64_t done = std::max(commit, gpu_free) + ns(std::max(1.0, c.gpu_ms * load + noise(rng) * c.jitter_ms));
+            gpu_free = done;
+            t = std::max(commit, std::exchange(done_before, done));
+            const int64_t ready = std::max(done, sent);
+            const int64_t estimate = period + static_cast<int64_t>(noise(rng) * 30);  // the panel's refresh is measured
+            sent = on_grid ? grid.slot(ready, estimate, vsync) : ready;
+            if (sent > ready) sent += ns(any(rng) * 0.3);  // a sleep ends a little late
+            int64_t at = (sent + phase + ns(8) + vsync - 1) / vsync * vsync - phase;
+            if (at < on_screen + vsync / 2) at = on_screen + vsync;
+            if (i == kSkip) first = at;
+            if (i > kSkip) {
+                refreshes.push_back(static_cast<int>((at - on_screen + vsync / 2) / vsync));
+                age += static_cast<double>(at - start) / kMs;
+            }
+            on_screen = at;
+        }
+        int64_t most = 0;
+        for (int n = 1; n <= 12; ++n) most = std::max<int64_t>(most, std::count(refreshes.begin(), refreshes.end(), n));
+        const double n = static_cast<double>(refreshes.size());
+        sum.even += static_cast<double>(most) / n / kRuns;
+        sum.age_ms += age / n / kRuns;
+        sum.fps += n * 1e9 / static_cast<double>(on_screen - first) / kRuns;
+    }
+    return sum;
+}
+
+// `even`: the share of frames that must stay for the usual time; `older`: what the grid may add to the picture's age.
+void check_grid(const Plain& c, double even, double older) {
+    const Shown a = show(c, false), b = show(c, true);
+    const bool ok = b.even >= even && b.even >= a.even - 0.01 && b.fps > a.fps - 0.1 && b.age_ms < a.age_ms + older;
+    std::printf("%s %s: on the grid %.0f %% evenly, %.1f ms old, %.1f fps; at once %.0f %%, %.1f ms, %.1f fps\n", ok ? "ok  " : "FAIL",
+                c.name, b.even * 100, b.age_ms, b.fps, a.even * 100, a.age_ms, a.fps);
+    if (!ok) ++g_failed;
+}
+
 }  // namespace
 
 int main() {
     constexpr int kImages = 7;
+    check_grid({"limit 30 on 120 Hz, steady", 33.333, 8.279, 8, 15, 1, 0}, 0.97, 4);
+    check_grid({"limit 30 on 120 Hz, one long frame in a hundred", 33.333, 8.279, 10, 18, 2, 0.01}, 0.90, 9);
+    check_grid({"limit 60 on 120 Hz, one long frame in a hundred", 16.667, 8.279, 5, 9, 1, 0.01}, 0.88, 8);
+    check_grid({"limit 40 on 120 Hz, scenes of another weight", 25, 8.279, 7, 13, 1.5, 0.01, true}, 0.85, 9);
+    check_grid({"limit 30 on 60 Hz, one long frame in a hundred", 33.333, 16.63, 10, 18, 2, 0.01}, 0.93, 13);
+    check_grid({"limit 45 on 90 Hz, rough", 22.222, 11.05, 8, 15, 2.2, 0.02}, 0.78, 10);
+    check_grid({"a game slower than its limit is not held", 33.333, 8.279, 12, 40, 3, 0.02}, 0, 1);
+    {
+        // A pause, another limit: the first frame after it goes out at once.
+        EvenGrid g;
+        const int64_t v = 8'279'000, p = 4 * v;
+        int64_t t = kMs;
+        for (int i = 0; i < 100; ++i, t += p) g.slot(t + (i % 3) * kMs, p, v);
+        const bool pause = g.slot(t + 9 * p, p, v) == t + 9 * p;
+        for (int i = 10; i < 100; ++i) g.slot(t + i * p + (i % 3) * kMs, p, v);
+        t += 100 * p;
+        const bool limit = g.slot(t, 2 * v, v) == t && g.slot(t + 2 * v, 2 * v, 0) == t + 2 * v;
+        std::printf("%s after a pause and with another limit the grid starts anew\n", pause && limit ? "ok  " : "FAIL");
+        if (!pause || !limit) ++g_failed;
+    }
     {
         const Case c{"limit 30 on a 120 Hz panel", {33.333, 10, 22}, {}};
         const Result r = run(c, kImages, 20);
