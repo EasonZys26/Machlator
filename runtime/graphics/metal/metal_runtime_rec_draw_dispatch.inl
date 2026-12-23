@@ -1645,7 +1645,7 @@ void flush_compute_writes_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_
     const bool compute = cb->compute_finish_pending, xfer = cb->xfer_pending;
     cb->compute_finish_pending = false;
     cb->xfer_pending = false;
-    cb->xfer_n = 0;
+    cb->xfer_ranges.clear();
     if (cb->cmd == VK_NULL_HANDLE) return;
     if (!xfer) {
         cenc_finish_dispatch(cb->cmd);
@@ -1667,7 +1667,7 @@ void flush_compute_writes_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_
 // Callers that record other transfer work (image copies, mipmaps) flush first. Caller holds g_vk_cmd_mtx.
 void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, uint64_t wr_b, uint64_t wr_e)
     MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
-    constexpr uint8_t kSlots = static_cast<uint8_t>(sizeof(cb->xfer_ranges) / sizeof(cb->xfer_ranges[0]));
+    const XferRanges::Range rd{rd_b, rd_e}, wr{wr_b, wr_e};
     readback_run_close_locked(cb);
     sync_test::full_barrier(cb->cmd, sync_test::kBlit);
     if (!cb->xfer_pending) {
@@ -1678,28 +1678,19 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
                              nullptr, 0, nullptr);
         count_barrier(kBarXferIn);
         cb->xfer_pending = true;
-        cb->xfer_n = 0;
+        cb->xfer_ranges.clear();
+    } else if (cb->xfer_ranges.takes(rd, wr)) {
+        hot_add(kHotXferBarriersSkipped);
     } else {
-        bool hazard = cb->xfer_n + 2 > kSlots;
-        for (uint8_t i = 0; i < cb->xfer_n && !hazard; ++i) {
-            const auto& r = cb->xfer_ranges[i];
-            if (wr_b < wr_e && wr_b < r.end && r.begin < wr_e) hazard = true;               // WAW / WAR
-            if (r.write && rd_b < rd_e && rd_b < r.end && r.begin < rd_e) hazard = true;  // RAW
-        }
-        if (hazard) {
-            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
-                                 nullptr, 0, nullptr);
-            count_barrier(kBarXferBetween);
-            cb->xfer_n = 0;
-        } else {
-            hot_add(kHotXferBarriersSkipped);
-        }
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        count_barrier(kBarXferBetween);
+        cb->xfer_ranges.clear();
     }
-    if (rd_b < rd_e) cb->xfer_ranges[cb->xfer_n++] = {rd_b, rd_e, false};
-    if (wr_b < wr_e) cb->xfer_ranges[cb->xfer_n++] = {wr_b, wr_e, true};
+    cb->xfer_ranges.add(rd, wr);
 }
 
 // GPU address range of `size` bytes at `off` in a buffer; unknown address -> the whole address space (conflicts with
@@ -1835,7 +1826,7 @@ bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone) MLR_REQUIRES_S
     cb->cur_prim_restart = -1;
     cb->compute_finish_pending = false;  // the full barrier below orders the ended chunk before everything
     cb->xfer_pending = false;
-    cb->xfer_n = 0;
+    cb->xfer_ranges.clear();
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

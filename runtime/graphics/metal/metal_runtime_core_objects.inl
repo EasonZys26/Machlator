@@ -651,11 +651,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // read / wrote since the last barrier in front of a transfer; a further buffer copy whose ranges overlap none of
     // them needs no barrier (see xfer_begin_locked). Same guard as compute_finish_pending.
     bool xfer_pending = false;
-    uint8_t xfer_n = 0;
-    struct XferRange {
-        uint64_t begin, end;
-        bool write;
-    } xfer_ranges[16]{};
+    XferRanges xfer_ranges;
     VkImage last_upload_image = VK_NULL_HANDLE;  // statistics: destination of the previous buffer->texture copy
     // Open run of blit-encoder buffer -> texture uploads (upload_run_close_locked): consecutive uploads into one
     // image share one pair of layout transitions instead of a pair each. Inside this command buffer upload_image

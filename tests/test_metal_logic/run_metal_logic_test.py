@@ -55,6 +55,7 @@ TESTS = {
     "varying_link": ["tests/test_metal_logic/varying_link_test.cpp"],
     "turnip_patch": ["tests/test_metal_logic/turnip_patch_test.cpp"],
     "gpu_profile": ["tests/test_metal_logic/gpu_profile_test.cpp"],
+    "xfer_ranges": ["tests/test_metal_logic/xfer_ranges_test.cpp"],
 }
 # A folder for each checkout: tests of several worktrees may run at the same time.
 OUT = "/tmp/mlr_metal_logic_test_" + hashlib.sha1(str(ROOT).lower().encode()).hexdigest()[:8]
