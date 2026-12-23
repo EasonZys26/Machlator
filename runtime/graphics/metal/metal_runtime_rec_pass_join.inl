@@ -52,6 +52,9 @@ void end_or_leave_open_locked(MlrMTLRenderCommandEncoder* enc) {
     MlrMTLCommandBuffer* cb = enc->cmd_buf;
     if (on() && enc->join_kept && !enc->join_wrote && plain(enc)) {
         cb->open_area = enc->overlap_area;
+        cb->open_layers = enc->join_layers;
+        cb->open_sig = enc->active_sig;
+        cb->open_overlap_again = enc->overlapping ? enc->overlap_again : VK_NULL_HANDLE;
         cb->cmd.left_open = true;
         return;
     }
@@ -63,10 +66,17 @@ bool go_on_locked(MlrMTLRenderCommandEncoder* enc, uint64_t att_hash, bool all_l
     if (!on()) return false;
     MlrMTLCommandBuffer* cb = enc->cmd_buf;
     const VkRect2D &a = cb->open_area, &b = enc->overlap_area;
-    enc->joined = cb->cmd.left_open && all_loaded && plain(enc) && cb->last_rp_att_hash == att_hash && a.offset.x == b.offset.x &&
+    // The hash names the views, the signature the slots they are bound to.
+    enc->joined = cb->cmd.left_open && all_loaded && plain(enc) && cb->last_rp_att_hash == att_hash &&
+                  cb->open_sig == enc->active_sig && cb->open_layers == enc->join_layers && a.offset.x == b.offset.x &&
                   a.offset.y == b.offset.y && a.extent.width == b.extent.width && a.extent.height == b.extent.height;
     if (enc->joined) {
         cb->cmd.left_open = false;
+        // pass_overlap: a pass of its own would begin with the wait; until then what the open pass did counts, so that a
+        // vertex function that reads images still gets its wait (pass_overlap::wait_locked).
+        if (enc->overlapping) enc->active_render_pass = enc->overlap_again;
+        enc->overlapping = cb->open_overlap_again != VK_NULL_HANDLE;
+        enc->overlap_again = cb->open_overlap_again;
         g_joined.fetch_add(1, std::memory_order_relaxed);
     }
     const uint64_t n = g_passes.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -82,6 +92,7 @@ bool go_on_locked(MlrMTLRenderCommandEncoder* enc, uint64_t att_hash, bool all_l
 void own_pass_locked(MlrMTLRenderCommandEncoder* enc) {
     if (!enc->joined || !enc->in_render_pass) return;
     enc->joined = false;
+    enc->overlapping = false;  // active_render_pass begins with the wait
     VkCommandBuffer cmd = enc->cmd_buf->cmd;
     vkCmdEndRenderPass(cmd);
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};  // everything is loaded: no clear values

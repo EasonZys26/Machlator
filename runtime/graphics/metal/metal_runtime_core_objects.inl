@@ -604,7 +604,12 @@ struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
     Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
     CmdHandle cmd;
-    VkRect2D open_area{};  // render area of the pass left open in cmd (CmdHandle::left_open)
+    // The pass left open in cmd (CmdHandle::left_open): its render area, layers, attachment slots, and with pass_overlap the
+    // pass that waits for the fragment work before it, if this one did not.
+    VkRect2D open_area{};
+    uint32_t open_layers = 0;
+    RtSignature open_sig{};
+    VkRenderPass open_overlap_again = VK_NULL_HANDLE;
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
     VkSemaphore render_done_sem = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;

@@ -1264,6 +1264,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     }
     enc->active_render_pass = rp;
     enc->active_sig = sig;
+    enc->join_layers = fb_layers;
     enc->vrs_rate = vrs_rate_for_pass(sig, enc->is_swapchain_pass, ext.width, ext.height);
     enc->fetch_set = VK_NULL_HANDLE;
     if (sig.fetch) {
@@ -1343,9 +1344,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
                              parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     }
     enc->in_render_pass = true;
-    if (enc->joined) {
-        enc->overlapping = false;  // it has no beginning of its own
-    } else if (pass_overlap::on()) {
+    if (!enc->joined && pass_overlap::on()) {
         cb->overlap_chain.pass_began(enc->overlapping);
         for (MlrMTLTexture* t : att_tex) {
             if (pass_overlap::in_a_buffer(t)) enc->overlap_fragments_wrote = true;

@@ -128,6 +128,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     bool joined = false;
     bool join_kept = false;
     bool join_wrote = false;
+    uint32_t join_layers = 0;  // of the framebuffer
     bool parallel_child = false;
     uint32_t parallel_idx = 0;  // sub-encoder: 1-based place in its parallel encoder (frame probe lines)
     bool is_swapchain_pass = false;
