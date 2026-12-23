@@ -634,6 +634,41 @@ void AirLowering::mesh_declare() {
         const AirValue& v = mod.values[i];
         if ((v.ce_rec_code == 12 || v.ce_rec_code == 20) && !v.elems.empty()) by_bytes(v.elems[0], v.ce_src_elem_ty);
     }
+    // A local variable reached by byte offsets with values of other types: the vertex Metal Shader Converter's domain
+    // function fills and its mesh function reads back as a struct.
+    for (const AirInst& al : mod.insts) {
+        if (al.rec_code != 19 /* ALLOCA */ || al.val_idx >= mod.values.size()) continue;
+        const uint32_t t = mod.values[al.val_idx].local_alloca_elem_air_type;
+        if (t >= mod.types.size() || (mod.types[t].kind != AirType::Array && mod.types[t].kind != AirType::Struct)) continue;
+        const auto is_byte = [&](uint32_t ty) {
+            return ty < mod.types.size() && mod.types[ty].kind == AirType::Int && mod.types[ty].bits == 8;
+        };
+        const bool of_bytes = mod.types[t].kind == AirType::Array && !mod.types[t].elems.empty() && is_byte(mod.types[t].elems[0]);
+        const auto points_in = [&](uint32_t v) { return mesh_pointer_root(v) == al.val_idx; };
+        const auto wider = [&](uint32_t ty) { return of_bytes && ty < mod.types.size() && air_type_byte_size(mod, ty) != 1; };
+        bool wide = false, plain = true;
+        for (const AirInst& in : mod.insts) {
+            if (in.args.empty() || in.rec_code == 11 /* BR */ || in.rec_code == 12 /* SWITCH */) continue;
+            if (in.rec_code == 43 /* GEP */ && !of_bytes && is_byte(in.explicit_type)) wide = wide || points_in(in.args[0]);
+            if (in.rec_code == 20 /* LOAD */ && points_in(in.args[0])) wide = wide || wider(in.explicit_type);
+            if ((in.rec_code == 44 || in.rec_code == 24) /* STORE */ && in.args.size() >= 2) {
+                if (points_in(in.args[0]) && in.args[1] < mod.values.size()) wide = wide || wider(mod.values[in.args[1]].type_id);
+            }
+            if (in.rec_code == 34 /* CALL */ && in.callee_val_idx < mod.values.size() &&
+                mod.values[in.callee_val_idx].name.rfind("llvm.lifetime", 0) != 0) {
+                for (uint32_t a : in.args) plain = plain && !points_in(a);
+            }
+        }
+        if (!wide || !plain) continue;
+        ByteMemory m;
+        m.storage = kSpvStoragePrivate;
+        const uint32_t words = static_cast<uint32_t>((air_type_byte_size(mod, t) + 3) / 4);
+        m.var = spv.add_variable(spv.type_pointer(m.storage, spv.type_array(t_u32, spv.const_u32(words))), m.storage);
+        iface_vars.push_back(m.var);
+        mesh_bytes[al.val_idx] = m;
+        mod.values[al.val_idx].spv_id = spv.const_u64(0);
+        mod.values[al.val_idx].spv_type = t_u64;
+    }
     if (mesh_kind == MeshKind::Object) {
         if (mesh_count_wg) mesh_count_var = workgroup(t_v3u32);
         return;
@@ -878,7 +913,7 @@ void AirLowering::mesh_store(uint32_t var, uint32_t storage, uint32_t elem_t, co
     spv.emit_op(57 /* OpFunctionCall */, ops);
 }
 
-// The parameter or global a pointer into it comes from, ~0u if that cannot be said. Both sides of a phi / select are taken
+// The parameter, global or alloca a pointer into it comes from, ~0u if that cannot be said. Both sides of a phi / select are taken
 // to be the same memory.
 uint32_t AirLowering::mesh_pointer_root(uint32_t vid) {
     for (int depth = 0; depth < 64 && vid < mod.values.size(); ++depth) {
@@ -894,6 +929,7 @@ uint32_t AirLowering::mesh_pointer_root(uint32_t vid) {
         }
         const AirInst* d = def_of(vid);
         if (d == nullptr) return ~0u;
+        if (d->rec_code == 19 /* ALLOCA */) return vid;
         if (d->rec_code == 16 /* PHI */) {
             uint32_t next = ~0u;
             for (const auto& [in, bb] : d->phi_incoming) {
@@ -1062,6 +1098,14 @@ bool AirLowering::mesh_bytes_store(const ByteMemory& m, uint32_t air_t, uint32_t
         bits = b2;
     }
     const uint32_t p = mesh_word_ptr(m, at, add), a1 = spv.alloc_id(), a2 = spv.alloc_id();
+    if (m.storage == kSpvStoragePrivate) {  // nobody else's
+        const uint32_t old = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {t_u32, old, p});
+        spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, a1, old, keep});
+        spv.emit_op(197 /* OpBitwiseOr */, {t_u32, a2, a1, bits});
+        spv.emit_op(62 /* OpStore */, {p, a2});
+        return true;
+    }
     spv.emit_op(240 /* OpAtomicAnd */, {t_u32, a1, p, spv.const_u32(2 /* Workgroup */), spv.const_u32(0), keep});
     spv.emit_op(241 /* OpAtomicOr */, {t_u32, a2, p, spv.const_u32(2), spv.const_u32(0), bits});
     return true;
@@ -1071,7 +1115,8 @@ bool AirLowering::mesh_bytes_store(const ByteMemory& m, uint32_t air_t, uint32_t
 bool AirLowering::mesh_bytes_atomic(const ByteMemory& m, const AirInst& inst, uint32_t at) {
     const std::string& name = mod.values[inst.callee_val_idx].name;
     static constexpr char kPrefix[] = "air.atomic.local.";
-    if (name.rfind(kPrefix, 0) != 0 || name.size() < 4 || name.compare(name.size() - 4, 4, ".i32") != 0 || thread_inactive != 0) {
+    if (name.rfind(kPrefix, 0) != 0 || name.size() < 4 || name.compare(name.size() - 4, 4, ".i32") != 0 || thread_inactive != 0 ||
+        m.storage == kSpvStoragePrivate) {
         return false;
     }
     const std::string op = name.substr(sizeof(kPrefix) - 1, name.size() - sizeof(kPrefix) - 3);

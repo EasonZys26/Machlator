@@ -1132,7 +1132,7 @@ private:
         bool primitive = false, invariant = false, is_int = false;
         uint32_t var = 0;
     };
-    struct ByteMemory {  // the payload, a [[threadgroup(n)]] parameter, a threadgroup variable read by bytes: words
+    struct ByteMemory {  // the payload, a [[threadgroup(n)]] parameter, a threadgroup or local variable read by bytes: words
         uint32_t var = 0, storage = 0;
     };
     struct MeshStoreFn {
@@ -1146,7 +1146,7 @@ private:
     bool mesh_count_wg{};    // the count / grid is kept in threadgroup memory
     uint32_t mesh_count_var{}, mesh_payload_var{}, mesh_cull_var{}, mesh_index_t{}, mesh_index_out{}, mesh_index_wg{};
     uint32_t mesh_index_fn{}, mesh_index_fn_t{};
-    std::unordered_map<uint32_t, ByteMemory> mesh_bytes{};  // by value (parameter or global)
+    std::unordered_map<uint32_t, ByteMemory> mesh_bytes{};  // by value (parameter, global or alloca)
     std::map<std::pair<uint32_t, uint32_t>, MeshStoreFn> mesh_store_fns{};  // {variable, length of the path}
     uint32_t mesh_md_u32(uint32_t id) const;
     const std::string& mesh_md_str(uint32_t id) const;

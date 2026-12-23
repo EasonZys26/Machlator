@@ -4,7 +4,8 @@ on Mesa's software driver inside WSL (mesh_exec.cpp, 64 x 64 pixels offscreen) a
 
 What is covered: outputs for a vertex and for a primitive, the latter read by the fragment function (which lists them in
 another order); counts from one thread, too large, and set after the outputs; payloads with bytes and arrays; the object
-function's threadgroup memory; a function linked to the mesh function; drawMeshThreads with a cut grid; lines and points;
+function's threadgroup memory; a function linked to the mesh function, also one with a function, a constant table and a
+function constant of its own; a local struct filled and read by byte offsets; drawMeshThreads with a cut grid; lines and points;
 SIMD-group functions (their results only where the driver runs waves of 32 or more); the number of threadgroups from a buffer.
 
 Needs g++, libvulkan-dev and mesa-vulkan-drivers in WSL; without them the functions are only translated and validated.
@@ -349,6 +350,91 @@ define i32 @where(ptr addrspace(1) %b, i32 %n) {
     out.append(Case("linked function", mesh_module(call, [T, TG, ("ptr addrspace(1)", buffer(0))], FIELDS, PRIMS, 4, 2, "triangle", extra=ref),
                     quad([11, 6, 1]), linked=where, args=["msize=4,1,1", "groups=3,1,1", "mbuf=512"],
                     mem=bytes(512) + struct.pack("<3I", 11, 6, 1)))
+
+    # The same with a function of its own module behind it, which reads that module's constants and a function constant (no
+    # value given: 0). What the module of the mesh function has under the same numbers is something else.
+    parts = PRELUDE + r'''
+@steps = internal unnamed_addr addrspace(2) constant [4 x i32] [i32 4, i32 8, i32 1, i32 13], align 4
+@given_fc = internal unnamed_addr addrspace(2) externally_initialized constant i32 undef, section "air.fc_initializer"
+define i32 @where(ptr addrspace(1) %b, i32 %n) {
+  %v = call i32 @pick(ptr addrspace(1) %b, i32 %n)
+  ret i32 %v
+}
+define internal i32 @pick(ptr addrspace(1) %b, i32 %n) noinline {
+entry:
+  %n6 = zext i32 %n to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %n6
+  %v = load i32, ptr addrspace(1) %p, align 4
+  %odd = icmp ugt i32 %v, 3
+  br i1 %odd, label %far, label %near
+near:
+  %v6 = zext i32 %v to i64
+  %q = getelementptr inbounds [4 x i32], ptr addrspace(2) @steps, i64 0, i64 %v6
+  %w = load i32, ptr addrspace(2) %q, align 4
+  br label %both
+far:
+  br label %both
+both:
+  %r = phi i32 [ %w, %near ], [ 6, %far ]
+  %g = load i32, ptr addrspace(2) @given_fc, align 4
+  %s = add i32 %r, %g
+  ret i32 %s
+}
+!air.visible = !{!0}
+!air.function_constants = !{!6}
+!0 = !{ptr @where, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5}
+!3 = !{!"air.arg_type_name", !"uint"}
+!4 = !{i32 0, !"air.arg_type_name", !"ptr", !"air.arg_name", !"b"}
+!5 = !{i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}
+!6 = !{ptr addrspace(2) @given_fc, !"uint", !"given_fc", i32 0, i1 true}
+'''
+    own = "@mine = internal unnamed_addr addrspace(2) constant [2 x i32] [i32 0, i32 0], align 4\n"
+    call2 = call.replace("  %t = add i32 %p0, 0\n", r'''  %w0 = and i32 %p0, 1
+  %w6 = zext i32 %w0 to i64
+  %mp = getelementptr inbounds [2 x i32], ptr addrspace(2) @mine, i64 0, i64 %w6
+  %zero = load i32, ptr addrspace(2) %mp, align 4
+  %t = add i32 %p0, %zero
+''')
+    out.append(Case("linked function with parts of its own", mesh_module(call2, [T, TG, ("ptr addrspace(1)", buffer(0))], FIELDS, PRIMS, 4, 2,
+                                                                         "triangle", extra=ref, defs=own),
+                    quad([13, 4, 6, 1]), linked=parts, args=["msize=4,1,1", "groups=4,1,1", "mbuf=512"],
+                    mem=bytes(512) + struct.pack("<4I", 3, 0, 9, 2)))
+
+    # A local struct written by byte offsets (i16 at 4, bytes at 6 and 7, words at 8) and read as whole words, one of them by
+    # an index only the GPU knows: cell = group + 3 + 1 + (group even ? group : 5).
+    local = r'''
+  %s = alloca %S, align 8
+  %t = add i32 %p0, 0
+  %g16 = trunc i32 %p1 to i16
+  %b4 = getelementptr inbounds i8, ptr %s, i64 4
+  %b6 = getelementptr inbounds i8, ptr %s, i64 6
+  %b7 = getelementptr inbounds i8, ptr %s, i64 7
+  %b8 = getelementptr inbounds i8, ptr %s, i64 8
+  %b12 = getelementptr inbounds i8, ptr %s, i64 12
+  store i32 -1, ptr %b4, align 4
+  store i16 %g16, ptr %b4, align 4
+  store i8 3, ptr %b6, align 2
+  store i8 1, ptr %b7, align 1
+  store i32 %p1, ptr %b8, align 8
+  store i32 5, ptr %b12, align 4
+  %word = load i32, ptr %b4, align 4
+  %low = and i32 %word, 65535
+  %mid = lshr i32 %word, 16
+  %three = and i32 %mid, 255
+  %one1 = lshr i32 %word, 24
+  %odd = and i32 %p1, 1
+  %odd6 = zext i32 %odd to i64
+  %at = getelementptr inbounds [2 x i32], ptr %b8, i64 0, i64 %odd6
+  %x = load i32, ptr %at, align 4
+  %a = add i32 %low, %three
+  %b = add i32 %a, %one1
+  %cell = add i32 %b, %x
+''' + COUNT_FIRST.replace("COUNT", "2") + QUAD_VERTEX + QUAD_OUT + "  ret void"
+    out.append(Case("local struct by byte offsets", mesh_module(local, [T, TG], FIELDS, PRIMS, 4, 2, "triangle",
+                                                                defs="%S = type { i32, i16, i8, i8, [2 x i32] }\n"),
+                    quad([4, 10, 8, 12]), args=["msize=4,1,1", "groups=4,1,1"]))
 
     # drawMeshThreads of 10 x 3 threads with threadgroups of 4 x 2: 3 x 2 of them. Every thread
     # writes its own word; the threadgroups that are whole in x draw a quad (local y = 0 is there in both rows).

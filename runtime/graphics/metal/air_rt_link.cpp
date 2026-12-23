@@ -152,6 +152,12 @@ bool rt_import(AirModule& k, const MetallibFunction& fn, RtCallable& c,
         err = "linked function " + fn.name + ": " + err;
         return false;
     }
+    // What it calls in its own module (Metal Shader Converter's hull function and tessellator: Assassin's Creed Shadows'
+    // ground) becomes part of its body: only the body is copied.
+    if (!inline_module_functions(c.mod, fn, err)) {
+        err = "linked function " + fn.name + ": " + err;
+        return false;
+    }
     const AirModule& s = c.mod;
     c.name = fn.name;
     c.is_intersection = s.named_md.count("air.intersection") != 0;
@@ -192,6 +198,13 @@ bool rt_import(AirModule& k, const MetallibFunction& fn, RtCallable& c,
             nv.init_id = c.value_map[sv.init_id - 1] + 1;
         }
     }
+    // Its function constants, and the globals its static initializer fills.
+    const auto to_k = [&](uint32_t g) { return g < c.first_local ? c.value_map[g] : g; };
+    for (uint32_t g : s.fc_globals) k.fc_globals.insert(to_k(g));
+    for (uint32_t g : s.fc_defined) k.fc_defined.insert(to_k(g));
+    for (const auto& [g, words] : s.global_init_words) k.global_init_words[to_k(g)] = words;
+    for (const auto& [g, patches] : s.global_init_patches) k.global_init_patches[to_k(g)] = patches;
+    for (const auto& [g, from] : s.global_init_alias) k.global_init_alias[to_k(g)] = to_k(from);
     if (s.entry_fn_val_idx >= c.first_local) {
         err = "linked function " + fn.name + ": no function value";
         return false;

@@ -889,6 +889,9 @@ void AirLowering::begin_entry_function() {
     (void)entry_lbl;
     for (const auto& inst : mod.insts) {
         if (inst.rec_code == 19 /* ALLOCA */ && inst.val_idx != ~0u) {
+            // MLR_MESH_BEGIN
+            if (mesh_bytes.count(inst.val_idx)) continue;  // declared in mesh_declare
+            // MLR_MESH_END
             uint32_t air_et = mod.values[inst.val_idx].local_alloca_elem_air_type;
             uint32_t spv_et = map_type(air_et);
             uint32_t var_id = spv.alloc_id();
