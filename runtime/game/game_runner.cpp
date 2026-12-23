@@ -1171,7 +1171,11 @@ void start_stall_sampler(bool short_pauses) {
     }
     struct sigaction sa{};
     sa.sa_sigaction = &sample_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    // SA_ONSTACK is a must for a signal that interrupts a game's thread at any instruction: code built for macOS keeps
+    // values in the 128 bytes below sp, which macOS leaves alone, while Linux puts the signal's frame right there on
+    // arm64. Without the flag (up to 0.5.81) a sample could change two registers of the game: Zelda's sound thread got its
+    // frame pointer as a sample count and crashed 13 ms later (2026-12-23).
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     if (sigaction(sample_signal(), &sa, nullptr) != 0) {
         MLR_LOGW(kTag, "Frame-stall sampler disabled: sigaction(%d) failed (errno=%d)", sample_signal(), errno);
