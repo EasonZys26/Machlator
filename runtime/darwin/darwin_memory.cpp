@@ -1,6 +1,7 @@
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -447,6 +448,31 @@ static void* mmap_with_code_room(size_t len, int lflags) {
     return code;
 }
 
+// How many mappings the process has (lines of /proc/self/maps), 0 = not readable. Linux gives a process 65530; beyond that
+// every mmap fails with ENOMEM however much memory is free, the graphics driver's too. Allocates nothing.
+constexpr size_t kUsualMapLimit = 65530;
+static size_t count_mappings() {
+    const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[4096];
+    size_t n = 0;
+    for (;;) {
+        const ssize_t r = ::read(fd, buf, sizeof(buf));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        n += static_cast<size_t>(std::count(buf, buf + r, '\n'));
+    }
+    ::close(fd);
+    return n;
+}
+// After a mapping failed for want of memory (`n`: how many did so far): the count is slow to get, so not every time.
+static void log_mapping_count(uint32_t n) {
+    if ((n & (n - 1)) != 0) return;
+    const size_t have = count_mappings();
+    MLR_LOGE(kTag, "mmap failed for want of memory (#%u): the process has %zu mappings%s", n, have,
+             have >= kUsualMapLimit - 1000 ? ", as many as Linux allows (65530): that is the reason, not the memory" : "");
+}
+
 extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t offset) {
     if ((flags & kDarwinMapFixed) && in_art_low_range(addr, len)) {
         log_low_range_refused("mmap MAP_FIXED", addr, len);
@@ -502,6 +528,11 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
         sync_darwin_errno_from_host();
         MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d) errno=%d",
                  addr, len, len, prot, flags, fd, errno);
+        if (const int err = errno; err == ENOMEM) {
+            static std::atomic<uint32_t> s_no_memory{0};
+            log_mapping_count(s_no_memory.fetch_add(1, std::memory_order_relaxed) + 1);
+            errno = err;
+        }
     } else {
         change.unmapped();
         // A name for the memory statistics only; a kernel without anonymous VMA names refuses it and nothing changes.
@@ -754,6 +785,7 @@ extern "C" void darwin_log_memory_owners() {
     // LazyFree: pages given back with MADV_FREE (Darwin FREE / FREE_REUSABLE) that the kernel has not reclaimed yet.
     // They still count in Rss but are free memory; the resident figures below leave them out.
     unsigned long long rss[kOwners] = {}, swap[kOwners] = {}, lazy[kOwners] = {}, huge = 0;
+    size_t maps[kOwners] = {}, all_maps = 0;
     Owner cur = kOtherAnon;
     char line[768];
     while (std::fgets(line, sizeof(line), f)) {
@@ -769,6 +801,8 @@ extern "C" void darwin_log_memory_owners() {
             else if (name[0] == '/') cur = (std::strncmp(name, "/storage/", 9) == 0 || std::strncmp(name, "/sdcard/", 8) == 0 ||
                                            std::strstr(name, ".app/")) ? kGameFiles : kOtherFiles;
             else cur = kOtherAnon;
+            ++maps[cur];
+            ++all_maps;
             continue;
         }
         unsigned long long kb = 0;
@@ -802,6 +836,15 @@ extern "C" void darwin_log_memory_owners() {
              swap[kGpu] >> 10,
              rss[kGameFiles] >> 10, rss[kOtherAnon] >> 10, swap[kOtherAnon] >> 10, rss[kOtherFiles] >> 10,
              lazy[kGuest] >> 10, lazy_other >> 10, madv[0] ? madv : "none so far");
+    char text[320];
+    std::snprintf(text, sizeof(text), "Mappings of the process: %zu (Linux allows 65530, then every new one fails): the game's "
+                  "own %zu, GPU memory %zu, malloc heap %zu, other anonymous %zu, files %zu", all_maps, maps[kGuest],
+                  maps[kGpu], maps[kHeap], maps[kOtherAnon], maps[kGameFiles] + maps[kOtherFiles] + maps[kCold]);
+    if (all_maps >= kUsualMapLimit * 8 / 10) {
+        MLR_LOGW(kTag, "%s", text);
+    } else {
+        MLR_LOGI(kTag, "%s", text);
+    }
 }
 
 extern "C" void darwin_memset_pattern16(void* b, const void* pattern16, size_t len) {

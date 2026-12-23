@@ -330,7 +330,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                      static_cast<unsigned long long>(h->type),
                      static_cast<void*>(h));
             stage0::heap_created(h, h->size);
-            heapmem::heap_created(h, h->type, h->size, h->storage_mode);
+            heapmem::heap_created(h, h->type, h->size, h->storage_mode, h->resource_options & 0xFULL);
             objc::set_object_dtor(h, +[](objc::ObjcObject* o) {
                 heap_use::heap_gone(o);
                 stage0::heap_gone(o);
