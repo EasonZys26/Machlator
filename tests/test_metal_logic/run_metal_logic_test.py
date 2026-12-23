@@ -42,6 +42,7 @@ TESTS = {
     "present_fit": ["tests/test_metal_logic/present_fit_test.cpp"],
     "present_pacing": ["tests/test_metal_logic/present_pacing_test.cpp"],
     "pso_wait": ["tests/test_metal_logic/pso_wait_test.cpp"],
+    "queued_uploads": ["tests/test_metal_logic/queued_uploads_test.cpp"],
     "readback_run": ["tests/test_metal_logic/readback_run_test.cpp"],
     "scene_rule": ["tests/test_metal_logic/scene_rule_test.cpp"],
     "shaders_ahead": ["tests/test_metal_logic/shaders_ahead_test.cpp"],

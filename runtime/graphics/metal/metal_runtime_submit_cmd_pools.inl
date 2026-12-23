@@ -222,9 +222,10 @@ struct InitImageOp {
     std::vector<uint32_t> copies;                    // indices into g_init_copies
 };
 struct InitCopy {
-    VkBuffer src = VK_NULL_HANDLE;
+    VkBuffer src = VK_NULL_HANDLE;  // null: a later upload covers this one (init_image_upload_locked)
     VkImage image = VK_NULL_HANDLE;
     VkBufferImageCopy region{};
+    bool sole = false;  // nothing recorded uses `src`: free again as soon as this copy is dropped
 };
 std::vector<InitImageOp> g_init_images MLR_GUARDED_BY(g_init_mtx);
 std::unordered_map<VkImage, size_t> g_init_image_index MLR_GUARDED_BY(g_init_mtx);  // image -> g_init_images index
@@ -243,6 +244,9 @@ std::mutex g_staging_mtx;
 // Guarded by g_staging_mtx (metal_runtime_staging_pool.hpp).
 StagingPool<vk::VkAllocatedBuffer> g_staging_free{kStagingMinBytes, kStagingMaxPooledBytes, kStagingPoolBytes};
 std::atomic<uint64_t> g_stat_staging_new{0}, g_stat_staging_reuse{0}, g_stat_staging_gone{0};
+// replaceRegion into pictures: calls, their bytes, the time inside them (all threads together), and the uploads a later one
+// covered before the GPU saw them.
+std::atomic<uint64_t> g_stat_upload_n{0}, g_stat_upload_bytes{0}, g_stat_upload_ns{0}, g_stat_upload_covered{0};
 
 bool staging_acquire(VkDeviceSize need, vk::VkAllocatedBuffer& out) {
     {
@@ -532,6 +536,7 @@ void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
         count_barrier(kBarInitBatch);
     }
     for (const InitCopy& c : g_init_copies) {
+        if (c.src == VK_NULL_HANDLE) continue;
         vkCmdCopyBufferToImage(g_init_cmd, c.src, c.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c.region);
         g_init_note.uploads.picture(c.region.imageExtent.width, c.region.imageExtent.height);
     }
@@ -572,36 +577,36 @@ void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
     }
 }
 
-bool init_copy_overlaps(const VkBufferImageCopy& a, const VkBufferImageCopy& b) {
-    if (a.imageSubresource.mipLevel != b.imageSubresource.mipLevel) return false;
-    const uint32_t a0 = a.imageSubresource.baseArrayLayer, a1 = a0 + std::max(1u, a.imageSubresource.layerCount);
-    const uint32_t b0 = b.imageSubresource.baseArrayLayer, b1 = b0 + std::max(1u, b.imageSubresource.layerCount);
-    if (a1 <= b0 || b1 <= a0) return false;
-    auto axis = [](int32_t ao, uint32_t ae, int32_t bo, uint32_t be) {
-        return ao < bo + static_cast<int32_t>(be) && bo < ao + static_cast<int32_t>(ae);
-    };
-    return axis(a.imageOffset.x, a.imageExtent.width, b.imageOffset.x, b.imageExtent.width) &&
-           axis(a.imageOffset.y, a.imageExtent.height, b.imageOffset.y, b.imageExtent.height) &&
-           axis(a.imageOffset.z, a.imageExtent.depth, b.imageOffset.z, b.imageExtent.depth);
-}
-
 // replaceRegion upload into the init batch (queued): `cur` is the image's layout before it, `home` after it.
-// Copies of one batch run without barriers between them, so a copy overlapping an already queued one of the same
-// image first records the queue (Metal applies replaceRegion calls in order). Caller holds g_init_mtx.
+// Copies of one batch run without barriers between them, so a copy over a part of an already queued one of the same
+// image first records the queue (Metal applies replaceRegion calls in order). A queued one it covers whole is dropped
+// instead: the GPU gets the batch in one piece, so nothing can read what that one wrote. Its staging buffer goes into
+// `done`, for the caller to give back (staging_recycle) after g_init_mtx: an upload that comes again and again goes round
+// two buffers. `sole`: nothing recorded uses `src`. Caller holds g_init_mtx.
 void init_image_upload_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout cur,
-                              VkImageLayout home, VkBuffer src, const VkBufferImageCopy& region)
-    MLR_REQUIRES(g_init_mtx) {
+                              VkImageLayout home, VkBuffer src, const VkBufferImageCopy& region, bool sole,
+                              std::vector<vk::VkAllocatedBuffer>& done) MLR_REQUIRES(g_init_mtx) {
     if (img == VK_NULL_HANDLE || src == VK_NULL_HANDLE) return;
     g_stat_init_ops.fetch_add(1, std::memory_order_relaxed);
     auto it = g_init_image_index.find(img);
     if (it != g_init_image_index.end()) {
-        for (uint32_t ci : g_init_images[it->second].copies) {
-            if (init_copy_overlaps(g_init_copies[ci].region, region)) {
-                record_init_images_locked(false);
-                it = g_init_image_index.end();
+        std::vector<uint32_t> covered;
+        if (!queued_uploads::replace(g_init_images[it->second].copies, g_init_copies, region, covered)) {
+            record_init_images_locked(false);
+            it = g_init_image_index.end();
+        }
+        for (uint32_t ci : covered) {
+            InitCopy& old = g_init_copies[ci];
+            for (size_t i = old.sole ? g_init_staging.size() : 0; i-- > 0;) {  // from the end: mostly the newest one
+                if (g_init_staging[i].buffer != old.src) continue;
+                done.push_back(g_init_staging[i]);
+                g_init_staging[i] = g_init_staging.back();
+                g_init_staging.pop_back();
                 break;
             }
+            old.src = VK_NULL_HANDLE;
         }
+        g_stat_upload_covered.fetch_add(covered.size(), std::memory_order_relaxed);
     }
     if (it == g_init_image_index.end()) {
         InitImageOp op;
@@ -617,7 +622,7 @@ void init_image_upload_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
     op.upload = true;
     op.home = home;
     op.copies.push_back(static_cast<uint32_t>(g_init_copies.size()));
-    g_init_copies.push_back({src, img, region});
+    g_init_copies.push_back({src, img, region, sole});
 }
 
 // Caller (a commit) holds g_submit_mtx and g_init_mtx. Submits pending init work ahead of the caller's next

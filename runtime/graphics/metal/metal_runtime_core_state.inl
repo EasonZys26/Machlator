@@ -199,6 +199,7 @@ std::atomic<uint64_t> g_last_submitted_seq{0};
 extern std::atomic<uint64_t> g_stat_init_batches;
 extern std::atomic<uint64_t> g_stat_init_ops;
 extern std::atomic<uint64_t> g_stat_staging_new, g_stat_staging_reuse, g_stat_staging_gone;
+extern std::atomic<uint64_t> g_stat_upload_n, g_stat_upload_bytes, g_stat_upload_ns, g_stat_upload_covered;
 std::atomic<uint64_t> g_stat_new_buffers{0}, g_stat_new_buffer_bytes{0};
 // newBuffer* by MTLResourceOptions: [storage mode Shared/Managed/Private/Memoryless][CPU cache Default/WriteCombined].
 // Evidence for the memory type choice (every MTLBuffer is HOST_VISIBLE|HOST_COHERENT, uncached on Turnip).
