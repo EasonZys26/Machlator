@@ -157,6 +157,7 @@
     <string name="switch_shaders_ahead">Games packed by nxnative: a shader is compiled as soon as the game has loaded it, before anything is drawn with it. \"0\" = only at the first draw, and the picture waits for it.</string>
     <string name="switch_factory_objects">Games packed by nxnative: files, texts and shader descriptions the runtime has read for the game are freed after use. \"0\" = they stay in memory until the game ends.</string>
     <string name="switch_metal4_scaler">Games packed by nxnative whose settings ask for MetalFX: the picture is enlarged by MetalFX. \"0\" = the game does not find it and enlarges the picture its own way.</string>
+    <string name="switch_icb_unpack">For comparing. Batches of draws the graphics chip makes itself (Assassin\'s Creed Shadows) go through a copy of the game\'s command buffer, as up to 0.5.88, and not straight from the game\'s tables.</string>
     <string name="switch_row_loads">A speed test. Shaders read bone matrices and instance data a whole row at a time, not number by number. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
     <string name="blue">Blue</string>
     <string name="bottom_menu">Bottom menu</string>

@@ -155,6 +155,7 @@
     <string name="switch_shaders_ahead">Juegos empaquetados por nxnative: un sombreador se compila en cuanto el juego lo ha cargado, antes de dibujar con él. \"0\" = solo en el primer dibujo, y la imagen lo espera.</string>
     <string name="switch_factory_objects">Juegos empaquetados por nxnative: los archivos, textos y descripciones de sombreadores leídos para el juego se liberan tras usarlos. \"0\" = quedan en memoria hasta que termina el juego.</string>
     <string name="switch_metal4_scaler">Juegos empaquetados por nxnative con MetalFX elegido en sus ajustes: MetalFX amplía la imagen. \"0\" = el juego no lo encuentra y amplía la imagen a su manera.</string>
+    <string name="switch_icb_unpack">Para comparar. Los lotes de dibujos que prepara el propio chip gráfico (Assassin\'s Creed Shadows) pasan por una copia del búfer de comandos del juego, como hasta la 0.5.88, y no directamente desde las tablas del juego.</string>
     <string name="switch_row_loads">Prueba de velocidad. Los shaders leen las matrices de huesos y los datos de instancias por filas enteras, no número a número. Compare los FPS en el mismo lugar con ella y sin ella. El primer inicio con ella vuelve a crear los shaders.</string>
     <string name="blue">Azul</string>
     <string name="bottom_menu">Menú inferior</string>

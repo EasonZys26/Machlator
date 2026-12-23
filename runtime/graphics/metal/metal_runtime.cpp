@@ -14,6 +14,8 @@
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
+#include "metal_runtime_heap_rules.hpp"
+#include "metal_runtime_icb_batches.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_program.hpp"
 #include "metal_runtime_pso_wait.hpp"

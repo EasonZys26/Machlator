@@ -82,13 +82,13 @@ struct Block {
     // bytes are copied into the chunk's memory when that comes. view_slot: its entry in g_views.
     std::unique_ptr<std::atomic<uint8_t>[]> anon;
     int view_slot = -1;
-    // Per chunk: how many live resources the game placed over it (the buffers over half the heap left out), and what
+    // Per chunk: how many live resources the game placed over it (the spanning buffers left out), and what
     // else used its memory since it was backed (kChunk*). What textures alone used goes back when the last one is gone
     // (chunk_idle_locked).
     std::vector<uint32_t> refs;
     std::vector<uint8_t> used;
     std::vector<std::chrono::steady_clock::time_point> idle_since;  // of the chunk's newest entry in g_idle_chunks
-    // The first chunk a shader got through a buffer over half the heap (bound at an offset there). How far it reads or
+    // The first chunk a shader got through a spanning buffer (bound at an offset there). How far it reads or
     // writes from there is not known, so nothing from this chunk on is given back.
     size_t shader_from = SIZE_MAX;
     struct SparseBuf {
@@ -103,6 +103,7 @@ struct Heap {
     bool dead = false;  // the game released the MTLHeap; resources made from it may live on
     bool placement = false;  // MTLHeapTypePlacement: buffers at the game's offsets in one block per memory type
     bool sparse = false;     // ... backed only where the game places buffers (VkContext::sparse_heaps, place_sparse)
+    bool own_buffer = false;  // ... its own buffer is alive (heap_own_buffer)
     std::vector<std::unique_ptr<Block>> blocks;
     // Diagnostics ("Heap memory per heap"): creation order, MTLStorageMode, resources alive, bytes of ranges they hold;
     // new blocks beyond the declared size because the heap's resources already filled it (Metal would have answered
@@ -123,7 +124,8 @@ struct Placed {
     bool fixed = false;     // at the game's offset in a placement heap: no free list, overlaps are the game's plan
     bool tex = false;       // ... a texture (g_tex_place)
     bool sparse_img = false;  // ... a texture in a sparse heap's chunks
-    bool counted = false;     // ... counted in its chunks' Block::refs (not a buffer over half the heap)
+    bool counted = false;     // ... counted in its chunks' Block::refs (not a spanning buffer)
+    bool heap_own = false;    // ... the heap's own buffer (Heap::own_buffer)
 };
 struct Stats {
     uint64_t heaps = 0;                                         // automatic heaps alive
@@ -153,8 +155,9 @@ struct Stats {
     uint64_t sfb_align = 0, sfb_end = 0, sfb_alloc = 0, sfb_other = 0;
     // ... chunks backed at the CPU's first touch, and such touches that found no memory for the chunk.
     uint64_t sfault_chunks = 0, sfault_fail = 0;
-    // ... buffers over half the heap or more (they back nothing themselves), and chunks backed for the other buffers.
-    uint64_t sspan = 0, sbuf_chunks = 0;
+    // ... spanning buffers (heap_buffer_spans: they back nothing themselves), and chunks backed for the other buffers; real
+    // buffers over half of a GPU-only heap, and their bytes (run).
+    uint64_t sspan = 0, sbuf_chunks = 0, slarge = 0, slarge_bytes = 0;
     // ... chunks backed because the GPU copies / fills into a spanning buffer there, or because one is bound to a shader
     // at an offset there (back_range), and such chunks that could not be backed.
     uint64_t sblit_chunks = 0, sbound_chunks = 0, sgpu_fail = 0;
@@ -417,6 +420,7 @@ void unplace_locked(Placed& p) {
     if (!p.block) return;
     Block& b = *p.block;
     if (p.heap->res) --p.heap->res;
+    if (std::exchange(p.heap_own, false)) p.heap->own_buffer = false;
     if (p.counted && b.sparse && b.chunk) {
         const size_t c0 = static_cast<size_t>(p.off / b.chunk);
         const size_t c1 = std::min(static_cast<size_t>((p.off + p.size - 1) / b.chunk), b.refs.size() - 1);
@@ -636,15 +640,14 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
 
 // Sparse placement heaps (launcher runtime switch MACHLATOR_SPARSE_HEAPS=1, VkContext::sparse_heaps; 2026-12-18,
 // Assassin's Creed Shadows: 3.9 GiB of placement heaps from its start on a phone that runs out of memory, ~19 % of them
-// covered by the resources it places, data in 11-13 % of the CPU-visible part). Every such heap has buffers over all of
+// covered by the resources it places, data in 11-13 % of the CPU-visible part). Every such heap has a buffer over all of
 // it, so its memory cannot be one allocation per piece with plain binding. Here each buffer at the game's offset is a
 // sparse buffer (aliased residency), and the heap is backed in chunks allocated the first time a buffer is placed over
 // them:
 // - a new buffer: its chunks are allocated (host-visible ones mapped in place into the heap's reservation, so `contents`
 //   is one address range as on a Mac); then bound for it, and for every live buffer over them (the whole-heap ones);
-// - a buffer over half the heap or more allocates nothing: it gets the chunks there are, and later ones as they come
-//   (0.4.83 asked for the whole heap from offset 0 and backed 2.3 of 3.7 GiB: the game's spanning buffers are not
-//   exactly that);
+// - a buffer that only spans the heap allocates nothing: it gets the chunks there are, and later ones as they come. Which
+//   ones those are: metal_runtime_heap_rules.hpp (0.4.83 to 0.5.88 took real buffers for them, too);
 // - the game also keeps data in its spanning buffers where it places nothing (0.4.83: 202 MiB written by the CPU
 //   there, never seen by the GPU, a white screen). So a host-visible block's reservation has no access: the CPU's
 //   first touch of a chunk faults, and the fault handler has the chunk backed and bound before the access runs again
@@ -655,9 +658,6 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
 //   the heap is gone and its last buffer with it: the game may still use those bytes through a spanning buffer;
 // - textures are sparse-binding images over the same chunks (since 0.4.85).
 // The binds go on the graphics queue in submission order, before the command buffers that use the buffer.
-constexpr VkDeviceSize kSparseChunkHost = 256 * 1024;  // host-visible: one placed map (one kernel mapping) each
-constexpr VkDeviceSize kSparseChunkDev = 64 * 1024;
-
 using SparseBinds = std::vector<vk::VkContext::SparseBufferBind>;
 
 // The part of a buffer at [boff, boff + bsz) of the block that lies in chunk c, if the chunk is backed.
@@ -896,7 +896,8 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         const VkDeviceSize align = std::max<VkDeviceSize>(1, r.req.alignment);
         const VkDeviceSize off = t_fixed_off;
         const bool host = (g_vk->memory_type_flags(r.mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-        const VkDeviceSize chunk = round_up(host ? kSparseChunkHost : kSparseChunkDev, g_vk->placed_map_alignment());
+        // Host-visible: one placed map (one kernel mapping) for each chunk.
+        const VkDeviceSize chunk = round_up(heap_chunk_bytes(host, h.declared), g_vk->placed_map_alignment());
         const VkDeviceSize bsize = round_up(h.declared + (1ULL << 20), chunk);  // slack for a rounded-up last buffer
         auto log_fb = [&](const char* why) {
             static uint32_t s_n = 0;
@@ -992,10 +993,12 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
         if (auto pit = g_placed.find(r.handle); pit != g_placed.end() && pit->second.block && pit->second.block->sparse) {
             pit->second.block->sbufs.erase(r.handle);
         }
-        // A buffer over half the heap or more allocates nothing; any other one backs the chunks it covers (and the live
-        // buffers over those get them too, whether or not this one is placed in the end).
+        // A spanning buffer allocates nothing; any other one backs the chunks it covers (and the live buffers over those
+        // get them too, whether or not this one is placed in the end).
         // A texture always backs its range: without sparse residency every byte of it must be bound.
-        const bool spanning = !img && rsize >= h.declared / 2;
+        const SparseHeapView view{h.declared, h.storage == 2 && !host, h.own_buffer};
+        const bool spanning = !img && heap_buffer_spans(view, off, rsize);
+        const bool large = !img && !spanning && rsize >= h.declared / 2;  // up to 0.5.88 it got no memory
         const size_t c0 = static_cast<size_t>(off / chunk);
         const size_t c1 = std::min(static_cast<size_t>((off + rsize - 1) / chunk), blk->chunks.size() - 1);
         bool failed = false;
@@ -1014,13 +1017,14 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             (img ? g_st.stex_chunks : g_st.sbuf_chunks) += fresh;
         }
         {
-            static uint32_t s_nb = 0, s_nt = 0;
-            if ((img ? s_nt++ : s_nb++) < 24) {
+            static uint32_t s_nb = 0, s_nt = 0, s_nl = 0;
+            if ((img ? s_nt++ : large ? s_nl++ : s_nb++) < 24) {
                 MLR_LOGI(kTag, "Sparse placement heap %u (%.1f MiB): %s of %.2f MiB at +0x%llx%s, %zu chunks of "
                          "%llu KiB backed for it", h.id, static_cast<double>(h.declared) / (1024.0 * 1024.0),
                          img ? "texture" : "buffer", static_cast<double>(rsize) / (1024.0 * 1024.0),
                          static_cast<unsigned long long>(off),
-                         spanning ? " (over half the heap: backs nothing)" : "", fresh,
+                         !spanning ? "" : view.gpu_only ? " (the heap's own: backs nothing)" : " (over half the heap: backs nothing)",
+                         fresh,
                          static_cast<unsigned long long>(chunk / 1024));
             }
         }
@@ -1034,6 +1038,10 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             const VkBuffer nbuf = img ? VK_NULL_HANDLE : reinterpret_cast<VkBuffer>(r.handle);
             const VkImage nimg = img ? reinterpret_cast<VkImage>(r.handle) : VK_NULL_HANDLE;
             if (spanning) ++g_st.sspan;
+            if (large) {
+                ++g_st.slarge;
+                g_st.slarge_bytes += rsize;
+            }
             for (size_t c = c0; c <= c1; ++c) add_chunk_bind(*blk, c, nbuf, off, rsize, binds, nimg);
             ++blk->bound;
             auto [it, inserted] = g_placed.try_emplace(r.handle);
@@ -1046,6 +1054,8 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
             p.fixed = true;
             p.sparse_img = img;
             p.counted = !spanning;
+            p.heap_own = spanning && view.gpu_only;
+            if (p.heap_own) h.own_buffer = true;
             if (!spanning) {
                 for (size_t c = c0; c <= c1; ++c) {
                     ++blk->refs[c];
@@ -1089,7 +1099,7 @@ bool place_sparse(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacemen
 }
 
 // The GPU is about to write [off, off + size) of a buffer that spans a sparse heap (a blit's destination), or a shader
-// gets it bound at `off` (size 1: how much it reaches is not known): the chunks there get memory first, or the writes
+// gets it bound at `off` (how much it reaches is not known: heap_bound_reach): the chunks there get memory first, or the writes
 // would be dropped. The binds go on the queue now, before the command buffer being recorded. Any other handle: nothing.
 // Called without the recording lock.
 void back_range(uint64_t handle, VkDeviceSize off, VkDeviceSize size, bool blit) {
@@ -1098,7 +1108,8 @@ void back_range(uint64_t handle, VkDeviceSize off, VkDeviceSize size, bool blit)
         auto it = g_placed.find(handle);
         if (it == g_placed.end() || !it->second.block || !it->second.block->sparse || off >= it->second.size) return false;
         blk = it->second.block;
-        const VkDeviceSize b = it->second.off + off, e = b + std::min(size, it->second.size - off);
+        const VkDeviceSize want = blit ? size : std::max<VkDeviceSize>(size, heap_bound_reach(it->second.heap_own));
+        const VkDeviceSize b = it->second.off + off, e = b + std::min(want, it->second.size - off);
         c0 = static_cast<size_t>(b / blk->chunk);
         c1 = std::min(static_cast<size_t>((e - 1) / blk->chunk), blk->chunks.size() - 1);
         if (!it->second.counted) {  // through a spanning buffer: the chunk holds more than textures from here on
@@ -1949,7 +1960,8 @@ void log_stats(double secs) {
                  "%llu chunks (%.0f %%): %llu for placed buffers, %llu for textures (alive %llu, %.1f MiB, run %llu), "
                  "%llu at the CPU's first touch (%llu could not be "
                  "made; %llu touches on anonymous pages, %llu of them after %d s without an answer; %llu reads into "
-                 "them) | sparse buffers alive %llu (run %llu, %llu over half a heap) | binds: %llu calls, %llu ranges, "
+                 "them) | sparse buffers alive %llu (run %llu, %llu spanning a heap; %llu real ones over half of a GPU-only "
+                 "heap, %.1f MiB) | binds: %llu calls, %llu ranges, "
                  "%llu failed | own memory instead: %llu offset off alignment, %llu past the end, %llu chunk "
                  "allocation / map failed, %llu other",
                  secs, static_cast<unsigned long long>(s.sblocks), mib(s.sdeclared), mib(s.scommitted),
@@ -1963,12 +1975,12 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(g_sfault_timeout.load(std::memory_order_relaxed)), kFaultWaitSec,
                  static_cast<unsigned long long>(g_sprepare.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(s.sbuffers), static_cast<unsigned long long>(s.splaced),
-                 static_cast<unsigned long long>(s.sspan),
+                 static_cast<unsigned long long>(s.sspan), static_cast<unsigned long long>(s.slarge), mib(s.slarge_bytes),
                  static_cast<unsigned long long>(s.sbind_calls), static_cast<unsigned long long>(s.sbind_ranges),
                  static_cast<unsigned long long>(s.sbind_fail), static_cast<unsigned long long>(s.sfb_align),
                  static_cast<unsigned long long>(s.sfb_end), static_cast<unsigned long long>(s.sfb_alloc),
                  static_cast<unsigned long long>(s.sfb_other));
-        MLR_LOGI(kTag, "Sparse placement heaps, the GPU's own writes through buffers over half a heap (run): %llu chunks "
+        MLR_LOGI(kTag, "Sparse placement heaps, the GPU's own writes through buffers that span a heap (run): %llu chunks "
                  "backed for copies and fills, %llu for buffers bound to shaders, %llu without memory",
                  static_cast<unsigned long long>(s.sblit_chunks), static_cast<unsigned long long>(s.sbound_chunks),
                  static_cast<unsigned long long>(s.sgpu_fail));

@@ -42,6 +42,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
                 RuntimeSwitch("MACHLATOR_PROBE_SKIP", "1", str(R.string.switch_probe_skip)),
                 RuntimeSwitch("MACHLATOR_AO_TILE", "1", str(R.string.switch_ao_tile)))),
         str(R.string.picture_checks) to listOf(
+            RuntimeSwitch("MACHLATOR_ICB_UNPACK", "1", str(R.string.switch_icb_unpack)),
             RuntimeSwitch("MACHLATOR_VRS", "1", str(R.string.test_the_game_s_3d_scene)),
             RuntimeSwitch("MACHLATOR_VRS_4X4", "1", str(R.string.the_same_test_at_4x4_pixels)),
             RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", str(R.string.on_by_default_no_man_s), onByDefault = true),

@@ -112,6 +112,9 @@ std::atomic<uint32_t> g_vis_pools_created{0};
 std::unordered_map<uint64_t, uint32_t> g_vis_pass_need;  // guarded by g_vis_mtx
 
 void drop_postponed(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_postponed.inl
+namespace icb {
+void drop_put_off(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_icb.inl
+}
 
 // Object destructor of an encoder that took its command buffer's query pool or has put draws off: runs when its last
 // reference goes, which the command buffer holds until the GPU completed it (or until it dies uncommitted), so the pool
@@ -119,6 +122,7 @@ void drop_postponed(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_post
 void render_encoder_dtor(objc::ObjcObject* o) {
     auto* enc = static_cast<MlrMTLRenderCommandEncoder*>(o);
     drop_postponed(enc);
+    icb::drop_put_off(enc);
     std::lock_guard lock(g_vis_mtx);
     if (enc->vis_pool && enc->vis_pool_owner) g_vis_pool_free.push_back(enc->vis_pool);
     enc->vis_pool = nullptr;

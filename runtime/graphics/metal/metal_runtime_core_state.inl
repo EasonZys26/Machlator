@@ -1255,6 +1255,7 @@ VkPrimitiveTopology primitive_topology(uint64_t prim) {
 // the engine's CopyBufferRender / ClearBufferRender drawn as points). Such pipelines are built as point
 // lists so every vertex runs exactly once, whatever MTLPrimitiveType the draw uses.
 bool cmd_set_primitive_type(MlrMTLCommandBuffer* cb, uint64_t prim, bool no_raster) {
+    if (no_raster) cb->vertex_writes = true;
     static std::atomic<uint32_t> seen_mask{0};
     if (prim < 32) {
         uint32_t bit = 1u << prim;

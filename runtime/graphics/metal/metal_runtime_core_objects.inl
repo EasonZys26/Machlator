@@ -610,6 +610,9 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     alignas(8) uint8_t pc_sent[256]{};
     int32_t cur_prim_topology = -1;
     int32_t cur_prim_restart = -1;
+    // A draw without rasterization was recorded (its vertex function writes memory) and no barrier since that a vertex
+    // function's reads wait for (icb::render_memory_barrier).
+    bool vertex_writes = false;
     // A dispatch was recorded into `cmd` and its writes are not yet made visible to non-compute consumers (draws,
     // copies, indirect arguments, the host): see flush_compute_writes_locked.
     bool compute_finish_pending = false;

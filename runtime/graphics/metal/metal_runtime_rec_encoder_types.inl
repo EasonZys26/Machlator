@@ -78,6 +78,15 @@ inline constexpr uint32_t kVisPoolQueries = 8192;  // the slots: vis_slots.hpp
 // Debug: looks at what every draw reads before it is recorded (draw_bounds_check).
 std::atomic<bool> g_draw_bounds_check{false};
 struct PostponedDraws;     // metal_runtime_rec_postponed.inl
+namespace icb {
+struct PutOffEncoding;  // metal_runtime_icb.inl
+}
+// The Vulkan buffer a GPU address lies in, its start and its size (icb::buffer_at).
+struct BufferAt {
+    VkBuffer buf = VK_NULL_HANDLE;
+    uint64_t base = 0, size = 0;
+    bool holds(uint64_t addr, uint64_t len) const { return buf != VK_NULL_HANDLE && addr >= base && len <= size && addr - base <= size - len; }
+};
 struct PushConstantsData;  // metal_runtime_core_state.inl
 namespace gbuf_log {
 struct DrawRec;  // metal_runtime_diag_draw_stats.inl
@@ -282,6 +291,14 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     bool pass_view = false;        // it has the view's proportions
     bool pass_depth_kept = false;  // it begins with the depth that was there
     bool pass_recoloured = false;  // its colours are cleared in every frame (PassHistory::recoloured)
+    // Batches of indexed draws from the game's own tables (metal_runtime_icb_batches.hpp): the tables, the game's encoding
+    // draws while no batch has needed them (null: none, or recorded), and the buffers the last batch's indices, arguments
+    // and counter lay in, as of g_buf_range_gen == icb_at_gen.
+    BatchTables icb_tables{};
+    bool icb_checked = false;  // shaders/icb_check.vert has run over the group's draws
+    icb::PutOffEncoding* icb_work = nullptr;
+    BufferAt icb_at[3]{};
+    uint64_t icb_at_gen = 0;
     uint32_t trail_pass = 0;   // draw trail: the number of this pass (0 = the trail is off)
     bool trail_begun = false;  // ... and whether this encoder has drawn
 };

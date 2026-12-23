@@ -58,8 +58,8 @@ struct VkAllocatedBuffer {
     uint32_t mem_type = UINT32_MAX;
     // A sparse placement heap's buffer (MemoryPlacement::sparse): every such buffer has device addresses of its own over
     // the memory it shares with the heap's others. alias_addr names its first byte by heap and offset instead, so
-    // overlaps between them can be told (0: device_address does). sparse_span: it covers half the heap or more and
-    // backs nothing itself, so what the GPU is to write through it needs memory first (heapmem::back_range).
+    // overlaps between them can be told (0: device_address does). sparse_span: it is the heap's own buffer over the
+    // whole of it (metal_runtime_heap_rules.hpp) and backs nothing itself, so what the GPU is to write through it needs memory first (heapmem::back_range).
     uint64_t alias_addr = 0;
     bool sparse_span = false;
 };

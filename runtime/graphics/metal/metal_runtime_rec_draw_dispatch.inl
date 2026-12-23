@@ -779,12 +779,17 @@ bool skip_empty_indirect() {
     return s_on;
 }
 
+namespace icb {
+bool put_off_ranges(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* args, uint64_t args_at);  // metal_runtime_icb.inl
+}
+
 // drawPrimitives:indirectBuffer:indirectBufferOffset:
 void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
     gbuf_log::note_call(enc);
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
         !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
     if (scene_detail::skip_draw(enc, 0)) return;
+    if (enc->active_pso && !enc->active_pso->rasterization_enabled && icb::put_off_ranges(enc, prim, ibuf, ioff)) return;
     if (!draw_pipeline(enc, {.kind = DrawCall::kIndirect, .prim = prim, .args = ibuf, .args_at = ioff})) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
@@ -1174,6 +1179,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     const bg3fx::PassEnd bg3_end{enc};
     if (enc && enc->cmd_buf && enc->in_render_pass) {
         record_postponed(enc);
+        icb::drop_put_off(enc);  // no batch needed them
         flush_vertex_source(enc);
         std::string pass_desc;
         // R10: only an encoder that has an entry (pass_traced) takes g_trace_mtx; all of them with legacy_record_paths.
