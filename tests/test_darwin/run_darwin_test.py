@@ -98,6 +98,7 @@ def main() -> int:
         ROOT / "runtime" / "frameworks" / "darwin_compat_shims.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_ext.cpp",
         ROOT / "runtime" / "frameworks" / "host_net_util.cpp",
+        ROOT / "runtime" / "frameworks" / "secure_transport.cpp",
         ROOT / "runtime" / "frameworks" / "iokit_hid.cpp",
         ROOT / "runtime" / "frameworks" / "steam_bridge.cpp",
         ROOT / "runtime" / "frameworks" / "steam_input.cpp",

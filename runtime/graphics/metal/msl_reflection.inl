@@ -91,19 +91,22 @@ bool msl_function_params(const MetallibFunction& fn, std::vector<air::AirParamMe
         return false;
     }
     opts.constants = std::move(constants);
-    Program prog;
-    if (!front_end(source, opts, prog, err)) return false;
-    for (const auto& f : prog.functions) {
+    const std::shared_ptr<const Program> prog = front_end(source, opts, err);
+    if (!prog) return false;
+    for (const auto& f : prog->functions) {
         if (f.qualifier.empty() || !f.body || f.name != entry) continue;
-        try {
-            air::AirModule mod;
-            Compiler(prog, mod, opts.constants).reflect(f, out);
-            return true;
-        } catch (const CompileError& e) {
-            err = loc_str(e.loc) + ": " + e.msg;
-            out.clear();
-            return false;
-        }
+        bool listed = false;
+        on_deep_stack([&] {
+            try {
+                air::AirModule mod;
+                Compiler(*prog, mod, opts.constants).reflect(f, out);
+                listed = true;
+            } catch (const CompileError& e) {
+                err = loc_str(e.loc) + ": " + e.msg;
+                out.clear();
+            }
+        });
+        return listed;
     }
     err = "entry point '" + entry + "' not found";
     return false;

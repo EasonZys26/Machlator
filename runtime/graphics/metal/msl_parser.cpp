@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -63,7 +64,7 @@ bool is_qualifier(const std::string& s) {
 
 class Parser {
 public:
-    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_metal_array_decls(lower_angle_texture_envs(lower_angle_trait_templates(expand_typedefs(strip_gnu_attributes(t)))))), prog_(p) {}
+    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_metal_array_decls(lower_angle_texture_envs(lower_angle_trait_templates(expand_typedefs(lower_c_names(strip_gnu_attributes(t))))))), prog_(p) {}
 
     // ANGLE's Metal back end (libGLESv2.dylib of SDL / cocos2d-x games) passes every GLSL sampler around as an
     // ANGLE_TextureEnv<T> { thread T *texture; thread metal::sampler *sampler; }, gathered in a struct
@@ -275,6 +276,70 @@ public:
                 }
             }
             out.push_back(in[i]);
+        }
+        return out;
+    }
+
+    // C and <simd/simd.h> spellings: `unsigned int` is uint, vector_float4 / simd_float4 are float4, matrix_float4x4 is
+    // float4x4, and `typedef struct [Tag] { ... } Name;` (what Xcode's templates write) is `struct Name { ... };`.
+    static std::vector<Token> lower_c_names(const std::vector<Token>& in) {
+        const auto is_id = [&](size_t i, const char* s) { return i < in.size() && in[i].kind == Token::Ident && in[i].text == s; };
+        const auto punct = [&](size_t i, const char* p) { return i < in.size() && in[i].kind == Token::Punct && in[i].text == p; };
+        std::map<size_t, size_t> ends;  // the closing brace of such a typedef -> its tag, or the brace again without one
+        std::vector<Token> out;
+        out.reserve(in.size());
+        for (size_t i = 0; i < in.size(); ++i) {
+            Token t = in[i];
+            if (t.kind == Token::Ident && (t.text == "unsigned" || t.text == "signed")) {
+                std::string base = "int";
+                for (const char* b : {"int", "char", "short", "long"}) {
+                    if (!is_id(i + 1, b)) continue;
+                    base = b;
+                    ++i;
+                    break;
+                }
+                t.text = t.text == "unsigned" ? "u" + base : base;
+                out.push_back(std::move(t));
+                continue;
+            }
+            if (t.kind == Token::Ident) {
+                for (const char* prefix : {"vector_", "matrix_", "simd_"}) {
+                    if (t.text.rfind(prefix, 0) != 0) continue;
+                    const std::string rest = t.text.substr(std::strlen(prefix));
+                    if (is_builtin_type_name(rest) && rest.find_first_of("234") != std::string::npos) t.text = rest;
+                    break;
+                }
+            }
+            if (is_id(i, "typedef") && is_id(i + 1, "struct")) {
+                const bool tag = i + 2 < in.size() && in[i + 2].kind == Token::Ident;
+                size_t e = i + (tag ? 3 : 2);
+                if (punct(e, "{")) {
+                    int depth = 0;
+                    for (; e < in.size(); ++e) {
+                        if (punct(e, "{")) ++depth;
+                        if (punct(e, "}") && --depth == 0) break;
+                    }
+                    if (e + 2 < in.size() && in[e + 1].kind == Token::Ident && punct(e + 2, ";")) {
+                        out.push_back(in[i + 1]);
+                        out.push_back(in[e + 1]);
+                        ends[e] = tag && in[i + 2].text != in[e + 1].text ? i + 2 : e;
+                        i += tag ? 2 : 1;
+                        continue;
+                    }
+                }
+            }
+            out.push_back(std::move(t));
+            if (const auto end = ends.find(i); end != ends.end()) {
+                const Token name = in[i + 1], semi = in[i + 2];
+                out.push_back(semi);
+                if (end->second != i) {  // `using Tag = Name;`
+                    Token u = name, eq = semi;
+                    u.text = "using";
+                    eq.text = "=";
+                    for (const Token& x : {u, in[end->second], eq, name, semi}) out.push_back(x);
+                }
+                i += 2;
+            }
         }
         return out;
     }

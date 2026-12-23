@@ -137,6 +137,28 @@ bool stmt_names(const Stmt& s, const std::string& name) {
     return false;
 }
 
+// Whether `name` or a part of it is assigned, stepped or handed whole to a function (which may take a reference).
+bool expr_may_write(const Expr& e, const std::string& name) {
+    const auto names = [&](const Expr* x) {
+        while (x->kind == Expr::Member || x->kind == Expr::Index) x = x->kids[0].get();
+        return x->kind == Expr::Ident && x->name == name;
+    };
+    if ((e.kind == Expr::Assign || e.kind == Expr::Postfix || (e.kind == Expr::Unary && (e.name == "++" || e.name == "--"))) && names(e.kids[0].get())) return true;
+    if (e.kind == Expr::Call) {
+        for (size_t k = 1; k < e.kids.size(); ++k) {
+            if (names(e.kids[k].get())) return true;
+        }
+    }
+    return std::any_of(e.kids.begin(), e.kids.end(), [&](const ExprP& k) { return k && expr_may_write(*k, name); });
+}
+bool stmt_may_write(const Stmt& s, const std::string& name) {
+    if ((s.cond && expr_may_write(*s.cond, name)) || (s.expr && expr_may_write(*s.expr, name)) || (s.init && stmt_may_write(*s.init, name))) return true;
+    for (const auto& d : s.decls) {
+        if (d.init && expr_may_write(*d.init, name)) return true;
+    }
+    return std::any_of(s.body.begin(), s.body.end(), [&](const StmtP& b) { return b && stmt_may_write(*b, name); });
+}
+
 // IEEE half from float, round to nearest even.
 uint16_t float_to_half_bits(float f) {
     uint32_t x = 0;
@@ -159,6 +181,13 @@ uint16_t float_to_half_bits(float f) {
     const uint32_t rem = mant & 0x1FFFu;
     if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
     return static_cast<uint16_t>(sign | h);
+}
+
+float half_bits_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 31 ? (m ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity())
+                            : std::ldexp(static_cast<float>(e ? m | 1024 : m), (e ? e : 1) - 25);
+    return h & 0x8000 ? -v : v;
 }
 
 // The numeric constants of metal_stdlib (<metal_math>, <metal_limits>): macros there, names without a declaration here
@@ -322,6 +351,7 @@ struct StructInfo {
     };
     std::vector<Member> members;
     uint32_t air = ~0u;
+    bool open = false;  // its members are being read
     bool redefined = false;  // a built-in record whose definition the source gave itself (collect_structs)
     std::string index_member;  // StructDecl::index_member: s[i] is s.index_member[i]
 };
@@ -882,7 +912,7 @@ private:
         AirValue v;
         v.type_id = a_half();
         v.u_val = bits;
-        v.f_val = static_cast<float>(d);
+        v.f_val = half_bits_to_float(bits);
         return keyed_const("f16:" + std::to_string(bits), v);
     }
     uint32_t c_i64(uint64_t x) {
@@ -1232,8 +1262,9 @@ private:
     }
     // A struct / array in device or threadgroup memory is read and written member by member (scalars and vectors),
     // never as one aggregate load / store: the lowering addresses those memories by byte offsets of the Metal layout.
-    uint32_t load_agg(uint32_t ptr, int t) {
+    uint32_t load_agg(uint32_t ptr, int t, bool bytes) {
         const MType mt = ty(t);
+        if (is_num(t) && sk(t) == SK::Bool && bytes) return convert({i_load(ptr, t_vec(SK::UChar, width(t))), t_vec(SK::UChar, width(t))}, t, cur_loc_).v;
         if (mt.k != MType::Struct && mt.k != MType::Array) return i_load(ptr, t);
         const uint32_t at = air_t(t);
         const uint32_t n = mt.k == MType::Struct ? static_cast<uint32_t>(structs_[static_cast<size_t>(mt.sid)].members.size()) : mt.n;
@@ -1241,14 +1272,14 @@ private:
         for (uint32_t k = 0; k < n; ++k) {
             const int et = mt.k == MType::Struct ? structs_[static_cast<size_t>(mt.sid)].members[k].type : mt.elem;
             const uint32_t p = i_gep(ptr, at, {c_i32(0), c_i32(k)});
-            agg = i_insertval(agg, load_agg(p, et), k, at);
+            agg = i_insertval(agg, load_agg(p, et, bytes), k, at);
         }
         return agg;
     }
-    void store_agg(uint32_t ptr, int t, uint32_t val) {
+    void store_agg(uint32_t ptr, int t, uint32_t val, bool bytes) {
         const MType mt = ty(t);
         if (mt.k != MType::Struct && mt.k != MType::Array) {
-            i_store(ptr, val);
+            i_store(ptr, is_num(t) && sk(t) == SK::Bool && bytes ? convert({val, t}, t_vec(SK::UChar, width(t)), cur_loc_).v : val);
             return;
         }
         const uint32_t at = air_t(t);
@@ -1256,7 +1287,7 @@ private:
         for (uint32_t k = 0; k < n; ++k) {
             const int et = mt.k == MType::Struct ? structs_[static_cast<size_t>(mt.sid)].members[k].type : mt.elem;
             const uint32_t p = i_gep(ptr, at, {c_i32(0), c_i32(k)});
-            store_agg(p, et, i_extractval(val, k, air_t(et)));
+            store_agg(p, et, i_extractval(val, k, air_t(et)), bytes);
         }
     }
     uint32_t i_call(const std::string& name, uint32_t ret_air, const std::vector<uint32_t>& args) {
@@ -1408,10 +1439,16 @@ private:
         if (!is_num(a) || !is_num(b)) fail(l, "operands of type " + type_str(a) + " and " + type_str(b));
         // Integer promotion: short / ushort operands compute in int (C++; Metal's ushort vectors keep 16 bits, the
         // difference shows only where a 16-bit result would wrap, and these values are stored back as 16 bits).
-        auto promote = [](SK s) { return is_small_sk(s) ? SK::Int : s; };
-        const SK x = promote(sk(a)), y = promote(sk(b));
+        // Not vectors: uchar4 + uchar4 is a uchar4, and a scalar beside a vector takes the vector's element type.
+        const bool va = width(a) > 1, vb = width(b) > 1;
+        auto promote = [&](int t) { return is_small_sk(sk(t)) && width(t) == 1 ? SK::Int : sk(t); };
+        const SK x = promote(a), y = promote(b);
         SK r;
-        if (x == SK::Float || y == SK::Float) {
+        if (va != vb && is_int_sk(x) && is_int_sk(y)) {
+            r = va ? x : y;
+        } else if (va && vb && x == y) {
+            r = x;
+        } else if (x == SK::Float || y == SK::Float) {
             r = SK::Float;
         } else if (x == SK::Half || y == SK::Half) {
             r = SK::Half;
@@ -1426,6 +1463,7 @@ private:
         } else {
             r = SK::Int;
         }
+        if (r == SK::Bool && !keep_bool) r = SK::Int;
         const uint32_t wa = width(a), wb = width(b);
         if (wa != wb && wa != 1 && wb != 1) {
             fail(l, "operands of type " + type_str(a) + " and " + type_str(b) + " have different widths");
@@ -1471,9 +1509,9 @@ private:
         switch (x.k) {
             case LV::RV: return {x.v, x.t};
             case LV::Mem: {
-                if (x.swz.empty() && x.as != 0) return {load_agg(x.v, x.t), x.t};
+                if (x.swz.empty() && x.as != 0) return {load_agg(x.v, x.t, x.as != 3), x.t};
                 if (x.swz.empty()) return {i_load(x.v, x.t), x.t};
-                const RVal base = {i_load(x.v, x.base_t), x.base_t};
+                const RVal base = {x.as != 0 ? load_agg(x.v, x.base_t, x.as != 3) : i_load(x.v, x.base_t), x.base_t};
                 return swizzle_rv(base, x.swz);
             }
             case LV::ConstArr: {
@@ -1525,7 +1563,8 @@ private:
         if (x.as == 2) fail(l, "assignment to constant memory");
         val = convert(val, x.t, l);
         if (x.swz.empty()) {
-            i_store(x.v, val.v);
+            if (x.as == 1) store_agg(x.v, x.t, val.v, true);
+            else i_store(x.v, val.v);
             return;
         }
         std::set<uint8_t> seen;
@@ -1536,10 +1575,11 @@ private:
         bool full = x.swz.size() == n;
         for (size_t k = 0; k < x.swz.size() && full; ++k) full = x.swz[k] == k;
         if (full) {
-            i_store(x.v, val.v);
+            if (x.as == 1) store_agg(x.v, x.base_t, val.v, true);
+            else i_store(x.v, val.v);
             return;
         }
-        uint32_t base = i_load(x.v, x.base_t);
+        uint32_t base = x.as == 1 ? load_agg(x.v, x.base_t, true) : i_load(x.v, x.base_t);
         const uint32_t va = air_t(x.base_t);
         const uint32_t ea = a_scalar(sk(x.base_t));
         for (size_t k = 0; k < x.swz.size(); ++k) {
@@ -1549,7 +1589,8 @@ private:
             }
             base = i_insert(base, comp, x.swz[k], va);
         }
-        i_store(x.v, base);
+        if (x.as == 1) store_agg(x.v, x.base_t, base, true);
+        else i_store(x.v, base);
     }
 
     // Function-memory copy of a global constant array (indexed at run time).
@@ -1836,8 +1877,15 @@ private:
     RVal construct(int to, const std::vector<RVal>& args, SrcLoc l);
     RVal construct_matrix(int to, const std::vector<RVal>& args, SrcLoc l);
     RVal matrix_arith(const std::string& op, RVal a, RVal b, SrcLoc l);
-    RVal mat_col(RVal m, uint32_t c) { return {i_extractval(m.v, c, air_t(ty(m.t).elem)), ty(m.t).elem}; }
+    RVal mat_col(RVal m, uint32_t c) { return {agg_elem(m.v, c, air_t(ty(m.t).elem)), ty(m.t).elem}; }
     RVal mat_build(int t, const std::vector<RVal>& cols) {
+        if (std::all_of(cols.begin(), cols.end(), [&](const RVal& c) { return is_const(c.v); })) {
+            AirValue agg;
+            agg.kind = AirValue::Const;
+            agg.type_id = air_t(t);
+            for (const RVal& c : cols) agg.elems.push_back(c.v);
+            return {add_value(std::move(agg)), t};
+        }
         uint32_t v = c_undef(air_t(t));
         for (uint32_t c = 0; c < cols.size(); ++c) v = i_insertval(v, cols[c].v, c, air_t(t));
         return {v, t};
@@ -1856,6 +1904,7 @@ private:
     ExprP expand_packs(const Expr& call);
     uint32_t mem_flags(const Expr& e, const std::string& fn);
     LV wrapper_call(const LV& self, const std::string& method, const Expr& call);
+    int conversion_cost(int to, int at);
     const FunctionDecl* pick_helper(const std::string& n, const std::vector<RVal>& args, const TypeRef& named = {});
     bool deduce_template(const FunctionDecl& f, const std::vector<RVal>& args, std::map<std::string, int>& types,
                          std::map<std::string, int>& values, std::string& why, const TypeRef* named = nullptr);
@@ -1873,7 +1922,8 @@ private:
     int template_int(const std::string& s, SrcLoc l);
     uint32_t const_aggregate(int t, const Expr& e);
     void argument_buffer_meta(AirParamMeta& meta, const Param& p, int st);
-    void collect_globals();
+    void collect_globals(const SrcLoc* before = nullptr);
+    size_t next_global_ = 0;
     int const_int(const Expr& e, const char* what);
     void function_constant_decl(const Stmt& s, const Declarator& d, int base);
     void note_read(int global);
@@ -1951,6 +2001,7 @@ void Compiler::collect_structs() {
     }
     const size_t n_builtin = structs_.size();
     for (const auto& s : prog_.structs) {
+        collect_globals(&s.loc);  // the constants its array sizes may name
         if (!s.tmpl.empty()) {
             if (!struct_templates_.emplace(s.name, &s).second) fail(s.loc, "redefinition of struct " + s.name);
             continue;
@@ -1972,11 +2023,13 @@ void Compiler::collect_structs() {
         }
         const int sid = own_builtin ? known->second : static_cast<int>(structs_.size() - 1);
         struct_ids_[s.name] = sid;
+        structs_[static_cast<size_t>(sid)].open = true;
         for (const auto& mb : s.members) {
             const int t = member_type(mb);
             structs_[static_cast<size_t>(sid)].members.push_back({mb.name, t, &mb});
         }
         structs_[static_cast<size_t>(sid)].index_member = s.index_member;
+        structs_[static_cast<size_t>(sid)].open = false;
     }
 }
 
@@ -1987,11 +2040,7 @@ int Compiler::member_type(const StructMember& mb) {
     int t = -1;
     const std::string& n = mb.type.name;
     const bool ptr = mb.type.is_ptr && !mb.type.is_ref && (mb.type.addrspace == "constant" || mb.type.addrspace == "device");
-    int num = -1;
-    const bool known = n == "void" || struct_ids_.count(n) || struct_templates_.count(n) || type_alias_.count(n) ||
-                       n == "atomic_uint" || n == "atomic_int" || numeric_type_from_name(n, num) || matrix_type_from_name(n, num) ||
-                       (n.rfind("packed_", 0) == 0 && numeric_type_from_name(n.substr(7), num) && width(num) != 3);
-    if (ptr && !known) {
+    if (ptr && n.rfind("rasterization_rate_map", 0) == 0) {
         // A pointer to a type that is not known here (HLSLcc's Mtl_VrrData::vrrData: `constant
         // rasterization_rate_map_decoder*`): its 8 bytes keep the layout of the struct; it reads as a uint2 (the pointer
         // is never dereferenced).
@@ -2007,6 +2056,7 @@ int Compiler::member_type(const StructMember& mb) {
     if (mt.k == MType::Void || mt.k == MType::BufRef || (mt.k == MType::BufPtr && mt.as == 3)) {
         fail(mb.loc, "struct member of type " + type_str(t) + " is not supported");
     }
+    if (mt.k == MType::Struct && structs_[static_cast<size_t>(mt.sid)].open) fail(mb.loc, "struct member of the incomplete type " + type_str(t));
     if (mb.is_array) {
         if (!mb.array_size) fail(mb.loc, "struct member array without a size");
         const int k = const_int(*mb.array_size, "array size");
@@ -2082,6 +2132,11 @@ int Compiler::instantiate_struct(const StructDecl& d, const TypeRef& r) {
     }
     name += ">";
     if (auto it = struct_ids_.find(name); it != struct_ids_.end()) return t_struct(it->second);
+    // Known from here on: a member may point to the struct itself.
+    const int sid = static_cast<int>(structs_.size());
+    struct_ids_[name] = sid;
+    structs_.emplace_back().name = name;
+    structs_.back().open = true;
     const auto saved_types = std::exchange(type_alias_, types);
     const auto saved_values = std::exchange(value_alias_, values);
     scopes_.emplace_back();  // the integer parameters, for array sizes
@@ -2099,8 +2154,8 @@ int Compiler::instantiate_struct(const StructDecl& d, const TypeRef& r) {
     scopes_.pop_back();
     type_alias_ = saved_types;
     value_alias_ = saved_values;
-    structs_.push_back(std::move(si));
-    return t_struct(struct_ids_[name] = static_cast<int>(structs_.size() - 1));
+    structs_[static_cast<size_t>(sid)] = std::move(si);
+    return t_struct(sid);
 }
 
 // Whether `{ kids }` for the struct `si` leaves out the braces of its only member, an array (C++ brace elision:
@@ -2147,9 +2202,13 @@ uint32_t Compiler::const_aggregate(int t, const Expr& e) {
     return add_value(std::move(agg));
 }
 
-void Compiler::collect_globals() {
+void Compiler::collect_globals(const SrcLoc* before) {
     scopes_.emplace_back();  // file scope while evaluating initializers
-    for (const auto& g : prog_.globals) decl(*g, true);
+    for (; next_global_ < prog_.globals.size(); ++next_global_) {
+        const Stmt& g = *prog_.globals[next_global_];
+        if (before && std::tie(g.loc.line, g.loc.col) > std::tie(before->line, before->col)) break;
+        decl(g, true);
+    }
     scopes_.pop_back();
 }
 
@@ -2193,7 +2252,7 @@ LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLo
                 // words and writes `reinterpret_cast<device atomic_int *>(&buf[i].value[k])` for InterlockedAdd on an int.
                 r.t = to;
             } else if (to != from) {
-                if (is_num(to) && is_num(r.t) && width(r.t) == 1 && width(to) > 1 && sk(to) == sk(r.t)) {
+                if (is_num(to) && is_num(r.t) && width(r.t) == 1 && width(to) > 1 && sk(to) == sk(r.t) && (packed || width(to) != 3)) {
                     r.view_t = to;
                 } else if (pt.as != 3 && (is_num(to) ? sk(to) != SK::Bool : ty(to).k == MType::Struct || is_mat(to))) {
                     r.t = packed ? t_scalar(sk(to)) : to;
@@ -2267,7 +2326,7 @@ LV Compiler::pointer_operand(const Expr& x, uint32_t as, SrcLoc l) {
     fail(l, "not a pointer: " + type_str(p.t));
 }
 
-static bool changed_in_branch(const Stmt& s, const std::string& name, bool inside);
+static bool changed_in_branch(const Stmt& s, const std::string& name, bool inside, bool steps = false);
 
 void Compiler::decl(const Stmt& s, bool global) {
     if (s.type.name == "rasterization_rate_map_decoder" && !global && !s.type.is_ptr && !s.type.is_ref) {
@@ -2380,6 +2439,9 @@ void Compiler::decl(const Stmt& s, bool global) {
                 declare(d.loc, d.name, sym);
                 continue;
             }
+            if (fn_body_ && changed_in_branch(*fn_body_, d.name, false, true)) {
+                fail(d.loc, "pointer '" + d.name + "' is stepped in a branch or a loop: not supported in this address space");
+            }
             sym.k = Sym::BufPtr;
             sym.t = pt.elem;
             sym.decl_t = pt.elem;
@@ -2468,7 +2530,7 @@ void Compiler::decl(const Stmt& s, bool global) {
             gc.t = t;
             const bool saved = const_only_;
             const_only_ = true;
-            if (ty(t).k == MType::Struct || (ty(t).k == MType::Array && !is_num(ty(t).elem))) {
+            if (is_mat(t) || ty(t).k == MType::Struct || (ty(t).k == MType::Array && !is_num(ty(t).elem))) {
                 gc.value = const_aggregate(t, *d.init);
             } else if (ty(t).k == MType::Array) {
                 if (d.init->kind != Expr::InitList) fail(d.init->loc, "array constant needs { ... }");
@@ -2704,7 +2766,7 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
         if (!is_num(a.t) || !is_num(b.t) || (!is_int_sk(sk(a.t)) && sk(a.t) != SK::Bool)) {
             fail(l, "operator " + op + " on " + type_str(a.t));
         }
-        if (sk(a.t) == SK::Bool || is_small_sk(sk(a.t))) a = convert(a, t_vec(SK::Int, width(a.t)), l);
+        if (sk(a.t) == SK::Bool || (is_small_sk(sk(a.t)) && width(a.t) == 1)) a = convert(a, t_vec(SK::Int, width(a.t)), l);
         const int t = t_vec(sk(a.t), std::max(width(a.t), width(b.t)));
         a = convert(a, t, l);
         b = convert(b, t, l);
@@ -2744,9 +2806,9 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
     } else if (op == "*") {
         opk = 2;
     } else if (op == "/") {
-        opk = s == SK::UInt || s == SK::ULong ? 3u : 4u;  // udiv / sdiv (fdiv for floats)
+        opk = is_int_sk(s) && !is_signed_sk(s) ? 3u : 4u;  // udiv / sdiv (fdiv for floats)
     } else if (op == "%") {
-        opk = s == SK::UInt || s == SK::ULong ? 5u : 6u;  // urem / srem (frem for floats)
+        opk = is_int_sk(s) && !is_signed_sk(s) ? 5u : 6u;  // urem / srem (frem for floats)
     } else if (bitwise) {
         if (is_float_sk(s)) fail(l, "operator " + op + " on " + type_str(t));
         opk = op == "&" ? 10u : op == "|" ? 11u : 12u;
@@ -3261,6 +3323,50 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         const RVal byzx = swizzle_rv(a[1], {1, 2, 0}), bzxy = swizzle_rv(a[1], {2, 0, 1});
         return arith("-", arith("*", ayzx, bzxy, l), arith("*", azxy, byzx, l), l);
     }
+    if (name == "transpose") {
+        need(1);
+        const RVal m = arg(0);
+        if (!is_mat(m.t)) fail(l, "transpose of " + type_str(m.t));
+        const uint32_t cols = ty(m.t).n, rows = width(ty(m.t).elem);
+        const SK s = sk(ty(m.t).elem);
+        std::vector<RVal> from, to;
+        for (uint32_t c = 0; c < cols; ++c) from.push_back(mat_col(m, c));
+        for (uint32_t r = 0; r < rows; ++r) {
+            std::vector<RVal> lanes;
+            for (const RVal& c : from) lanes.push_back(swizzle_rv(c, {static_cast<uint8_t>(r)}));
+            to.push_back(construct(t_vec(s, cols), lanes, l));
+        }
+        return mat_build(t_mat(s, rows, cols), to);
+    }
+    if (name == "determinant") {
+        need(1);
+        const RVal m = arg(0);
+        if (!is_mat(m.t) || ty(m.t).n != width(ty(m.t).elem)) fail(l, "determinant of " + type_str(m.t));
+        const uint32_t n = ty(m.t).n;
+        std::vector<RVal> cols;
+        for (uint32_t c = 0; c < n; ++c) cols.push_back(mat_col(m, c));
+        const auto at = [&](uint32_t c, uint32_t r) { return swizzle_rv(cols[c], {static_cast<uint8_t>(r)}); };
+        // Of columns a and b in rows r and q.
+        const auto two = [&](uint32_t a, uint32_t b, uint32_t r, uint32_t q) {
+            return arith("-", arith("*", at(a, r), at(b, q), l), arith("*", at(b, r), at(a, q), l), l);
+        };
+        if (n == 2) return two(0, 1, 0, 1);
+        // Of three columns from c0 on, without the row `skip`.
+        const auto three = [&](uint32_t c0, uint32_t skip) {
+            uint32_t r[4] = {}, k = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (i != skip) r[k++] = i;
+            }
+            const RVal x = arith("*", at(c0, r[0]), two(c0 + 1, c0 + 2, r[1], r[2]), l);
+            const RVal y = arith("*", at(c0, r[1]), two(c0 + 1, c0 + 2, r[0], r[2]), l);
+            const RVal z = arith("*", at(c0, r[2]), two(c0 + 1, c0 + 2, r[0], r[1]), l);
+            return arith("+", arith("-", x, y, l), z, l);
+        };
+        if (n == 3) return three(0, 3);
+        RVal d = arith("*", at(0, 0), three(1, 0), l);
+        for (uint32_t r = 1; r < 4; ++r) d = arith(r & 1 ? "-" : "+", d, arith("*", at(0, r), three(1, r), l), l);
+        return d;
+    }
     if (name == "reflect") {
         std::vector<RVal> a;
         const int t = float_args(2, a);
@@ -3759,7 +3865,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             av.insert(av.end(), {grad_x.v, grad_y.v, c_f32(0.0), c_bool(has_offset), off, c_i32(0)});
             return result(i_call(fn + "_grad." + elem_sfx, air_t(ret4), av));
         }
-        const bool is_level = lod == Lod::Level;
+        const bool is_level = lod == Lod::Level || (lod == Lod::Implicit && stage_ != ShaderStage::Fragment);  // no derivatives: level 0
         const uint32_t val = lod == Lod::Implicit ? c_f32(0.0) : lod_v.v;
         if (cube) {
             // (tex, smp, float3, [uint layer,] i1 is_level, float, float min_lod, i32)
@@ -3767,9 +3873,6 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         } else {
             // (tex, smp, coord, [layer,] i1, offset, i1 is_level, float, float min_lod, i32)
             av.insert(av.end(), {c_bool(has_offset), off, c_bool(is_level), val, c_f32(0.0), c_i32(0)});
-        }
-        if (stage_ != ShaderStage::Fragment && lod == Lod::Implicit) {
-            fail(l, "sample() without level() outside a fragment function");
         }
         return result(i_call(fn + "." + elem_sfx, air_t(ret4), av));
     }
@@ -4005,9 +4108,21 @@ bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& a
 // The helper a call names. Several helpers may share the name (HLSLcc writes a scalar function next to a template
 // over vec<T, N>): the one whose parameters take the argument types exactly wins, else the first template that
 // deduces, else the first with that many parameters (its conversions apply, as before overloads were looked at).
+// 0: the argument as it is, more: a worse conversion, -1: none. Of a buffer argument `at` is what it points to.
+int Compiler::conversion_cost(int to, int at) {
+    if (ty(to).k == MType::BufRef || ty(to).k == MType::BufPtr) to = ty(to).elem;
+    if (to == at) return 0;
+    if (at < 0 || !is_num(to) || !is_num(at) || (width(to) != width(at) && width(at) != 1)) return -1;
+    const SK a = sk(at), b = sk(to);
+    const bool promoted = ((is_small_sk(a) || a == SK::Bool) && b == SK::Int) || (a == SK::Half && b == SK::Float);
+    return (a == b ? 0 : promoted ? 1 : is_float_sk(a) == is_float_sk(b) ? 2 : 3) + (width(to) != width(at) ? 100 : 0);
+}
+
 const FunctionDecl* Compiler::pick_helper(const std::string& n, const std::vector<RVal>& args, const TypeRef& named) {
     const FunctionDecl* first = nullptr;
     const FunctionDecl* templ = nullptr;
+    const FunctionDecl* close = nullptr;  // the cheapest conversions
+    int close_cost = INT32_MAX;
     const FunctionDecl* best = nullptr;  // the most specialized template that takes the types exactly
     int best_rank = -1;
     for (const auto& f : prog_.functions) {
@@ -4045,18 +4160,18 @@ const FunctionDecl* Compiler::pick_helper(const std::string& n, const std::vecto
             if (!templ) templ = &f;
             continue;
         }
-        bool exact = true;
-        for (size_t i = 0; i < args.size() && exact; ++i) {
-            const TypeRef pt = referenced_type(f.params[i].type);
-            if (pt.is_ref || pt.is_ptr) {
-                exact = false;
-                break;
-            }
-            exact = resolve_type(pt) == args[i].t;
+        int cost = 0;
+        for (size_t i = 0; i < args.size() && cost >= 0; ++i) {
+            const int c = conversion_cost(resolve_type(referenced_type(f.params[i].type)), args[i].t);
+            cost = c < 0 ? -1 : cost + c;
         }
-        if (exact) return &f;
+        if (cost == 0) return &f;
+        if (cost > 0 && cost < close_cost) {
+            close = &f;
+            close_cost = cost;
+        }
     }
-    return best ? best : templ ? templ : first;
+    return best ? best : templ ? templ : close ? close : first;
 }
 
 LV Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vector<RVal>& args,
@@ -4331,37 +4446,50 @@ ExprP Compiler::expand_packs(const Expr& call) {
 
 // `name` is assigned, ++ or -- where it does not run every time or runs more than once: in a branch, a loop, the right
 // side of && || and in ?:.
-static bool changed_in_branch(const Expr& e, const std::string& name, bool inside) {
-    if (inside && (e.kind == Expr::Assign || e.kind == Expr::Postfix || (e.kind == Expr::Unary && (e.name == "++" || e.name == "--"))) &&
+static bool changed_in_branch(const Expr& e, const std::string& name, bool inside, bool steps) {
+    if (inside && ((e.kind == Expr::Assign && !(steps && e.name == "=")) || e.kind == Expr::Postfix || (e.kind == Expr::Unary && (e.name == "++" || e.name == "--"))) &&
         e.kids[0]->kind == Expr::Ident && e.kids[0]->name == name) {
         return true;
     }
     const bool branches = e.kind == Expr::Ternary || (e.kind == Expr::Binary && (e.name == "&&" || e.name == "||"));
     for (size_t i = 0; i < e.kids.size(); ++i) {
-        if (changed_in_branch(*e.kids[i], name, inside || (branches && i > 0))) return true;
+        if (changed_in_branch(*e.kids[i], name, inside || (branches && i > 0), steps)) return true;
     }
     return false;
 }
-static bool changed_in_branch(const Stmt& s, const std::string& name, bool inside) {
+static bool changed_in_branch(const Stmt& s, const std::string& name, bool inside, bool steps) {
     const bool loop = s.kind == Stmt::While || s.kind == Stmt::DoWhile || s.kind == Stmt::For;
     const bool nested = inside || loop || s.kind == Stmt::If || s.kind == Stmt::Switch;
-    if (s.cond && changed_in_branch(*s.cond, name, inside || loop)) return true;
-    if (s.expr && changed_in_branch(*s.expr, name, inside || loop)) return true;
-    if (s.init && changed_in_branch(*s.init, name, inside)) return true;
+    if (s.cond && changed_in_branch(*s.cond, name, inside || loop, steps)) return true;
+    if (s.expr && changed_in_branch(*s.expr, name, inside || loop, steps)) return true;
+    if (s.init && changed_in_branch(*s.init, name, inside, steps)) return true;
     for (const auto& d : s.decls) {
-        if (d.init && changed_in_branch(*d.init, name, inside)) return true;
+        if (d.init && changed_in_branch(*d.init, name, inside, steps)) return true;
     }
-    return std::any_of(s.body.begin(), s.body.end(), [&](const StmtP& b) { return changed_in_branch(*b, name, nested); });
+    return std::any_of(s.body.begin(), s.body.end(), [&](const StmtP& b) { return changed_in_branch(*b, name, nested, steps); });
 }
 
 // The expression writes something, or reads through a pointer, which may be null or no address at all when the
 // condition it stands behind is false: && || ?: evaluate it only when C++ does.
-static bool must_be_guarded(const Expr& e) {
+// A helper that is given something it may write through a reference or a pointer counts as writing it.
+static bool must_be_guarded(const Expr& e, const Program& prog) {
     if (e.kind == Expr::Assign || e.kind == Expr::Postfix) return true;
     if (e.kind == Expr::Unary && (e.name == "*" || e.name == "++" || e.name == "--")) return true;
     if (e.kind == Expr::Index && e.kids[0]->kind == Expr::Cast && e.kids[0]->cast_type.is_ptr) return true;
     if (e.kind == Expr::Call && (e.kids[0]->kind == Expr::Ident || e.kids[0]->kind == Expr::Member) && e.kids[0]->name.rfind("atomic_", 0) == 0) return true;
-    return std::any_of(e.kids.begin(), e.kids.end(), [](const ExprP& k) { return must_be_guarded(*k); });
+    if (e.kind == Expr::Call && e.kids[0]->kind == Expr::Member && e.kids[0]->name == "write") return true;
+    if (e.kind == Expr::Call && e.kids[0]->kind == Expr::Ident) {
+        const std::string& n = e.kids[0]->name;
+        if (n == "modf" || n == "frexp" || n == "sincos") return true;
+        for (const FunctionDecl& f : prog.functions) {
+            if (f.name != n || !f.qualifier.empty()) continue;
+            for (const Param& p : f.params) {
+                const bool resource = p.type.name == "sampler" || p.type.name.rfind("texture", 0) == 0 || p.type.name.rfind("depth", 0) == 0;
+                if ((p.type.is_ref || p.type.is_ptr) && !p.type.is_const && p.type.addrspace != "constant" && !resource) return true;
+            }
+        }
+    }
+    return std::any_of(e.kids.begin(), e.kids.end(), [&](const ExprP& k) { return must_be_guarded(*k, prog); });
 }
 
 LV Compiler::eval_place(const Expr& e) {
@@ -4618,7 +4746,7 @@ LV Compiler::eval_place(const Expr& e) {
             }
             RVal a = rv(*e.kids[0]);
             if (!is_num(a.t)) fail(e.loc, "operator " + op + " on " + type_str(a.t));
-            if (is_small_sk(sk(a.t)) && (op == "-" || op == "~" || op == "+")) {
+            if (is_small_sk(sk(a.t)) && width(a.t) == 1 && (op == "-" || op == "~" || op == "+")) {
                 a = convert(a, t_vec(SK::Int, width(a.t)), e.loc);  // integer promotion
             }
             if (op == "+") return lv_of(a);
@@ -4707,7 +4835,7 @@ LV Compiler::eval_place(const Expr& e) {
                     if (is_ptr_t(y.t) || (is_num(y.t) && width(y.t) == 1)) return lv_of(to_scalar_bool(y, e.loc));
                     return lv_of(to_bool(y, e.loc));
                 }
-                if (!const_only_ && must_be_guarded(*e.kids[1])) {
+                if (!const_only_ && must_be_guarded(*e.kids[1], prog_)) {
                     const uint32_t slot = alloca_of(x.t);
                     i_store(slot, x.v);
                     const uint32_t rhs = new_block(), merge = new_block();
@@ -4796,7 +4924,7 @@ LV Compiler::eval_place(const Expr& e) {
                 if (x.as != 0) {
                     // Device / threadgroup memory (a hull kernel's control-point and factor buffers, its patch in
                     // threadgroup memory): member by member.
-                    store_agg(x.v, x.t, v.v);
+                    store_agg(x.v, x.t, v.v, x.as != 3);
                 } else {
                     i_store(x.v, v.v);
                 }
@@ -4811,7 +4939,7 @@ LV Compiler::eval_place(const Expr& e) {
         case Expr::Ternary: {
             const RVal c0 = rv(*e.kids[0]);
             if (!const_only_ && (is_ptr_t(c0.t) || (is_num(c0.t) && width(c0.t) == 1)) &&
-                (must_be_guarded(*e.kids[1]) || must_be_guarded(*e.kids[2]))) {
+                (must_be_guarded(*e.kids[1], prog_) || must_be_guarded(*e.kids[2], prog_))) {
                 // Each side in a block of its own, its value kept in memory; the one that did not run is not chosen.
                 const RVal c = to_scalar_bool(c0, e.loc);
                 const uint32_t blocks[2] = {new_block(), new_block()};
@@ -5353,7 +5481,8 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                     om.semantic = "air.vertex_output";
                     om.user_name = varying_link_name(a.args[0]->name);
                 } else if ((a.name == "flat" || a.name == "center_perspective" || a.name == "center_no_perspective" ||
-                            a.name == "centroid_perspective" || a.name == "sample_perspective") &&
+                            a.name == "centroid_perspective" || a.name == "sample_perspective" ||
+                            a.name == "centroid_no_perspective" || a.name == "sample_no_perspective") &&
                            stage == ShaderStage::Vertex) {
                     // Interpolation is the fragment input's (the lowering reads it there).
                 } else if (a.name == "point_size" && stage == ShaderStage::Vertex) {
@@ -5401,6 +5530,11 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             none.semantic = "air.no_output";
             m_.output_meta.push_back(none);
         }
+    } else if (stage == ShaderStage::Vertex && is_num(ret_t_) && width(ret_t_) == 4 && sk(ret_t_) == SK::Float) {
+        AirOutputMeta om;  // `vertex float4 f(...)`: the position
+        om.type_name = type_str(ret_t_);
+        om.semantic = "air.position";
+        m_.output_meta.push_back(om);
     } else if (stage == ShaderStage::Fragment && is_num(ret_t_)) {
         // `fragment half4 f(...)`: the value is color(0).
         AirOutputMeta om;
@@ -5551,6 +5685,7 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                 }
                 if (!is_num(mtid)) fail(mb.loc, "stage_in member of type " + type_str(mtid) + " is not supported");
                 PendingParam mq;
+                bool unread = false;
                 mq.air = air_t(mtid);
                 mq.meta.type_name = type_str(mtid);
                 for (const Attr& a : mb.attrs) {
@@ -5589,19 +5724,21 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                     } else if (a.name == "sample_no_perspective") {
                         mq.meta.interp_sample = true;
                         mq.meta.interp_no_perspective = true;
-                    } else if (a.name == "center_perspective") {
+                    } else if (a.name == "center_perspective" || a.name == "invariant") {
+                    } else if (a.name == "point_size" && stage == ShaderStage::Fragment) {
+                        unread = true;  // of the struct the vertex function returns
                     } else {
                         fail(a.loc, "stage_in attribute [[" + a.name + "]] is not supported here");
                     }
                 }
-                if (mq.meta.semantic.empty() && stage == ShaderStage::Fragment) {
+                if (!unread && mq.meta.semantic.empty() && stage == ShaderStage::Fragment) {
                     // Unattributed fragment input: the varying of the vertex output member of the same name.
                     mq.meta.semantic = "air.fragment_input";
                     mq.meta.user_name = varying_link_name(mb.name);
                 }
-                if (mq.meta.semantic.empty()) fail(mb.loc, "stage_in member '" + mb.name + "' has no [[attribute]] / [[user]]");
-                ps.param_idx.push_back(pp.size());
-                pp.push_back(mq);
+                if (!unread && mq.meta.semantic.empty()) fail(mb.loc, "stage_in member '" + mb.name + "' has no [[attribute]] / [[user]]");
+                ps.param_idx.push_back(unread ? SIZE_MAX : pp.size());
+                if (!unread) pp.push_back(mq);
             }
             psyms.push_back(std::move(ps));
             continue;
@@ -5703,11 +5840,24 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
     cur_ = new_block();
     place(cur_);
     scopes_.emplace_back();
+    if (!f.body) fail(f.loc, "entry function without a body");
     for (auto& ps : psyms) {
         Sym s = ps.sym;
         if (s.k == Sym::StageIn) {
-            for (size_t i : ps.param_idx) s.members.push_back(param_vals[i]);
+            for (size_t i : ps.param_idx) {
+                s.members.push_back(i != SIZE_MAX ? param_vals[i] : c_null(air_t(structs_[static_cast<size_t>(ty(s.t).sid)].members[s.members.size()].type)));
+            }
             s.v = static_cast<uint32_t>(&ps - psyms.data());  // StageIn id
+            if (m_.patch_type == 0 && stmt_may_write(*f.body, ps.name)) {  // a by-value parameter: a variable of its own
+                uint32_t agg = c_null(air_t(s.t));
+                for (size_t i = 0; i < s.members.size(); ++i) agg = i_insertval(agg, s.members[i], static_cast<uint32_t>(i), air_t(s.t));
+                Sym var;
+                var.k = Sym::Var;
+                var.t = s.t;
+                var.v = alloca_of(s.t);
+                i_store(var.v, agg);
+                s = std::move(var);
+            }
         } else if (ps.absent) {
             s.v = alloca_of(s.t);
             prologue_store(s.v, make_vec_const(s.t, std::vector<uint32_t>(width(s.t), make_scalar_const(sk(s.t), CNum{}))));

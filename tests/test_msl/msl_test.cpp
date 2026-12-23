@@ -1487,6 +1487,40 @@ fragment float4 shade(Varyings in [[stage_in]],
     EXPECT_FALSE(err.empty());
 }
 
+TEST(MslReflection, ArgumentBufferOfASourceFunction) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Material {
+    texture2d<float> maps [[id(0)]][2];
+    sampler smp [[id(2)]];
+    device float4* rows [[id(3)]];
+    float scale [[id(4)]];
+};
+kernel void k(constant Material& m [[buffer(1)]], device float4* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = m.maps[1].sample(m.smp, float2(0.5), level(0)) * m.rows[i] * m.scale;
+}
+)";
+    MetallibFunction fn;
+    make_msl_function(src, MslOptions{}, {"k", ShaderStage::Compute}, fn);
+    std::vector<air::AirParamMeta> ps;
+    std::string err;
+    ASSERT_TRUE(msl_function_params(fn, ps, err)) << err;
+    ASSERT_EQ(ps.size(), 2u);
+    EXPECT_EQ(ps[0].semantic, "air.indirect_buffer");
+    EXPECT_EQ(ps[1].semantic, "air.buffer");
+    ASSERT_EQ(ps[0].struct_members.size(), 4u);
+    struct Want { const char *name, *kind, *type; uint32_t id, count; };
+    const Want want[] = {{"maps", "air.texture", "texture2d<float, sample>", 0, 2}, {"smp", "air.sampler", "sampler", 2, 0},
+                         {"rows", "air.buffer", "float4*", 3, 0}, {"scale", "air.indirect_constant", "float", 4, 0}};
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& m = ps[0].struct_members[i];
+        EXPECT_EQ(m.name, want[i].name);
+        EXPECT_EQ(m.kind, want[i].kind) << m.name;
+        EXPECT_EQ(m.type, want[i].type) << m.name;
+        EXPECT_EQ(m.id, want[i].id) << m.name;
+        EXPECT_EQ(m.count, want[i].count) << m.name;
+    }
+}
+
 TEST(MslEntryPoints, ListsAll) {
     std::vector<MslEntryPoint> eps;
     std::string err;
