@@ -158,6 +158,7 @@
     <string name="switch_join_passes">Teste de velocidade: quando um jogo continua desenhando na mesma imagem em uma nova etapa, o chip gráfico segue na mesma passagem em vez de gravar a imagem na memória e lê-la de volta. Path of Exile 2 faz isso umas dez vezes por quadro. Compare o FPS no mesmo lugar com ele e sem ele e observe as bordas de fumaça, neblina e água.</string>
     <string name="switch_pass_overlap">Teste de velocidade para Mali da Arm: o chip gráfico processa as formas de uma passagem enquanto ainda preenche os pixels da anterior, onde nada do que elas precisam pode vir dela. Compare o FPS no mesmo lugar com ele e sem ele e veja se há formas piscando ou faltando. Não tem efeito em outros chips gráficos.</string>
     <string name="switch_row_loads">Teste de velocidade. Os shaders leem as matrizes de ossos e os dados de instâncias em linhas inteiras, não número por número. Compare o FPS no mesmo lugar com ele e sem ele. A primeira inicialização com ele cria os shaders de novo.</string>
+    <string name="switch_mali_const_hoist">Teste de velocidade para Mali com o driver do próprio celular. Os shaders leem suas constantes onde são usadas, não todas no início; com o PanVK é sempre assim. Compare o FPS no mesmo lugar com ele e sem ele. A primeira inicialização com ele cria os shaders de novo.</string>
     <string name="blue">Azul</string>
     <string name="bottom_menu">Menu inferior</string>
     <string name="bottom_menu_note">O fixo ocupa toda a borda da tela. Com o celular deitado, o menu fica à esquerda.</string>

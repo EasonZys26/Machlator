@@ -38,6 +38,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ROW_LOADS", "1", str(R.string.switch_row_loads)),
             RuntimeSwitch("MACHLATOR_JOIN_PASSES", "1", str(R.string.switch_join_passes)),
             RuntimeSwitch("MACHLATOR_PASS_OVERLAP", "1", str(R.string.switch_pass_overlap)),
+            RuntimeSwitch("MACHLATOR_MALI_CONST_HOIST", "0", str(R.string.switch_mali_const_hoist)),
             RuntimeSwitch("MACHLATOR_HOST_PROLOGUE", "0", str(R.string.switch_host_prologue), onByDefault = true),
             RuntimeSwitch("MACHLATOR_SG_FENCE_DROP", "1", str(R.string.switch_sg_fence_drop)))
             .plus(if (!GameProfiles.isCyberpunk(setup.game.bundleId)) emptyList() else listOf(
