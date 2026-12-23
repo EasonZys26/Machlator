@@ -2506,16 +2506,13 @@ void AirLowering::emit_tb_write_fn() {
 
 // The bindless tables of texture buffers the shader needs: uniform texel buffers for its reads, storage ones for its
 // writes and for reads of a texture it writes too.
-void AirLowering::declare_texture_buffers() {
+void AirLowering::declare_texture_buffers(const std::vector<const AirInst*>& image_calls) {
     if (!texel_buffer_views()) return;
     bool atomics[2] = {false, false};  // on float, on integer texture buffers
-    auto name_of = [&](const AirInst& ins) -> const std::string* {
-        if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size() || ins.args.empty()) return nullptr;
-        return &mod.values[ins.callee_val_idx].name;
-    };
-    for (const auto& ins : mod.insts) {
-        const std::string* n = name_of(ins);
-        if (!n) continue;
+    for (const AirInst* call : image_calls) {
+        const AirInst& ins = *call;
+        if (ins.args.empty()) continue;
+        const std::string* n = &mod.values[ins.callee_val_idx].name;
         const bool atomic = n->rfind("air.atomic_", 0) == 0 && n->find("_explicit_texture_buffer_1d") != std::string::npos;
         if (atomic || n->rfind("air.write_texture_buffer_1d", 0) == 0) tb_written.insert(ins.args[0]);
         if (atomic) atomics[n->find(".u.") != std::string::npos || n->find(".s.") != std::string::npos ? 1 : 0] = true;
@@ -2527,9 +2524,10 @@ void AirLowering::declare_texture_buffers() {
     const bool storage[3] = {texel_buffer_writes() && !atomics[0], texel_buffer_writes() && !atomics[1],
                              texel_buffer_writes() && !atomics[1]};
     bool want[3] = {false, false, false}, want_s[3] = {false, false, false}, rw_reads = false;
-    for (const auto& ins : mod.insts) {
-        const std::string* n = name_of(ins);
-        if (!n) continue;
+    for (const AirInst* call : image_calls) {
+        const AirInst& ins = *call;
+        if (ins.args.empty()) continue;
+        const std::string* n = &mod.values[ins.callee_val_idx].name;
         const uint32_t k = n->find(".u.") != std::string::npos ? 1 : n->find(".s.") != std::string::npos ? 2 : 0;
         if (n->rfind("air.read_texture_buffer_1d", 0) == 0) {
             const bool rw = is_rw_texbuf_read(ins);
@@ -2584,8 +2582,24 @@ void AirLowering::declare_texture_buffers() {
 
 // Storage images, 3D / cube / depth-compare textures and integer views, declared for the texture functions the shader calls.
 void AirLowering::declare_images() {
-    for (const auto& ins : mod.insts) {
-        if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size() || ins.args.empty()) continue;
+    // The calls of texture functions: all the passes below ask about. Most calls of a shader are arithmetic, and it calls
+    // a few functions many times, so each function's name is looked at once to leave the others out.
+    std::vector<const AirInst*> image_calls;
+    {
+        std::vector<uint8_t> image_fn(mod.values.size(), 0);  // 0 = not looked at yet, 1 = no, 2 = yes
+        for (const auto& ins : mod.insts) {
+            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+            uint8_t& yes = image_fn[ins.callee_val_idx];
+            if (yes == 0) {
+                const std::string& n = mod.values[ins.callee_val_idx].name;
+                yes = n.find("_texture") != std::string::npos || n.find("_depth_") != std::string::npos ? 2 : 1;
+            }
+            if (yes == 2) image_calls.push_back(&ins);
+        }
+    }
+    for (const AirInst* call : image_calls) {
+        const AirInst& ins = *call;
+        if (ins.args.empty()) continue;
         const std::string& n = mod.values[ins.callee_val_idx].name;
         if (n.rfind("air.fence_texture", 0) == 0) {
             has_tex_fence = true;
@@ -2601,8 +2615,8 @@ void AirLowering::declare_images() {
         bool want_f = false, want_u = false, want_s = false;
         bool want3_f = false, want3_u = false, want3_s = false;
         bool want_w = false, want_r = false, want_atom = false, want_atom3 = false, want_atom64 = false;
-        for (const auto& ins : mod.insts) {
-            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+        for (const AirInst* call : image_calls) {
+            const AirInst& ins = *call;
             const std::string& n = mod.values[ins.callee_val_idx].name;
             const bool is_uint = n.find(".u.") != std::string::npos;
             const bool is_sint = n.find(".s.") != std::string::npos;
@@ -2690,11 +2704,11 @@ void AirLowering::declare_images() {
         if (want_u) declare_storage(t_u32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_u, var_simg_u);
         if (want_s) declare_storage(t_i32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_s, var_simg_s);
     }
-    declare_texture_buffers();
+    declare_texture_buffers(image_calls);
     {
         bool want_3d = false, want_cube = false;
-        for (const auto& ins : mod.insts) {
-            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+        for (const AirInst* call : image_calls) {
+            const AirInst& ins = *call;
             const std::string& n = mod.values[ins.callee_val_idx].name;
             if (n.rfind("air.sample_texture_3d", 0) == 0 ||
                 (n.rfind("air.read_texture_3d", 0) == 0 && !is_rw_tex_read_3d(ins, n)) ||
@@ -2735,8 +2749,8 @@ void AirLowering::declare_images() {
     }
     {
         bool want_cmp = false, want_cmp_cube = false;
-        for (const auto& ins : mod.insts) {
-            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+        for (const AirInst* call : image_calls) {
+            const AirInst& ins = *call;
             const std::string& n = mod.values[ins.callee_val_idx].name;
             if (n.rfind("air.sample_compare_depth_2d", 0) == 0 || n.rfind("air.gather_compare_depth_2d", 0) == 0) {
                 want_cmp = true;
@@ -2778,8 +2792,8 @@ void AirLowering::declare_images() {
     {
         bool want_u = false, want_s = false;
         bool want3_i[2] = {false, false}, want_cube_i[2] = {false, false};  // [0] uint, [1] int
-        for (const auto& ins : mod.insts) {
-            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+        for (const AirInst* call : image_calls) {
+            const AirInst& ins = *call;
             const std::string& n = mod.values[ins.callee_val_idx].name;
             const bool is_u = n.find(".u.") != std::string::npos, is_s = n.find(".s.") != std::string::npos;
             if (!is_u && !is_s) continue;

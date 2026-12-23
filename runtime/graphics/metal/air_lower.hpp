@@ -605,7 +605,7 @@ private:
         tb_view_write_fn_t{};
     std::unordered_set<uint32_t> tb_written{};  // texture values the shader writes or updates as texture buffers
     bool is_rw_texbuf_read(const AirInst& ins);
-    void declare_texture_buffers();
+    void declare_texture_buffers(const std::vector<const AirInst*>& image_calls);
     void emit_tb_view_read_fn(bool storage, uint32_t k);
     void emit_tb_view_write_fn(uint32_t k);
 

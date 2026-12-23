@@ -110,7 +110,7 @@ struct ShaderTranslateInfo {
     // read / stored (maybe_relax_precision). Such a module cannot be rebuilt from the entry alone.
     bool post_processed = false;
     bool cache_hit = false;  // translate_linked_vertex_to_spirv: read from the disk cache, not translated
-    uint64_t spirv_hash = 0; // FNV-1a of the words in the cache entry; 0 = there is none
+    uint64_t spirv_hash = 0; // hash of the words in the cache entry (words_hash); 0 = there is none
     uint64_t words_key = 0;  // whose entry that is (cache_path): this function's key, or that of one with the same words
 };
 

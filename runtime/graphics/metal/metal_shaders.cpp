@@ -1201,13 +1201,27 @@ std::atomic<uint32_t> g_gpu_fault_stubs{0};
 constexpr const char* kGpuFaultFile = "/gpu_faults.txt";
 std::string g_gpu_fault_driver = "system";  // driver of this run, guarded by g_disk_cache_mtx
 
-uint64_t fnv1a(uint64_t h, const void* data, size_t len) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < len; ++i) {
-        h ^= p[i];
-        h *= 0x100000001b3ULL;
+// The hash of a module's words, two at a step (MurmurHash64A). Up to 0.5.89 it was FNV-1a, a multiplication for each
+// byte, one waiting for the other: 0.9 s of the game's own threads in a first run of Path of Exile 2 (11,000 shaders).
+// Two functions whose words have the same hash and number share one file, so it has to be a good one.
+uint64_t words_hash(const std::vector<uint32_t>& words) {
+    constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
+    uint64_t h = 0xcbf29ce484222325ULL ^ (words.size() * kMul);
+    const auto add = [&](uint64_t k) {
+        k *= kMul;
+        k ^= k >> 47;
+        h = (h ^ (k * kMul)) * kMul;
+    };
+    size_t i = 0;
+    for (; i + 2 <= words.size(); i += 2) {
+        uint64_t k;
+        std::memcpy(&k, &words[i], sizeof(k));
+        add(k);
     }
-    return h;
+    if (i < words.size()) add(words[i]);
+    h = (h ^ (h >> 47)) * kMul;
+    h ^= h >> 47;
+    return h ? h : 1;  // 0 = there is none
 }
 
 // A function's cache key and the second hash its entry is checked with: FNV-1a over the stage, the name and the bitcode
@@ -1332,14 +1346,14 @@ bool disk_cache_load(const std::string& path, const MetallibFunction& fn, const 
         if (!elsewhere) words.resize(h.spirv_words);
         ok = (h.reason_len == 0 || std::fread(reason.data(), 1, h.reason_len, f) == h.reason_len) &&
              (elsewhere || (std::fread(words.data(), 4, h.spirv_words, f) == h.spirv_words && words[0] == kSpirvMagic &&
-                            fnv1a(0xcbf29ce484222325ULL, words.data(), words.size() * 4) == h.spirv_hash));
+                            words_hash(words) == h.spirv_hash));
     }
     std::fclose(f);
     std::string with_words = path;
     if (elsewhere && ok) {
         with_words = path.substr(0, path.find_last_of('/') + 1) + reason;
         ok = read_cached_spirv(with_words, words) && words.size() == h.spirv_words &&
-             fnv1a(0xcbf29ce484222325ULL, words.data(), words.size() * 4) == h.spirv_hash;
+             words_hash(words) == h.spirv_hash;
         // "<stage>_<16 hex digits of the key>..."
         key = ok ? std::strtoull(reason.c_str() + reason.find('_') + 1, nullptr, 16) : 0;
         reason.clear();
@@ -1368,7 +1382,7 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn, const
     h.magic = kDiskCacheMagic;
     h.version = kShaderCacheVersion;
     h.key_check = keys.check;
-    h.spirv_hash = fnv1a(0xcbf29ce484222325ULL, spirv.data(), spirv.size() * 4);
+    h.spirv_hash = words_hash(spirv);
     h.bitcode_size = static_cast<uint32_t>(fn.bitcode.size());
     h.flags = info.fallback ? kFallbackStub : 0u;
     h.spirv_words = static_cast<uint32_t>(spirv.size());
@@ -1468,7 +1482,7 @@ bool read_cached_spirv(const std::string& path, std::vector<uint32_t>& out_spirv
         words.resize(h.spirv_words);
         ok = std::fseek(f, static_cast<long>(h.reason_len), SEEK_CUR) == 0 &&
              std::fread(words.data(), 4, h.spirv_words, f) == h.spirv_words && words[0] == kSpirvMagic &&
-             fnv1a(0xcbf29ce484222325ULL, words.data(), words.size() * 4) == h.spirv_hash;
+             words_hash(words) == h.spirv_hash;
     }
     std::fclose(f);
     if (ok) out_spirv = std::move(words);
