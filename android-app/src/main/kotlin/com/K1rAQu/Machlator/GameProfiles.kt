@@ -91,6 +91,12 @@ object GameProfiles {
     fun hangsWithLrz(bundleId: String): Boolean = bundleId.startsWith("com.plaion.DeadIsland2", ignoreCase = true)
 
     /**
+     * Games that ask for Apple's 8th GPU family (M2) and take another way without it: they get the switch that answers yes
+     * (MACHLATOR_APPLE8). Assassin's Creed Shadows, 2026-12-23: whether that way is faster here is not known.
+     */
+    fun asksForApple8(bundleId: String): Boolean = bundleId.startsWith("com.ubisoft.assassinscreed.Red", ignoreCase = true)
+
+    /**
      * What a game's Java starts with here (by bundle id; owner, 2026-12-19), before the player's own options, which win.
      * Project Zomboid: its Mac build asks for ZGC, which cannot run here, so its Java falls back to G1 with a heap of 3 GB.
      * The values are the ones the Zomdroid port settled on for Build 42: short collections, unused heap given back soon,

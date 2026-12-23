@@ -18,5 +18,8 @@ void offer_metal4_scaler();
 // FSR 3.1's upscaler reads the frame at nine places per output pixel, as AMD's does, instead of five (the default: about a fifth
 // less work in its heaviest pass; with nine still details flicker less). The player's setting beside set_fsr3_options, any time.
 void set_fsr3_nine_samples(bool on);
+// Launcher Debug, Runtime switches (off by default): supportsFamily: answers yes for Apple8 (1008), not Apple9, on a GPU
+// with 64-bit atomics in buffers and images. Before the game starts.
+void set_apple8_family(bool on);
 
 }  // namespace machlator::gfx::metal

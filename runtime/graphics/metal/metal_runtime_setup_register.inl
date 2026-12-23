@@ -4771,6 +4771,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
 
     devextra::register_classes(resolver, nsobj);
     icb::register_classes(resolver, nsobj);
+    meshdesc::register_classes(resolver, nsobj);
 
     // Autorelease is honoured for the Metal classes: their host code holds what it stores (functions, drawables,
     // events, encoders) and releases resources through the deferred queue, so an autoreleased instance can die

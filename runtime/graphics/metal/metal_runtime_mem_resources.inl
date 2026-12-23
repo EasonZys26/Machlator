@@ -740,6 +740,11 @@ void* dev_new_command_queue(MlrMTLDevice*, objc::SEL) {
 // 0x1f4060: "unavailable" = cpu cores < 9 && !Apple9) and then compiles every shader with Apple9 as the minimum GPU
 // family of Metal Shader Converter (IRCompilerSetMinimumGPUFamily, d3d.dylib NativeDevice::init 0x2e674).
 std::atomic<bool> g_rt_gpu_family{false};
+// MACHLATOR_APPLE8=1 (set_apple8_family): Apple8 is reported where the GPU has 64-bit atomics, in buffers and in images: of
+// what Metal's feature table adds with that family, the part an engine's own rasteriser in a compute shader is built on.
+// Assassin's Creed Shadows asks for it (2026-12-23) and draws its small geometry in two compute passes; that it would take one
+// with this answer is a guess, hence the switch.
+std::atomic<bool> g_apple8_family{false};
 // MTLGPUFamilyMetal4 (5002): only for a program offer_metal4 was called for (metal_runtime_mtl4.inl).
 std::atomic<bool> g_metal4_family{false};
 
@@ -752,12 +757,16 @@ bool dev_supports_family(MlrMTLDevice*, objc::SEL, int64_t family) {
         g_vk->supports_ray_query()) {
         ok = rt_family = true;
     }
+    const bool apple8 = !ok && family == 1008 && g_apple8_family.load(std::memory_order_relaxed);
+    if (apple8) ok = g_vk && g_vk->buffer_atomic_int64() && g_vk->image_atomic_int64();
     // The game asks every frame (~45 calls/s): each family is logged once.
     char key[48];
     std::snprintf(key, sizeof(key), "supportsFamily:%lld", static_cast<long long>(family));
     if (log_first_time(key)) {
         MLR_LOGI(kTag, "MTLDevice supportsFamily:%lld -> %d (logged once per family)%s", static_cast<long long>(family),
-                 ok ? 1 : 0, rt_family ? " [machlator_rt_family: ray query family]" : "");
+                 ok ? 1 : 0, rt_family ? " [machlator_rt_family: ray query family]"
+                             : !apple8 ? "" : ok ? " [MACHLATOR_APPLE8]"
+                             : " [MACHLATOR_APPLE8: this driver lacks 64-bit atomics in buffers or images]");
     }
     return ok;
 }

@@ -1,5 +1,6 @@
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
+#include "map_packer.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -51,6 +52,19 @@ std::mutex g_guest_map_mtx;                  // a leaf
 std::map<uintptr_t, GuestMap> g_guest_maps;  // start -> live range
 uint64_t g_guest_mapped = 0, g_guest_unmapped = 0, g_guest_map_calls = 0, g_guest_unmap_calls = 0;  // run
 
+// Small blocks go side by side (map_packer.hpp). MACHLATOR_PACK_MAPS=0: the kernel places every one, as up to 0.5.93.
+bool packs_maps() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_PACK_MAPS");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return s_on;
+}
+MapPacker& map_packer() {
+    static auto* const s_packer = new MapPacker;
+    return *s_packer;
+}
+
 // Up the frame-pointer chain from `fp` (the Apple arm64 ABI keeps frame records); `first` is the innermost address.
 MapCaller map_caller(const void* first, uintptr_t fp) {
     MapCaller c;
@@ -100,11 +114,14 @@ void note_guest_map(void* p, size_t len, bool anonymous, const MapCaller& by) {
 void note_guest_unmap(void* p, size_t len) {
     const size_t pg = static_cast<size_t>(getpagesize());
     len = (len + pg - 1) / pg * pg;
-    std::lock_guard lock(g_guest_map_mtx);
-    const uint64_t gone = guest_unmap_locked(reinterpret_cast<uintptr_t>(p), len);
-    if (!gone) return;
-    g_guest_unmapped += gone;
-    ++g_guest_unmap_calls;
+    {
+        std::lock_guard lock(g_guest_map_mtx);
+        if (const uint64_t gone = guest_unmap_locked(reinterpret_cast<uintptr_t>(p), len)) {
+            g_guest_unmapped += gone;
+            ++g_guest_unmap_calls;
+        }
+    }
+    if (packs_maps()) map_packer().unmapped(reinterpret_cast<uintptr_t>(p), len);  // last: the place may be taken at once
 }
 
 // madvise() calls of the game by Darwin advice value (0..15): how often and over how many bytes. Shows whether
@@ -520,6 +537,10 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
     const bool anywhere = !addr && (lflags & MAP_ANONYMOUS) && !(lflags & MAP_FIXED);
     void* p = anywhere && effective_prot == PROT_NONE && !(flags & kDarwinMapJit) ? mmap_with_code_room(len, lflags)
                                                                                   : MAP_FAILED;
+    if (anywhere && effective_prot == (PROT_READ | PROT_WRITE) && (lflags & MAP_PRIVATE) && !(flags & kDarwinMapJit) &&
+        packs_maps()) {
+        p = map_packer().map(len, effective_prot, lflags);
+    }
     if (p == MAP_FAILED) {
         p = anywhere ? mmap_apple_aligned(len, effective_prot, lflags)
                      : ::mmap(addr, len, effective_prot, lflags, fd, offset);
@@ -755,6 +776,12 @@ static void log_guest_maps() {
              "unmapped in %llu), %zu callers, the largest%s", static_cast<unsigned long long>(n), live / 1048576.0,
              mapped / 1048576.0, static_cast<unsigned long long>(map_calls), unmapped / 1048576.0,
              static_cast<unsigned long long>(unmap_calls), top.size(), line.c_str());
+    if (!packs_maps()) return;
+    const MapPacker::Stats s = map_packer().stats();
+    MLR_LOGI(kTag, "Small mappings side by side: %llu placed (%llu of them into a hole), %llu places were taken by others; "
+             "now %zu holes with %.1f MiB of address space, %zu stretches", static_cast<unsigned long long>(s.placed),
+             static_cast<unsigned long long>(s.refilled), static_cast<unsigned long long>(s.taken), s.holes,
+             s.hole_bytes / 1048576.0, s.arenas);
 }
 
 // MACHLATOR_COLD_MEMORY=1: what the game does not use goes to a file in `dir` (cold_memory.hpp).

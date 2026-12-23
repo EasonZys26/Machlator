@@ -812,6 +812,8 @@ void set_rt_gpu_family(bool on) {
              "the game may take its ray tracing path and compile shaders for Apple9)", on ? "on" : "off");
 }
 
+void set_apple8_family(bool on) { g_apple8_family.store(on, std::memory_order_relaxed); }
+
 void set_hdr_output(bool allowed, float sdr_white_nits, float max_nits) {
     if (!(sdr_white_nits > 1.0f)) sdr_white_nits = 203.0f;
     if (!(max_nits > sdr_white_nits)) max_nits = sdr_white_nits;
@@ -981,6 +983,9 @@ namespace {
 
 // Indirect command buffers (render commands written by shaders): metal_runtime_icb.inl
 #include "metal_runtime_icb.inl"
+
+// Mesh pipelines: what a game gives them, until they are drawn: metal_runtime_mesh_desc.inl
+#include "metal_runtime_mesh_desc.inl"
 
 // MetalFX classes, storage self-test, pipeline cache per driver: metal_runtime_setup_support.inl
 #include "metal_runtime_setup_support.inl"

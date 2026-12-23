@@ -29,6 +29,7 @@ TESTS = {
     "scene_detail": ["tests/test_metal_logic/scene_detail_test.cpp"],
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
+    "map_packer": ["tests/test_metal_logic/map_packer_test.cpp"],
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],
     "msl_entries": ["tests/test_metal_logic/msl_entries_test.cpp"],
     "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],

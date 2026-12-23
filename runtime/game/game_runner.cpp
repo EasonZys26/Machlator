@@ -2125,6 +2125,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
         gfx::metal::set_thermal_guard(false);
     }
     if (cfg.ab_flags & RunnerConfig::kExpRtGpuFamily) gfx::metal::set_rt_gpu_family(true);
+    if (const char* v = std::getenv("MACHLATOR_APPLE8"); v && std::strcmp(v, "1") == 0) gfx::metal::set_apple8_family(true);
     MLR_LOGI("MLR_RUN", "MetalFX Frame Interpolation is reported as supported; the generator is a launcher / in-game "
              "setting (\"Game frame generation\" lines), every generator interpolates");
 

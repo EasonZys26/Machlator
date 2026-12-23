@@ -40,7 +40,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_SG_FENCE_DROP", "1", str(R.string.switch_sg_fence_drop)))
             .plus(if (!GameProfiles.isCyberpunk(setup.game.bundleId)) emptyList() else listOf(
                 RuntimeSwitch("MACHLATOR_PROBE_SKIP", "1", str(R.string.switch_probe_skip)),
-                RuntimeSwitch("MACHLATOR_AO_TILE", "1", str(R.string.switch_ao_tile)))),
+                RuntimeSwitch("MACHLATOR_AO_TILE", "1", str(R.string.switch_ao_tile))))
+            .plus(if (!GameProfiles.asksForApple8(setup.game.bundleId)) emptyList() else listOf(
+                RuntimeSwitch("MACHLATOR_APPLE8", "1", str(R.string.switch_apple8)))),
         str(R.string.picture_checks) to listOf(
             RuntimeSwitch("MACHLATOR_EVENT_ORDER", "0", str(R.string.switch_event_order), onByDefault = true),
             RuntimeSwitch("MACHLATOR_ICB_UNPACK", "1", str(R.string.switch_icb_unpack)),
@@ -60,6 +62,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch(RuntimeVars.DRIVER_HEAP, "0", str(R.string.on_by_default_our_fast_allocator), onByDefault = true),
             RuntimeSwitch("MACHLATOR_ENGINE_OBJECTS", "0", str(R.string.on_by_default_unreal_engine_4), onByDefault = true),
             RuntimeSwitch("MACHLATOR_FACTORY_OBJECTS", "0", str(R.string.switch_factory_objects), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_PACK_MAPS", "0", str(R.string.switch_pack_maps), onByDefault = true),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", str(R.string.every_30_s_logs_how_much)),
             RuntimeSwitch(RuntimeVars.SPARSE_HEAPS, "1", str(R.string.experimental_the_game_s_placement_heaps)),
             RuntimeSwitch("MACHLATOR_SPARSE_KEEP", "1", str(R.string.only_with_machlator_sparse_heaps_memory)),
