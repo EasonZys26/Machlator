@@ -94,6 +94,15 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
             hold(sc->reactive, nullptr);
             mtlfx::fsr3::retire_state(sc->fsr3);  // until 0.4.16 FSR 3.1's images stayed behind with every scaler released
             sc->fsr3 = nullptr;
+            // So did the images of the basic passes and of SGSR 2 until 0.5.83 (two of the output's size, RGBA16F, each).
+            using mtlfx::sgsr2::retire;
+            for (int i = 0; i < 2; ++i) {
+                retire(sc->hist[i], sc->hist_view[i]);
+                retire(sc->sg_hist[i], sc->sg_hist_view[i]);
+            }
+            retire(sc->sg_mdc, sc->sg_mdc_view);
+            retire(sc->sg_luma, sc->sg_luma_view);
+            retire(sc->sg_out, sc->sg_out_view);
         });
         MLR_LOGI(kTag,
                  "MTLFX: new %s scaler in=%llux%llu out=%llux%llu fmt color=%llu depth=%llu motion=%llu out=%llu "
