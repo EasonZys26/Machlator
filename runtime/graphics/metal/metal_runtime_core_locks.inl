@@ -134,17 +134,25 @@ std::atomic<int> g_thread_stat_next{0};
 std::atomic<uint64_t> g_thread_stat_free{0};
 static_assert(kThreadStatSlots <= 64);
 
-thread_local ThreadStatSlot* t_thread_stat = nullptr;
+// What a thread keeps for its statistics and its holds of the recording lock. One object, so that lock, unlock and the
+// counters of a draw look up a thread_local's address once each (a call through the TLS descriptor every time).
+struct RecThread {
+    ThreadStatSlot* stat = nullptr;
+    int64_t shared_since = 0;  // when the outermost shared hold began (performance diagnostics), else 0
+    int depth = 0;             // shared holds of this thread (nested RecGuard-free paths)
+    bool exclusive = false;    // this thread holds the exclusive mode (reader mode)
+};
+constinit thread_local RecThread t_rec;
 
 // Gives the slot back when the thread ends.
 struct ThreadStatOwner {
     ~ThreadStatOwner() {
-        ThreadStatSlot* const s = t_thread_stat;
+        ThreadStatSlot* const s = t_rec.stat;
         if (!s || s->overflow) return;
         // Ended inside a recording section: the count is still this thread's, and so is the slot.
         if (s->readers.load(std::memory_order_seq_cst) != 0) return;
         // A destructor that runs after this one and takes a lock counts in the shared slot.
-        t_thread_stat = &g_thread_stat_overflow;
+        t_rec.stat = &g_thread_stat_overflow;
         const auto i = static_cast<uint32_t>(s - g_thread_stats.data());
         g_thread_stat_free.fetch_or(uint64_t{1} << i, std::memory_order_release);
     }
@@ -162,19 +170,20 @@ struct ThreadStatOwner {
         const int i = g_thread_stat_next.fetch_add(1, std::memory_order_relaxed);
         if (i < kThreadStatSlots) s = &g_thread_stats[static_cast<size_t>(i)];
     }
-    if (!s) return t_thread_stat = &g_thread_stat_overflow;
+    if (!s) return t_rec.stat = &g_thread_stat_overflow;
     s->tid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
-    t_thread_stat = s;
+    t_rec.stat = s;
     static thread_local ThreadStatOwner t_owner;
     (void)&t_owner;
     return s;
 }
 
 // The calling thread's slot (never null).
-inline ThreadStatSlot* thread_stat() {
-    ThreadStatSlot* const s = t_thread_stat;
+inline ThreadStatSlot* thread_stat(const RecThread& t) {
+    ThreadStatSlot* const s = t.stat;
     return __builtin_expect(s != nullptr, 1) ? s : new_thread_stat();
 }
+inline ThreadStatSlot* thread_stat() { return thread_stat(t_rec); }
 int thread_stat_slots_used() { return std::min(g_thread_stat_next.load(std::memory_order_relaxed), kThreadStatSlots); }
 
 // Sum of one counter over every slot; `pick` returns the counter of a slot.
@@ -279,7 +288,8 @@ public:
 
     void lock() MLR_ACQUIRE() { lock(kExOther); }
     void lock(ExSite site) MLR_ACQUIRE() {
-        ThreadStatSlot* ts = thread_stat();
+        RecThread& me = t_rec;
+        ThreadStatSlot* ts = thread_stat(me);
         mark_used();
         if (legacy_rw_) {
             if (pthread_rwlock_trywrlock(&rw_) != 0) {
@@ -288,7 +298,7 @@ public:
                 note_wait(ts, kModeExclusive, static_cast<uint64_t>(mono_now_ns() - t0));
             }
         } else {
-            if (t_depth_ != 0) self_deadlock();
+            if (me.depth != 0) self_deadlock();
             int64_t t0 = 0;
             if (!writer_mtx_.try_lock()) {
                 t0 = mono_now_ns();
@@ -297,7 +307,7 @@ public:
             writer_.store(1, std::memory_order_seq_cst);  // new shared lockers back off from here on
             drain_readers(t0);
             if (t0 != 0) note_wait(ts, kModeExclusive, static_cast<uint64_t>(mono_now_ns() - t0));
-            t_exclusive_ = true;
+            me.exclusive = true;
         }
         ts->add(ts->acq[kModeExclusive], 1);
         ts->add(ts->ex_site[site < kExSiteCount ? site : kExOther], 1);
@@ -310,14 +320,14 @@ public:
         if (legacy_rw_) {
             if (pthread_rwlock_trywrlock(&rw_) != 0) return false;
         } else {
-            if (t_depth_ != 0) self_deadlock();
+            if (t_rec.depth != 0) self_deadlock();
             if (!writer_mtx_.try_lock()) return false;
             writer_.store(1, std::memory_order_seq_cst);
             if (!no_readers()) {
                 release_writer();
                 return false;
             }
-            t_exclusive_ = true;
+            t_rec.exclusive = true;
         }
         ThreadStatSlot* ts = thread_stat();
         ts->add(ts->acq[kModeExclusive], 1);
@@ -333,12 +343,13 @@ public:
         if (legacy_rw_) {
             pthread_rwlock_unlock(&rw_);
         } else {
-            t_exclusive_ = false;
+            t_rec.exclusive = false;
             release_writer();
         }
     }
     void lock_shared() MLR_ACQUIRE_SHARED() {
-        ThreadStatSlot* ts = thread_stat();
+        RecThread& me = t_rec;
+        ThreadStatSlot* ts = thread_stat(me);
         if (legacy_rw_) {
             mark_used();
             if (pthread_rwlock_tryrdlock(&rw_) != 0) {
@@ -346,12 +357,12 @@ public:
                 pthread_rwlock_rdlock(&rw_);
                 note_wait(ts, kModeShared, static_cast<uint64_t>(mono_now_ns() - t0));
             }
-        } else if (t_depth_ != 0 || t_exclusive_) {
+        } else if (me.depth != 0 || me.exclusive) {
             // Nested on this thread: no exclusive holder can exist while our outer hold counts, and a pending one is
             // waiting for that very count, so backing off here would deadlock it. Inside this thread's own exclusive
             // section the shared mode is implied. Just count. (bionic's rwlock answered the second case with EDEADLK,
             // which the legacy path ignores and then unlocks the writer early: logged once to learn if it happens.)
-            if (t_exclusive_ && t_depth_ == 0 && !s_shared_in_exclusive_logged_.exchange(true, std::memory_order_relaxed)) {
+            if (me.exclusive && me.depth == 0 && !s_shared_in_exclusive_logged_.exchange(true, std::memory_order_relaxed)) {
                 MLR_LOGW(kTag, "Recording lock: thread %d takes the shared mode inside its own exclusive section "
                          "(counted as nested; logged once)", static_cast<int>(gettid()));
             }
@@ -370,16 +381,16 @@ public:
             }
             if (t0 != 0) note_wait(ts, kModeShared, static_cast<uint64_t>(mono_now_ns() - t0));
         }
-        ++t_depth_;
         ts->add(ts->acq[kModeShared], 1);
-        if (t_depth_ == 1) t_shared_since_ = g_perf_diag ? mono_now_ns() : 0;
+        if (++me.depth == 1) me.shared_since = g_perf_diag ? mono_now_ns() : 0;
     }
     void unlock_shared() MLR_RELEASE_SHARED() {
-        ThreadStatSlot* ts = thread_stat();
-        if (t_depth_ == 1 && t_shared_since_ != 0) {
-            ts->add(ts->hold_ns[kModeShared], static_cast<uint64_t>(mono_now_ns() - t_shared_since_));
+        RecThread& me = t_rec;
+        ThreadStatSlot* ts = thread_stat(me);
+        if (me.depth == 1 && me.shared_since != 0) {
+            ts->add(ts->hold_ns[kModeShared], static_cast<uint64_t>(mono_now_ns() - me.shared_since));
         }
-        --t_depth_;
+        --me.depth;
         if (legacy_rw_) {
             pthread_rwlock_unlock(&rw_);
         } else {
@@ -476,9 +487,6 @@ private:
     alignas(64) std::atomic<uint32_t> wake_seq_{0};  // bumped when a reader leaves while a writer waits
     std::atomic<uint32_t> writer_sleeps_{0};
     int64_t locked_ns_ = 0;  // exclusive holder only; 0 = hold time not measured for this acquisition
-    static inline thread_local int64_t t_shared_since_ = 0;
-    static inline thread_local int t_depth_ = 0;  // shared holds of this thread (nested RecGuard-free paths)
-    static inline thread_local bool t_exclusive_ = false;  // this thread holds the exclusive mode (reader mode)
     static inline std::atomic<bool> s_shared_in_exclusive_logged_{false};
 };
 RecordingLock g_vk_cmd_mtx;

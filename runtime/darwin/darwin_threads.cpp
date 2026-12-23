@@ -91,36 +91,42 @@ std::mutex g_lazy_init_mutex;
 constexpr int64_t kDarwinErrorCheckMutexSigInit = 0x32AAABA1;
 constexpr int64_t kDarwinRecursiveMutexSigInit = 0x32AAABA2;
 
-pthread_mutex_t* ensure_mutex(DarwinPthreadMutex* m) {
+// The game's locks come through ensure_* at every call. Making the host's object is the rare case and stays out of line, so
+// that the usual one is a load and a compare in the caller, without a call and a stack frame of its own.
+[[gnu::noinline, gnu::cold]] void make_mutex(DarwinPthreadMutex* m) {
     auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&m->sig);
-    if (sig_atomic->load(std::memory_order_acquire) != kReadySig) {
-        std::lock_guard lock(g_lazy_init_mutex);
-        const int64_t sig = sig_atomic->load(std::memory_order_relaxed);
-        if (sig != kReadySig) {
-            auto* native = reinterpret_cast<pthread_mutex_t*>(m->opaque);
-            int type = PTHREAD_MUTEX_NORMAL;
-            if (sig == kDarwinRecursiveMutexSigInit) type = PTHREAD_MUTEX_RECURSIVE;
-            if (sig == kDarwinErrorCheckMutexSigInit) type = PTHREAD_MUTEX_ERRORCHECK;
-            if (type == PTHREAD_MUTEX_NORMAL) {
-                pthread_mutex_init(native, nullptr);
-            } else {
-                pthread_mutexattr_t attr;
-                pthread_mutexattr_init(&attr);
-                pthread_mutexattr_settype(&attr, type);
-                pthread_mutex_init(native, &attr);
-                pthread_mutexattr_destroy(&attr);
-                static std::atomic<uint32_t> s_logs{0};
-                if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
-                    MLR_LOGI("MLR_THR", "Statically initialized %s mutex %p", type == PTHREAD_MUTEX_RECURSIVE
-                                                                                     ? "recursive" : "error-checking",
-                             static_cast<void*>(m));
-                }
-            }
-            sig_atomic->store(kReadySig, std::memory_order_release);
+    std::lock_guard lock(g_lazy_init_mutex);
+    const int64_t sig = sig_atomic->load(std::memory_order_relaxed);
+    if (sig == kReadySig) return;
+    auto* native = reinterpret_cast<pthread_mutex_t*>(m->opaque);
+    int type = PTHREAD_MUTEX_NORMAL;
+    if (sig == kDarwinRecursiveMutexSigInit) type = PTHREAD_MUTEX_RECURSIVE;
+    if (sig == kDarwinErrorCheckMutexSigInit) type = PTHREAD_MUTEX_ERRORCHECK;
+    if (type == PTHREAD_MUTEX_NORMAL) {
+        pthread_mutex_init(native, nullptr);
+    } else {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, type);
+        pthread_mutex_init(native, &attr);
+        pthread_mutexattr_destroy(&attr);
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGI("MLR_THR", "Statically initialized %s mutex %p", type == PTHREAD_MUTEX_RECURSIVE
+                                                                             ? "recursive" : "error-checking",
+                     static_cast<void*>(m));
         }
     }
+    sig_atomic->store(kReadySig, std::memory_order_release);
+}
+
+inline pthread_mutex_t* ensure_mutex(DarwinPthreadMutex* m) {
+    if (reinterpret_cast<std::atomic<int64_t>*>(&m->sig)->load(std::memory_order_acquire) != kReadySig) make_mutex(m);
     return reinterpret_cast<pthread_mutex_t*>(m->opaque);
 }
+
+// linux_errno_to_darwin without the call for what the calls below nearly always answer.
+inline int to_darwin(int err) { return __builtin_expect(err == 0, 1) ? 0 : linux_errno_to_darwin(err); }
 
 // The host's object of a game's condition variable: a CondVar (darwin_sync.hpp), or bionic's own with the Runtime A/B
 // switch on (legacy_sync, set before the game's threads exist).
@@ -131,16 +137,16 @@ void* make_cond() {
     return c;
 }
 
-void* ensure_cond(DarwinPthreadCond* c) {
-    auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&c->sig);
-    if (sig_atomic->load(std::memory_order_acquire) != kReadySig) {
-        std::lock_guard lock(g_lazy_init_mutex);
-        if (c->sig != kReadySig) {
-            void* const host = make_cond();
-            std::memcpy(c->opaque, &host, sizeof(host));
-            sig_atomic->store(kReadySig, std::memory_order_release);
-        }
-    }
+[[gnu::noinline, gnu::cold]] void make_static_cond(DarwinPthreadCond* c) {
+    std::lock_guard lock(g_lazy_init_mutex);
+    if (c->sig == kReadySig) return;
+    void* const host = make_cond();
+    std::memcpy(c->opaque, &host, sizeof(host));
+    reinterpret_cast<std::atomic<int64_t>*>(&c->sig)->store(kReadySig, std::memory_order_release);
+}
+
+inline void* ensure_cond(DarwinPthreadCond* c) {
+    if (reinterpret_cast<std::atomic<int64_t>*>(&c->sig)->load(std::memory_order_acquire) != kReadySig) make_static_cond(c);
     void* host = nullptr;
     std::memcpy(&host, c->opaque, sizeof(host));
     return host;
@@ -160,16 +166,15 @@ int cond_wait_until(DarwinPthreadCond* c, DarwinPthreadMutex* m, clockid_t clock
 #endif
 }
 
-pthread_rwlock_t* ensure_rwlock(DarwinPthreadRwlock* rw) {
-    auto* sig_atomic = reinterpret_cast<std::atomic<int64_t>*>(&rw->sig);
-    if (sig_atomic->load(std::memory_order_acquire) != kReadySig) {
-        std::lock_guard lock(g_lazy_init_mutex);
-        if (rw->sig != kReadySig) {
-            auto* native = reinterpret_cast<pthread_rwlock_t*>(rw->opaque);
-            pthread_rwlock_init(native, nullptr);
-            sig_atomic->store(kReadySig, std::memory_order_release);
-        }
-    }
+[[gnu::noinline, gnu::cold]] void make_rwlock(DarwinPthreadRwlock* rw) {
+    std::lock_guard lock(g_lazy_init_mutex);
+    if (rw->sig == kReadySig) return;
+    pthread_rwlock_init(reinterpret_cast<pthread_rwlock_t*>(rw->opaque), nullptr);
+    reinterpret_cast<std::atomic<int64_t>*>(&rw->sig)->store(kReadySig, std::memory_order_release);
+}
+
+inline pthread_rwlock_t* ensure_rwlock(DarwinPthreadRwlock* rw) {
+    if (reinterpret_cast<std::atomic<int64_t>*>(&rw->sig)->load(std::memory_order_acquire) != kReadySig) make_rwlock(rw);
     return reinterpret_cast<pthread_rwlock_t*>(rw->opaque);
 }
 
@@ -270,15 +275,15 @@ extern "C" int darwin_pthread_mutex_destroy(DarwinPthreadMutex* m) {
 }
 
 extern "C" int darwin_pthread_mutex_lock(DarwinPthreadMutex* m) {
-    return linux_errno_to_darwin(pthread_mutex_lock(ensure_mutex(m)));
+    return to_darwin(pthread_mutex_lock(ensure_mutex(m)));
 }
 
 extern "C" int darwin_pthread_mutex_trylock(DarwinPthreadMutex* m) {
-    return linux_errno_to_darwin(pthread_mutex_trylock(ensure_mutex(m)));
+    return to_darwin(pthread_mutex_trylock(ensure_mutex(m)));
 }
 
 extern "C" int darwin_pthread_mutex_unlock(DarwinPthreadMutex* m) {
-    return linux_errno_to_darwin(pthread_mutex_unlock(ensure_mutex(m)));
+    return to_darwin(pthread_mutex_unlock(ensure_mutex(m)));
 }
 
 // --- pthread cond ---
@@ -316,7 +321,7 @@ extern "C" int darwin_pthread_cond_destroy(DarwinPthreadCond* c) {
 }
 
 extern "C" int darwin_pthread_cond_wait(DarwinPthreadCond* c, DarwinPthreadMutex* m) {
-    return linux_errno_to_darwin(cond_wait_until(c, m, CLOCK_MONOTONIC, nullptr));
+    return to_darwin(cond_wait_until(c, m, CLOCK_MONOTONIC, nullptr));
 }
 
 // Darwin's _pthread_cond_wait() treats a NULL time as "no timeout", for the absolute and the relative variant alike.
@@ -401,24 +406,24 @@ extern "C" int darwin_pthread_rwlock_destroy(DarwinPthreadRwlock* rw) {
 }
 
 extern "C" int darwin_pthread_rwlock_rdlock(DarwinPthreadRwlock* rw) {
-    return linux_errno_to_darwin(pthread_rwlock_rdlock(ensure_rwlock(rw)));
+    return to_darwin(pthread_rwlock_rdlock(ensure_rwlock(rw)));
 }
 
 extern "C" int darwin_pthread_rwlock_wrlock(DarwinPthreadRwlock* rw) {
-    return linux_errno_to_darwin(pthread_rwlock_wrlock(ensure_rwlock(rw)));
+    return to_darwin(pthread_rwlock_wrlock(ensure_rwlock(rw)));
 }
 
 extern "C" int darwin_pthread_rwlock_unlock(DarwinPthreadRwlock* rw) {
-    return linux_errno_to_darwin(pthread_rwlock_unlock(ensure_rwlock(rw)));
+    return to_darwin(pthread_rwlock_unlock(ensure_rwlock(rw)));
 }
 
 // try-locks: 0 when taken, EBUSY (16 on both systems) when not.
 extern "C" int darwin_pthread_rwlock_tryrdlock(DarwinPthreadRwlock* rw) {
-    return linux_errno_to_darwin(pthread_rwlock_tryrdlock(ensure_rwlock(rw)));
+    return to_darwin(pthread_rwlock_tryrdlock(ensure_rwlock(rw)));
 }
 
 extern "C" int darwin_pthread_rwlock_trywrlock(DarwinPthreadRwlock* rw) {
-    return linux_errno_to_darwin(pthread_rwlock_trywrlock(ensure_rwlock(rw)));
+    return to_darwin(pthread_rwlock_trywrlock(ensure_rwlock(rw)));
 }
 
 // --- pthread once ---
