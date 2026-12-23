@@ -20,6 +20,14 @@ namespace machlator::gfx::vk {
 
 enum class GpuVendor : uint8_t { kOther, kQualcomm, kArm };
 
+// The vendor alone, from Vulkan's vendorID: for code that may run while there is no VkContext
+// (device::gpu_vendor_id() keeps the number for as long as the process lives). Everything else asks VkContext::gpu().
+constexpr GpuVendor vendor_of(uint32_t vendor_id) {
+    return vendor_id == 0x5143   ? GpuVendor::kQualcomm
+           : vendor_id == 0x13B5 ? GpuVendor::kArm
+                                 : GpuVendor::kOther;
+}
+
 // VkDriverId values of the drivers the runtime tells apart.
 enum class GpuDriver : uint8_t { kOther, kQualcomm, kTurnip, kArm, kPanVK };
 
@@ -350,9 +358,7 @@ inline void driver_version(const GpuFacts& f, GpuProfile& p) {
 
 inline GpuProfile make_gpu_profile(const GpuFacts& f) {
     GpuProfile p;
-    p.vendor = f.vendor_id == 0x5143   ? GpuVendor::kQualcomm
-               : f.vendor_id == 0x13B5 ? GpuVendor::kArm
-                                       : GpuVendor::kOther;
+    p.vendor = vendor_of(f.vendor_id);
     switch (f.driver_id) {
         case 8: p.driver = GpuDriver::kQualcomm; break;  // VK_DRIVER_ID_QUALCOMM_PROPRIETARY
         case 9: p.driver = GpuDriver::kArm; break;       // VK_DRIVER_ID_ARM_PROPRIETARY

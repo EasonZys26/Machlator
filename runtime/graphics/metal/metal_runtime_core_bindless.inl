@@ -225,7 +225,7 @@ bool ensure_bindless_infra() {
         {
             VkPhysicalDeviceProperties props{};
             vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
-            const bool a8xx = g_vk->is_mesa_turnip() && (props.deviceID & 0xff000000u) == 0x44000000u;
+            const bool a8xx = g_vk->gpu().turnip() && g_vk->gpu().a8xx();
             const char* ht = std::getenv("MACHLATOR_TURNIP_HELPER_TEX");
             const bool no_helpers = ht != nullptr && std::strcmp(ht, "0") == 0;
             set_helper_texel_reads(a8xx && !no_helpers);
@@ -446,7 +446,7 @@ bool ensure_bindless_infra() {
     set_ubo_cbuffers_dyn_only(g_vk->ubo_cbuffers() && g_vk->is_mesa_turnip());
     set_ubo_cbuffers_exact(g_vk->ubo_cbuffers() && g_vk->ubo_cbuffers_exact());  // Mali: bound at the buffer's own address
     set_clip_distance_emulated(g_vk->clip_distance_emulated());  // Mali: no shaderClipDistance
-    set_aligned_word_loads(device::gpu_vendor_id() == 0x13B5);  // Mali: vector loads need the alignment stated
+    set_aligned_word_loads(g_vk->gpu().mali());  // Mali: vector loads need the alignment stated
     VkDescriptorSetLayout set_layouts[3] = {g_bindless_set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t n_set_layouts = 1;
     if (g_vk->ubo_cbuffers()) {
@@ -591,7 +591,7 @@ bool ensure_bindless_infra() {
         }
         // Per-draw breadcrumbs (metal_runtime_diag_gpu.inl): forensic runs on drivers with VK_AMD_buffer_marker.
         if (g_bc_forensic) {
-            if (!g_vk->write_buffer_marker() && device::gpu_vendor_id() == 0x13B5 && g_debug_opts.mali_draw_records) {
+            if (!g_vk->write_buffer_marker() && g_vk->gpu().mali() && g_debug_opts.mali_draw_records) {
                 // ARM Mali (metal_runtime_diag_gpu.inl, g_draw_bc_record_only): CPU records only.
                 g_draw_bc_info = new std::vector<DrawBcInfo>(kDrawBcSlots);
                 g_draw_bc_on = true;

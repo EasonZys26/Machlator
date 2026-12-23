@@ -27,7 +27,9 @@ constexpr uint64_t kMinFreeBytes = 2ull << 30;          // the disk has to have 
 // Processor time for one kernel after which its build counts as one that does not end. On Adreno the longest known takes
 // 1 - 2 s. Arm's compiler and PanVK need 10 - 32 s for the same ones (Mali-G68, RE Village): with 10 s for all, the first of
 // them ended the building of the other 810.
-int64_t endless_ns() { return device::gpu_vendor_id() == 0x5143 ? 10'000'000'000 : 180'000'000'000; }
+int64_t endless_ns() {
+    return vk::vendor_of(device::gpu_vendor_id()) == vk::GpuVendor::kQualcomm ? 10'000'000'000 : 180'000'000'000;
+}
 constexpr size_t kMinCacheData = 256;                   // less is a cache without a pipeline in it (its header is 32)
 
 PipelinePack g_pack;

@@ -17,7 +17,7 @@ namespace group_parts {
 
 enum Rule : uint8_t { kNotLooked = 0, kNoBarrier, kEven, kChanged, kInLoop };
 
-bool on_mali() { return device::gpu_vendor_id() == 0x13B5; }
+bool on_mali() { return vk::vendor_of(device::gpu_vendor_id()) == vk::GpuVendor::kArm; }
 
 bool words_of(const MlrMTLFunction* fn, std::vector<uint32_t>& words) {
     words = fn->spirv;

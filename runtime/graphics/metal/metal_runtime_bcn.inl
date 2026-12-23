@@ -139,7 +139,7 @@ bool emulated() {
         vkGetPhysicalDeviceProperties(g_vk->physical_device(), &p);
         const uint32_t wave = g_vk->translated_subgroup_size();
         const bool wave_ok = wave == 64;
-        const bool arm = p.vendorID == 0x13B5;
+        const bool arm = g_vk->gpu().mali();
         if (!wave_ok || !native || arm) {
             MLR_LOGW(kTag, "GPU compatibility (%s, vendor 0x%x): BC textures %s; subgroup size seen by translated "
                      "shaders %u (%s); %s", p.deviceName, p.vendorID, native ? "native" : "DECODED",
