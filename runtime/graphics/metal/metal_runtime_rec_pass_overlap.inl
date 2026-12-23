@@ -65,7 +65,6 @@ void wait_locked(MlrMTLRenderCommandEncoder* enc) {
 // Before a draw is recorded (apply_raster_state_locked), when its pipeline state is another than the last draw's.
 void before_draw_locked(MlrMTLRenderCommandEncoder* enc) {
     const MlrMTLRenderPipelineState* pso = enc->active_pso;
-    enc->overlap_pso = pso;
     if (!pso) return;
     if (vertices_wait(fn_access(pso->vertex_fn))) wait_locked(enc);
     MlrMTLRenderCommandEncoder* const root = enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;

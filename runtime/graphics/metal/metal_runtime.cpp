@@ -232,6 +232,9 @@ vk::VkContext* g_vk = nullptr;
 // Vertex work of a pass beside the fragment work of the one before (Mali): metal_runtime_rec_pass_overlap.inl
 #include "metal_runtime_rec_pass_overlap.inl"
 
+// An encoder that goes on with the render pass of the one before it (a test switch): metal_runtime_rec_pass_join.inl
+#include "metal_runtime_rec_pass_join.inl"
+
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"
 

@@ -547,7 +547,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             with_own.push_back(cb->cmd);
         }
         si.commandBufferCount = with_own.empty() ? 1 : static_cast<uint32_t>(with_own.size());
-        si.pCommandBuffers = with_own.empty() ? &cb->cmd : with_own.data();
+        si.pCommandBuffers = with_own.empty() ? &cb->cmd.raw : with_own.data();
         if (cb->pending_present) {
             if (cb->render_done_sem == VK_NULL_HANDLE) {
                 cb->render_done_sem = new_done;

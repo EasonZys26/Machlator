@@ -1219,13 +1219,13 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
         // touches its own command buffer and ends in recording mode.
         auto end_pass = [&]() {
             vis_end_active_locked(enc);  // inside the pass that began it
-            vkCmdEndRenderPass(enc->cmd_buf->cmd);
+            pass_join::end_or_leave_open_locked(enc);
             const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->vis_buf;
             for (uint32_t i = 0; i < enc->shadow3d_n; ++i) shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d[i]);
             enc->shadow3d_n = 0;
             for (uint32_t i = 0; i < enc->resolve_n; ++i) msaa_resolve::store(enc->cmd_buf, enc->resolves[i]);
             enc->resolve_n = 0;
-            sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
+            if (!enc->cmd_buf->cmd.left_open) sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
             resolve_visibility_results_locked(enc);
             enc->cmd_buf->enc_since_rp = 0;
             enc->cmd_buf->last_rp_att_hash = enc->att_hash;

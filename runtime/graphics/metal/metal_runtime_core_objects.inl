@@ -578,10 +578,33 @@ struct MlrMTLCommandQueue : objc::ObjcObject {};
 
 struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
 
+// The VkCommandBuffer a Metal command buffer records into. With MACHLATOR_JOIN_PASSES (pass_join, metal_runtime_rec_pass_join.inl)
+// the render pass of an ended encoder may still be open in it, for the next encoder to go on with. Whoever takes the handle
+// to record anything ends that pass first, so nobody else has to know; comparing and assigning touch nothing.
+struct CmdHandle {
+    VkCommandBuffer raw = VK_NULL_HANDLE;
+    bool left_open = false;
+    operator VkCommandBuffer() {
+        if (__builtin_expect(left_open, 0)) {
+            left_open = false;
+            vkCmdEndRenderPass(raw);
+        }
+        return raw;
+    }
+    CmdHandle& operator=(VkCommandBuffer c) {
+        raw = c;
+        left_open = false;
+        return *this;
+    }
+    bool operator==(VkCommandBuffer c) const { return raw == c; }
+    bool operator!=(VkCommandBuffer c) const { return raw != c; }
+};
+
 struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
     Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    CmdHandle cmd;
+    VkRect2D open_area{};  // render area of the pass left open in cmd (CmdHandle::left_open)
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
     VkSemaphore render_done_sem = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;

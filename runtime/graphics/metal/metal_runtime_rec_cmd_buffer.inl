@@ -73,7 +73,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
         cbai.commandBufferCount = 1;
         if (spare != VK_NULL_HANDLE) {
             cb->cmd = spare;
-        } else if (vkAllocateCommandBuffers(g_vk->device(), &cbai, &cb->cmd) != VK_SUCCESS) {
+        } else if (vkAllocateCommandBuffers(g_vk->device(), &cbai, &cb->cmd.raw) != VK_SUCCESS) {
             cb->cmd = VK_NULL_HANDLE;
             MLR_LOGE(kTag, "commandBuffer: vkAllocateCommandBuffers failed; the command buffer records nothing");
             return cb;

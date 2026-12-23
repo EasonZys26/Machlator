@@ -1116,16 +1116,15 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     // Mali (metal_runtime_pass_overlap.hpp): the vertex work of this pass beside the fragment work of the pass before.
     enc->overlapping = false;
     enc->overlap_blind = parallel;
+    enc->overlap_area = drawn;
+    // kept: the pass can be ended and gone on with, nothing it draws is thrown away in between.
+    const bool kept = std::all_of(ads.begin(), ads.end(), pass_join::stores);
+    const bool all_loaded = std::all_of(ads.begin(), ads.end(), pass_join::loads);
+    enc->join_kept = kept && std::none_of(att_tex.begin(), att_tex.end(), pass_overlap::in_a_buffer);
     if (pass_overlap::on()) {
         // Every pass that needs it waits at its own beginning (deps[0]); an end that makes all later vertex shaders wait
         // would take that decision from them.
         deps[1].dstStageMask &= ~VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-        bool kept = true;  // the pass can be ended and gone on with: nothing it draws is thrown away in between
-        for (const VkAttachmentDescription& ad : ads) {
-            const bool ds = vk_format_is_depth(ad.format);
-            kept = kept && ((ds && !vk_format_has_depth(ad.format)) || ad.storeOp == VK_ATTACHMENT_STORE_OP_STORE) &&
-                   (!ds || !vk_format_has_stencil(ad.format) || ad.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE);
-        }
         enc->overlapping = kept && !parallel && !probe && !enc->split && enc->shadow3d_n == 0 && !enc->vis_buf &&
                            cb->enc_since_rp == 0 && cb->overlap_chain.may_overlap() &&
                            pass_overlap::known_not_to_wait(att_hash);
@@ -1209,7 +1208,6 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             ad.initialLayout = ad.finalLayout;
         }
         enc->overlap_again = render_pass_for(false);
-        enc->overlap_area = drawn;
         enc->overlapping = enc->overlap_again != VK_NULL_HANDLE;
         ads = asked;
     }
@@ -1337,12 +1335,17 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     rpbi.renderArea = drawn;
     rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
     rpbi.pClearValues = clears.data();
-    vis_pool_begin_locked(enc, cb);  // occlusion queries: reset outside the pass
-    if (enc->probe_pass) frame_probe::dp_pass_begin(enc, cb, parallel, ext.width, ext.height);  // per-draw samples
-    sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
-    vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+    if (!pass_join::go_on_locked(enc, att_hash, all_loaded)) {
+        vis_pool_begin_locked(enc, cb);  // occlusion queries: reset outside the pass
+        if (enc->probe_pass) frame_probe::dp_pass_begin(enc, cb, parallel, ext.width, ext.height);  // per-draw samples
+        sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
+        vkCmdBeginRenderPass(cb->cmd, &rpbi,
+                             parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+    }
     enc->in_render_pass = true;
-    if (pass_overlap::on()) {
+    if (enc->joined) {
+        enc->overlapping = false;  // it has no beginning of its own
+    } else if (pass_overlap::on()) {
         cb->overlap_chain.pass_began(enc->overlapping);
         for (MlrMTLTexture* t : att_tex) {
             if (pass_overlap::in_a_buffer(t)) enc->overlap_fragments_wrote = true;
@@ -1431,7 +1434,7 @@ void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipeline
 void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelineState* pso) {
     if (!enc || !enc->cmd_buf || !pso) return;
     enc->active_pso = pso;
-    if (pass_overlap::on()) {
+    if (pass_overlap::on() || pass_join::on()) {
         enc->overlap_pso = nullptr;
         pass_overlap::look_at(pso);
     }
@@ -1621,7 +1624,11 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
     EncoderRasterState& r = enc->raster;
     VkCommandBuffer cmd = enc->rec->cmd;
     if (__builtin_expect(trail::g_on, 0)) trail::before_draw_locked(enc);  // every draw comes by here
-    if (__builtin_expect(pass_overlap::on(), 0) && enc->overlap_pso != enc->active_pso) pass_overlap::before_draw_locked(enc);
+    if (__builtin_expect(pass_overlap::on() || pass_join::on(), 0) && enc->overlap_pso != enc->active_pso) {
+        enc->overlap_pso = enc->active_pso;
+        if (pass_join::on()) pass_join::before_draw_locked(enc);  // first: it may give the encoder a pass of its own
+        if (pass_overlap::on()) pass_overlap::before_draw_locked(enc);
+    }
     const bool owner_changed = (enc->rec->raster_owner != enc);
     uint32_t calls = 0;  // dynamic-state commands (kHotDynCalls)
     if (owner_changed) {

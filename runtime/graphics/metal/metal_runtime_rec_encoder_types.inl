@@ -122,7 +122,12 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     bool overlap_blind = false;
     const MlrMTLRenderPipelineState* overlap_pso = nullptr;
     VkRenderPass overlap_again = VK_NULL_HANDLE;
-    VkRect2D overlap_area{};
+    VkRect2D overlap_area{};  // the pass's render area
+    // pass_join: joined = this encoder draws in the pass the one before it left open; join_kept: all attachments are
+    // stored; join_wrote: a shader of the pass writes memory.
+    bool joined = false;
+    bool join_kept = false;
+    bool join_wrote = false;
     bool parallel_child = false;
     uint32_t parallel_idx = 0;  // sub-encoder: 1-based place in its parallel encoder (frame probe lines)
     bool is_swapchain_pass = false;
