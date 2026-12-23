@@ -12,14 +12,18 @@ object GameProfiles {
     const val POE2 = "pathofexile2"
 
     /**
-     * When memory is saved: the longest side of a texture, whether the game's heaps are backed only where used, and whether
-     * what the game does not use goes to storage.
+     * When memory is saved: the longest side of a texture, whether the game's heaps are backed only where used, whether
+     * what the game does not use goes to storage, and up to which size of RAM the saving starts by itself.
      */
-    private class MemoryProfile(val textureSide: Int, val sparseHeaps: Boolean, val coldMemory: Boolean = false)
+    private class MemoryProfile(
+        val textureSide: Int, val sparseHeaps: Boolean, val coldMemory: Boolean = false, val upToRamMb: Int = 12 * 1024,
+    )
 
     private val MEMORY_PROFILES = mapOf(
         "com.nacon.robocoproguecity" to MemoryProfile(256, true),       // RoboCop: Rogue City
-        "com.ubisoft.assassinscreed.Red" to MemoryProfile(256, true),   // Assassin's Creed Shadows
+        // Assassin's Creed Shadows: 6.8 and 7.6 GB while the world loads, closed by the system on a phone with 16 GB too;
+        // 3.8 GB of the GPU's and 2.3 GB free with the saving (logs of 2026-12-23).
+        "com.ubisoft.assassinscreed.Red" to MemoryProfile(256, true, upToRamMb = 16 * 1024),
         // No Man's Sky: 5.3 GiB of textures while a world loads (0.5.14 log), none of them in a heap.
         "uk.co.hellogames.nms" to MemoryProfile(512, false),
         // Rust: 7.2 GB of its own and 2.5 GB of the GPU's before its menu is there (0.5.80 logs), most of it unused.
@@ -64,8 +68,9 @@ object GameProfiles {
      */
     fun hasMemoryProfile(bundleId: String): Boolean = memoryProfile(bundleId) != null
 
-    /** Such a game saves memory without being asked: a phone sold with 12 GB or less ([ramMb] 0 = not known). */
-    fun savesMemoryByItself(bundleId: String, ramMb: Int): Boolean = hasMemoryProfile(bundleId) && ramMb in 1..12 * 1024
+    /** Such a game saves memory without being asked on a phone with no more RAM than its profile names, 12 GB for most
+     *  ([ramMb]: what the phone has, a little below what it is sold with; 0 = not known). */
+    fun savesMemoryByItself(bundleId: String, ramMb: Int): Boolean = ramMb > 0 && ramMb <= (memoryProfile(bundleId)?.upToRamMb ?: 0)
 
     /** What such a phone starts the game with: the longest side of a texture (0 = as the game made them). */
     fun textureSideByItself(bundleId: String, ramMb: Int): Int =

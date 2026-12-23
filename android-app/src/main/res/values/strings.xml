@@ -1668,7 +1668,7 @@
     <string name="this_game_carries_no_publisher_s">This game carries no publisher\'s signature. Before the image is used up it is checked against its own checksum only: that the files will be laid out right cannot be checked beforehand. If the image is hard to get again, keep it.</string>
     <string name="this_game_has_one_layout_add">This game has one layout: add another in the settings</string>
     <string name="this_game_lives_on_a_pc">This game lives on a PC this phone is no longer paired with. Remove the game and add it again from the PC.</string>
-    <string name="this_game_needs_a_lot_of">This game needs a lot of memory. On phones with 12 GB of RAM or less, memory saving turns on by itself; the settings can be changed here.</string>
+    <string name="this_game_needs_a_lot_of">This game needs a lot of memory. On this phone memory saving turns on by itself; the settings can be changed here.</string>
     <string name="this_game_needs_a_lot_of_2">This game needs a lot of memory. This phone has enough to start without saving; if the game still closes by itself, turn the saving on here.</string>
     <string name="this_game_s_mac_build_is">This game\'s Mac build is described in an old form this version cannot read yet.</string>
     <string name="this_game_will_not_run">This game will not run</string>

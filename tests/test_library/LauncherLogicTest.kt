@@ -79,7 +79,12 @@ fun runtimeVarsTests() {
     val robocop = "com.nacon.robocoproguecitysteam"
     eq("memory profile: phones of 8, 12, 16 GB, unknown",
         listOf(7400, 11170, 15100, 0).map { GameProfiles.savesMemoryByItself(robocop, it) }, listOf(true, true, false, false))
-    eq("memory profile: Assassin's Creed Shadows", GameProfiles.savesMemoryByItself("com.ubisoft.assassinscreed.Red.mobile", 11170), true)
+    val shadows = "com.ubisoft.assassinscreed.Red.mobile"
+    eq("memory profile: Assassin's Creed Shadows on phones of 8, 12, 16, 24 GB, unknown",
+        listOf(7400, 11170, 15234, 23100, 0).map { GameProfiles.savesMemoryByItself(shadows, it) }, listOf(true, true, true, false, false))
+    eq("memory profile: Assassin's Creed Shadows with 16 GB, what it saves",
+        Triple(GameProfiles.textureSideByItself(shadows, 15234), GameProfiles.sparseHeapsByItself(shadows, 15234),
+            GameProfiles.coldMemoryByItself(shadows, 15234)), Triple(256, true, false))
     val nms = "uk.co.hellogames.nms"
     eq("memory profile: No Man's Sky, textures of 512, heaps as they are",
         GameProfiles.textureSideByItself(nms, 11170) to GameProfiles.sparseHeapsByItself(nms, 11170), 512 to false)

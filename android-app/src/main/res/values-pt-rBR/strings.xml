@@ -1627,7 +1627,7 @@
     <string name="this_game_carries_no_publisher_s">Este jogo não traz a assinatura do editor. Antes de a imagem ser consumida, ela é verificada apenas contra a própria soma de verificação: não é possível verificar com antecedência se os arquivos ficarão dispostos corretamente. Se a imagem for difícil de conseguir de novo, guarde-a.</string>
     <string name="this_game_has_one_layout_add">Este jogo tem um layout. Adicione outro nas configurações</string>
     <string name="this_game_lives_on_a_pc">Este jogo está em um PC com o qual este telefone não está mais pareado. Remova o jogo e adicione-o de novo a partir do PC.</string>
-    <string name="this_game_needs_a_lot_of">Este jogo precisa de muita memória. Em telefones com 12 GB de RAM ou menos, a economia de memória é ativada sozinha; as configurações podem ser alteradas aqui.</string>
+    <string name="this_game_needs_a_lot_of">Este jogo precisa de muita memória. Neste telefone, a economia de memória é ativada sozinha; as configurações podem ser alteradas aqui.</string>
     <string name="this_game_needs_a_lot_of_2">Este jogo precisa de muita memória. Este telefone tem o suficiente para iniciar sem a economia; se mesmo assim o jogo fechar sozinho, ative a economia aqui.</string>
     <string name="this_game_s_mac_build_is">A versão Mac deste jogo usa um formato antigo que esta versão ainda não consegue ler.</string>
     <string name="this_game_will_not_run">Este jogo não será executado</string>
