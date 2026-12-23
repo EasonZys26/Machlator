@@ -9,7 +9,8 @@
 // launcher's Debug tab):
 //   1. Pipelines are built by 2-4 threads of our own on the middle cores, up to 6 on the middle and fast ones while a
 //      pass waits or the game loads. What the driver's cache has is taken at once (1-2 ms). What a pass cannot do without
-//      is built first, then what a draw was left out for, then what the game made ahead (BuildRank).
+//      is built first, then what draws are left out for (what most of them lack now first), then what the game made ahead
+//      (BuildRank).
 //   2. newRenderPipelineState still returns a finished pipeline as long as frames keep coming, as the game expects of
 //      it: the loading threads of a game create pipelines ahead of their use. It returns early when the frame waits for
 //      it, and while the game loads when a thread is free for the build (PsoCreateWait). Returning early always was tried
@@ -286,18 +287,27 @@ void pso_pool_stop() {
 // "Render pipelines" line of the perf log (10 s windows), for windows with new builds or draws left out.
 void log_pso_pool_window(double secs) {
     struct Snap {
-        uint64_t jobs, pool, caller, waits, wait_ns, early, create_ns, skipped, put_off, passes, aside, aside_wanted, aside_built;
+        uint64_t jobs, pool, caller, waits, wait_ns, early, create_ns, skipped, put_off, passes, aside, aside_wanted, aside_built,
+            wanted, wanted_ns;
     };
     static Snap prev{};
     const auto& s = g_pso_pool.stats;
     const Snap cur{s.submitted.load(),  s.by_pool.load(), s.by_caller.load(),           s.waits.load(),
                    s.wait_ns.load(), g_pso_released_early.load(), g_pso_create_wait_ns.load(), g_gfx_skipped_draws.load(),
-                   g_put_off_draws.load(), g_put_off_passes.load(), s.aside.load(), s.aside_wanted.load(), s.aside_built.load()};
+                   g_put_off_draws.load(), g_put_off_passes.load(), s.aside.load(), s.aside_wanted.load(), s.aside_built.load(),
+                   s.wanted_done.load(), s.wanted_ns.load()};
     const Snap d{cur.jobs - prev.jobs,       cur.pool - prev.pool,   cur.caller - prev.caller,       cur.waits - prev.waits,
                  cur.wait_ns - prev.wait_ns, cur.early - prev.early, cur.create_ns - prev.create_ns, cur.skipped - prev.skipped,
                  cur.put_off - prev.put_off, cur.passes - prev.passes, cur.aside - prev.aside,
-                 cur.aside_wanted - prev.aside_wanted, cur.aside_built - prev.aside_built};
+                 cur.aside_wanted - prev.aside_wanted, cur.aside_built - prev.aside_built,
+                 cur.wanted - prev.wanted, cur.wanted_ns - prev.wanted_ns};
     prev = cur;
+    if (d.wanted != 0) {
+        MLR_LOGI(kTag, "Render pipelines a draw was left out for, %.1fs: %llu came, %.0f ms after the first such draw on average, "
+                 "%.0f ms at most", secs, static_cast<unsigned long long>(d.wanted),
+                 static_cast<double>(d.wanted_ns) * 1e-6 / static_cast<double>(d.wanted),
+                 static_cast<double>(g_pso_pool.stats.wanted_max_ns.exchange(0, std::memory_order_relaxed)) * 1e-6);
+    }
     if (d.aside + d.aside_wanted + d.aside_built != 0) {
         MLR_LOGI(kTag, "Render pipelines set aside %.1fs: %llu more (not drawn with in earlier runs), a draw asked for %llu, %llu "
                  "built in spare time | now %u", secs, static_cast<unsigned long long>(d.aside),

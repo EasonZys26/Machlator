@@ -62,6 +62,9 @@ enum class StartupBuild : int {
     kAll = 3,         // all three, then the game
 };
 PipelineWarmupResult build_before_start(const std::vector<std::string>& shader_files, StartupBuild how, bool game_follows);
+
+// Of PipelineHudStats::queue_background, what the start has left for the running game: nothing on the screen waits for it.
+uint32_t pipelines_left_by_start();
 // The start screen's "Skip compiling", for part 3: the shaders and pipelines in work are finished and kept, the game
 // starts, and the others are built while it runs. False = it is not the time for it, or it was asked for already: nothing
 // happens.

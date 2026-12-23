@@ -332,6 +332,7 @@
     <string name="cut_edges_right_proportions_but_the">Cortar bordes: proporciones correctas, pero se pierden la parte superior e inferior de la imagen, con lo que el juego muestra allí. Estirar: se ve todo, pero más ancho de lo que debería.</string>
     <string name="d_all_d" formatted="false">%d%% (todos %d%%)</string>
     <string name="d_cached_d_new_d_translated" formatted="false">%d en caché + %d nuevos, %d traducidos</string>
+    <string name="queue_d_later">" + %d para después"</string>
     <string name="d_first_d_background" formatted="false">%d primero + %d en segundo plano</string>
     <string name="d_gfx_d_compute" formatted="false">%d gfx + %d cómputo</string>
     <string name="d_pad">Cruceta</string>

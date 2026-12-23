@@ -339,6 +339,7 @@
     <string name="d_all_d" formatted="false">%d%% (усього %d%%)</string>
     <string name="d_cached_d_new_d_translated" formatted="false">%d кеш + %d нових, %d перекл.</string>
     <string name="d_d_ms" formatted="false">%d (%d мс)</string>
+    <string name="queue_d_later">" + %d на потім"</string>
     <string name="d_first_d_background" formatted="false">%d першими + %d фон</string>
     <string name="d_gfx_d_compute" formatted="false">%d гр. + %d обч.</string>
     <string name="d_pad">Хрестовина</string>

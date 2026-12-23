@@ -77,6 +77,7 @@ void bg_publish_sizes_locked() MLR_REQUIRES(g_bg_mtx) {
     size_t n = 0;
     for (const auto& q : g_bg_queues) n += q.size();
     g_hud_q_background.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
+    g_hud_q_later.store(static_cast<uint32_t>(g_bg_queues[static_cast<size_t>(BgRank::kRest)].size()), std::memory_order_relaxed);
 }
 
 // The full compile wanted most: its place in the queue, which is not empty. The oldest of those wanted alike.
@@ -288,6 +289,8 @@ bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::f
                      "libraries, then what the start has left)");
         }
         g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses), UseHeat{}, std::move(build), steady_now_ns()});
+        // Drawn with a moment ago: until 0.5.88 it counted as not drawn with, behind what the start has left, up to the next look.
+        if (BgJob& job = g_bg_queues[r].back(); rank == BgRank::kReplace && job.uses) job.heat.look(job.uses());
         if (!g_bg_more && bg_quick(rank) && rank != BgRank::kRecord && g_bg_queues[r].size() > kBgThreads &&
             device::usable_cpu_count() >= 6) {
             g_bg_more = true;

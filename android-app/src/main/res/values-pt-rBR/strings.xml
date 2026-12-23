@@ -330,6 +330,7 @@
     <string name="cut_edges_right_proportions_but_the">Cortar bordas: proporções corretas, mas as partes de cima e de baixo da imagem, com o que o jogo mostra ali, se perdem. Esticar: tudo aparece, mas mais largo do que deveria.</string>
     <string name="d_all_d" formatted="false">%d%% (todos %d%%)</string>
     <string name="d_cached_d_new_d_translated" formatted="false">%d em cache + %d novos, %d traduzidos</string>
+    <string name="queue_d_later">" + %d para depois"</string>
     <string name="d_first_d_background" formatted="false">%d primeiro + %d em segundo plano</string>
     <string name="d_gfx_d_compute" formatted="false">%d gfx + %d computação</string>
     <string name="d_pad">Direcional</string>

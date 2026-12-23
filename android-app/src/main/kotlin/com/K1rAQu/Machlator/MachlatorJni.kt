@@ -317,10 +317,10 @@ object MachlatorJni {
     external fun nativeGetPerfStats(outStats: LongArray)
 
     /**
-     * Full-HUD "Pipelines" row. out (12): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
+     * Full-HUD "Pipelines" row. out (13): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
      * [3] background queue, [4] done from the driver's cache, [5] compiled from scratch, [6] AIR->SPIR-V translations,
      * [7] waits of game threads, [8] their time in ns, [9] draws left out, [10] last compile time in 0.1 ms, [11] game
-     * threads that stand still for a pipeline now; all other counts since start. Returns the last pipeline compiled from scratch ("gfx name" / "cs name", empty before one).
+     * threads that stand still for a pipeline now, [12] of [3], what the start has left; all other counts since start. Returns the last pipeline compiled from scratch ("gfx name" / "cs name", empty before one).
      */
     @JvmStatic
     external fun nativeGetPipelineStats(out: LongArray): String

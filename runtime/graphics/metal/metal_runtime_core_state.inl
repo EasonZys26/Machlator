@@ -352,6 +352,7 @@ std::atomic<int32_t> g_cs_game_waits{0};  // threads of the game whose dispatch 
 std::atomic<int64_t> g_cs_wait_made_ns{0}, g_cs_wait_end_ns{0};  // when the kernel of the last such wait was made; its end (AheadRule)
 std::atomic<uint64_t> g_hud_done_cached{0}, g_hud_done_compiled{0};
 std::atomic<uint32_t> g_hud_q_background{0};
+std::atomic<uint32_t> g_hud_q_later{0};  // of those, what the start has left (BgRank::kRest)
 std::atomic<int64_t> g_hud_last_ms_x10{0};
 constexpr int64_t kHudCachedNs = 3'000'000;
 // The last compiled pipeline's name: two slots, the writer fills the one readers are not pointed at, then flips.

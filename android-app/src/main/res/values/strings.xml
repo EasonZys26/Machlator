@@ -330,6 +330,7 @@
     <string name="d_all_d" formatted="false">%d%% (all %d%%)</string>
     <string name="d_cached_d_new_d_translated" formatted="false">%d cached + %d new, %d translated</string>
     <string name="d_d_ms" formatted="false">%d (%d ms)</string>
+    <string name="queue_d_later">" + %d for later"</string>
     <string name="d_first_d_background" formatted="false">%d first + %d background</string>
     <string name="d_gfx_d_compute" formatted="false">%d gfx + %d compute</string>
     <string name="d_pad">D-pad</string>

@@ -161,6 +161,29 @@ int main() {
         check(!r.pool.missing(*d.s, BuildRank::kWanted) && d.s->value == 4 && r.pool.wait_for(*d.s, 1), "and they are there");
     }
     {
+        // Of those draws are left out for, the one most of them lack goes first, not the oldest.
+        Run r(1);
+        std::atomic<bool> begun{false}, go{false};
+        Zeroed a, s[4];
+        r.pool.submit(*a.s, Build{nullptr, 1, &begun, &go}, nullptr, true);
+        until(begun);
+        for (int i = 0; i < 4; ++i) r.pool.submit(*s[i].s, Build{nullptr, i + 2}, nullptr, true);
+        const int draws[4] = {1, 9, 3, 0};
+        for (int i = 0; i < 4; ++i) {
+            for (int k = 0; k < draws[i]; ++k) r.pool.missing(*s[i].s, BuildRank::kWanted);
+        }
+        check(r.pool.stats.wanted == 3 && r.pool.stats.queued == 4, "draws lack three of the four");
+        go = true;
+        for (auto& z : s) {
+            while (z.s->pending()) std::this_thread::yield();
+        }
+        check(g_order[1] == 3 && g_order[2] == 4 && g_order[3] == 2 && g_order[4] == 5, "nine draws, three, one, none");
+        check(r.pool.stats.wanted_done == 3 && r.pool.stats.wanted_ns >= r.pool.stats.wanted_max_ns && r.pool.stats.wanted_max_ns > 0,
+              "and the time until they came is counted");
+        r.pool.submit(*s[0].s, Build{nullptr, 6}, nullptr, true);
+        check(s[0].s->asks == 0 && r.pool.wait(*s[0].s) == 6 && r.pool.stats.wanted_done == 3, "a new build starts anew");
+    }
+    {
         // Releasing the owner never waits.
         Run r(1);
         std::atomic<bool> begun{false}, go{false};

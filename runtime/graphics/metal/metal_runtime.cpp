@@ -553,6 +553,8 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
+uint32_t pipelines_left_by_start() { return g_hud_q_later.load(std::memory_order_relaxed); }
+
 void get_pipeline_hud_stats(PipelineHudStats& out) {
     constexpr auto r = std::memory_order_relaxed;
     out.building_gfx = std::max(0, g_hud_building_gfx.load(r));

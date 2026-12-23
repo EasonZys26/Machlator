@@ -26,6 +26,7 @@
 #include "graphics/fsr4lite/fsr4lite_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
 #include "graphics/metal/metal_api.hpp"
+#include "graphics/metal/metal_runtime_program.hpp"
 #include "graphics/metal/metal_runtime_particles.hpp"
 #include "graphics/nn/nn_vk.hpp"
 #include "graphics/vulkan/gpu_turbo.hpp"
@@ -876,13 +877,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetPipelineStats(JNIEnv* env, jclas
     machlator::gfx::metal::PipelineHudStats s{};
     machlator::gfx::metal::get_pipeline_hud_stats(s);
     const jsize n = out ? env->GetArrayLength(out) : 0;
-    jlong vals[12] = {
+    jlong vals[13] = {
         s.building_gfx, s.building_cs, static_cast<jlong>(s.queue_urgent), static_cast<jlong>(s.queue_background),
         static_cast<jlong>(s.done_cached), static_cast<jlong>(s.done_compiled), static_cast<jlong>(s.translated),
         static_cast<jlong>(s.waits), static_cast<jlong>(s.wait_ns), static_cast<jlong>(s.skips), s.last_ms_x10,
         static_cast<jlong>(machlator::gfx::metal::pipelines_holding_frame()),
+        static_cast<jlong>(machlator::gfx::metal::pipelines_left_by_start()),
     };
-    if (n > 0) env->SetLongArrayRegion(out, 0, n < 12 ? n : 12, vals);
+    if (n > 0) env->SetLongArrayRegion(out, 0, n < 13 ? n : 13, vals);
     return utf8_to_jstring(env, s.last_name);
 }
 

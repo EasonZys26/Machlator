@@ -33,6 +33,7 @@ template <typename Result>
 struct CompileSlot {
     std::atomic<CompileJobBase*> job;  // not null until `value` is there
     std::atomic<BuildRank> rank;       // what its draws have asked for meanwhile
+    std::atomic<uint32_t> asks;        // draws left out for want of it, the late ones counting most (next_job)
     Result value;
 
     bool pending() const { return job.load(std::memory_order_acquire) != nullptr; }
@@ -42,7 +43,8 @@ struct CompileSlot {
 // the frame stands still and leaves its cores free, so more of the threads work then (set_limits).
 //
 // A Build may have two functions more, both called under the pool's lock:
-//   uint64_t urgency() const   which of the builds of rank kWanted goes first (the largest; without it the oldest);
+//   uint64_t urgency() const   which of the builds of rank kWanted goes first: the largest, of those alike the oldest.
+//                              Without it the one most draws are left out for now;
 //   void begun(BuildRank)      a thread takes it now, at this rank.
 template <typename Build, typename Result>
 class CompilePool {
@@ -62,6 +64,8 @@ public:
         std::atomic<uint32_t> queued{0}, wanted{0}, running{0};  // now; wanted = those with a rank above kCreated
         std::atomic<uint32_t> waiting{0};                        // threads inside wait() now
         std::atomic<uint32_t> max_queued{0};
+        // Of those a draw was left out for: how many are there now, and the time from the first such draw until then.
+        std::atomic<uint64_t> wanted_done{0}, wanted_ns{0}, wanted_max_ns{0};
         // Those set aside (kAside), in none of the numbers above until a draw asks for them: how many ever, how many of them
         // were asked for, built in spare time, went away unbuilt; and how many there are now.
         std::atomic<uint64_t> aside{0}, aside_wanted{0}, aside_built{0}, aside_gone{0};
@@ -110,6 +114,7 @@ public:
             std::lock_guard lock(mtx_);
             background = background && !stopped_;
             slot.rank.store(rank, std::memory_order_relaxed);
+            slot.asks.store(0, std::memory_order_relaxed);
             slot.job.store(job, std::memory_order_release);
             queue(rank).push_back(job);
             if (rank == BuildRank::kAside) {
@@ -128,12 +133,14 @@ public:
     // Is the slot's value still missing? Its build then goes behind the last one of that rank, unless it is ahead already.
     bool missing(Slot& slot, BuildRank rank) {
         if (!slot.pending()) return false;
+        if (rank == BuildRank::kWanted) slot.asks.fetch_add(1, std::memory_order_relaxed);
         if (slot.rank.load(std::memory_order_relaxed) >= rank) return true;
         std::lock_guard lock(mtx_);
         Job* job = job_of(slot);
         if (!job) return false;
         const BuildRank was = slot.rank.load(std::memory_order_relaxed);
         if (was >= rank) return true;
+        if (rank == BuildRank::kWanted) job->wanted_at = std::chrono::steady_clock::now();
         if (!job->running) {
             remove(queue(was), job);
             queue(rank).push_back(job);
@@ -281,6 +288,7 @@ private:
         void* owner = nullptr;
         bool running = false;
         bool spare = false;  // begun in spare time: nobody has asked for it
+        std::chrono::steady_clock::time_point wanted_at{};  // the first draw left out for want of it; zero = none
     };
 
     // All of these under mtx_.
@@ -298,18 +306,22 @@ private:
     Job* next_job() {
         if (auto& needed = queue(BuildRank::kNeeded); !needed.empty()) return needed.front();
         if (auto& wanted = queue(BuildRank::kWanted); !wanted.empty()) {
-            if constexpr (requires(const Build& b) { b.urgency(); }) {
-                Job* best = nullptr;
-                uint64_t most = 0;
-                for (Job* job : wanted) {
-                    const uint64_t u = job->build.urgency();
-                    if (best && u <= most) continue;
-                    best = job;
-                    most = u;
+            Job* best = nullptr;
+            uint64_t most = 0;
+            for (Job* job : wanted) {
+                uint64_t u = 0;
+                if constexpr (requires(const Build& b) { b.urgency(); }) {
+                    u = job->build.urgency();
+                } else {
+                    // Half as much with every look: what is in the picture now goes ahead of what was in it a moment ago.
+                    u = job->slot->asks.load(std::memory_order_relaxed);
+                    job->slot->asks.store(static_cast<uint32_t>(u / 2), std::memory_order_relaxed);
                 }
-                return best;
+                if (best && u <= most) continue;
+                best = job;
+                most = u;
             }
-            return wanted.front();
+            return best;
         }
         auto& created = queue(BuildRank::kCreated);
         return created.empty() ? nullptr : created.front();
@@ -377,6 +389,15 @@ private:
             if (!spare && running_ == 0 && !any_job() && !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
             orphaned = job->slot == nullptr;
             if (!orphaned) {
+                if (job->wanted_at != std::chrono::steady_clock::time_point{}) {
+                    const auto ns = static_cast<uint64_t>(
+                        std::chrono::nanoseconds(std::chrono::steady_clock::now() - job->wanted_at).count());
+                    stats.wanted_done.fetch_add(1, std::memory_order_relaxed);
+                    stats.wanted_ns.fetch_add(ns, std::memory_order_relaxed);
+                    if (ns > stats.wanted_max_ns.load(std::memory_order_relaxed)) {
+                        stats.wanted_max_ns.store(ns, std::memory_order_relaxed);
+                    }
+                }
                 job->slot->value = value;
                 hooks_.published(job->build, job->owner);
                 job->slot->job.store(nullptr, std::memory_order_release);  // the slot is not touched after this

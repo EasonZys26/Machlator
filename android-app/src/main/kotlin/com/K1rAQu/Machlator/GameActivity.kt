@@ -215,7 +215,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var fgWindowFrames = 0L
     private var fgRate = 0.0
     // The HUD's pipeline rows: pipelines being built, queued and done (two rows; the second only while something happens).
-    private val pipeStats = LongArray(12)
+    private val pipeStats = LongArray(13)
     // The game's MetalFX upscaler (nativeGetMtlfxState): its first pass, and the HUD's FSR 4 row.
     private val mtlfxState = IntArray(9)
     // The HUD of a game from a PC: transfer rate and how many reads the phone's cache answered (runtime/vfs).
@@ -1005,7 +1005,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     /**
      * The HUD's "Pipelines" rows, every 0.5 s. Busy: what is being built (graphics / compute), how many the game stands
-     * still for right now (its draws and dispatches), what is queued (first what a left-out draw has asked for), done
+     * still for right now (its draws and dispatches), what is queued (first what a left-out draw has asked for, then the
+     * rest the game wants, then what the start has left over from earlier runs, which nothing on the screen needs), done
      * (from the driver's cache / compiled, AIR->SPIR-V translations), waits and left-out draws over the last 5 s, and the
      * last compile with its time.
      * Quiet: one short row, "Pipelines: idle, N built". Both say so when background compiling is switched off: the game then
@@ -1033,7 +1034,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         hud.pipe.text = hud.line(
             str(R.string.pipelines_building) to String.format(Locale.US, str(R.string.d_gfx_d_compute), s[0], s[1]),
             str(R.string.the_game_waits_for) to "${s[11]}",
-            str(R.string.queue) to String.format(Locale.US, str(R.string.d_first_d_background), s[2], s[3]),
+            str(R.string.queue) to (String.format(Locale.US, str(R.string.d_first_d_background), s[2], maxOf(0L, s[3] - s[12])) +
+                if (s[12] > 0L) String.format(Locale.US, str(R.string.queue_d_later), s[12]) else ""),
             str(R.string.done_2) to String.format(Locale.US, str(R.string.d_cached_d_new_d_translated), s[4], s[5], s[6]),
             *noBackground,
         )
