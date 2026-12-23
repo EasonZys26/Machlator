@@ -54,6 +54,7 @@
 
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "cold_memory.hpp"
 #include "clone_tree.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_fts.hpp"
@@ -1339,6 +1340,7 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
     (void)mask;
     void* dst = MAP_FAILED;
     if (want && (flags & kOverwrite) && (copy || mi.shared)) core::before_unmap(want, len);
+    cold::Change change(want, want && (flags & kOverwrite) ? len : 0);
     if (copy) {
         const int fixed = want ? ((flags & kOverwrite) ? MAP_FIXED : 0x100000 /* MAP_FIXED_NOREPLACE */) : 0;
         dst = ::mmap(want, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
@@ -1358,6 +1360,7 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
                  caller_text(__builtin_return_address(0)).c_str());
         return kKernFailure;
     }
+    change.unmapped();
     *address = reinterpret_cast<uint64_t>(dst) + (src & (pg - 1));
     if (cur_prot) *cur_prot = mi.prot;
     if (max_prot) *max_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
@@ -2057,6 +2060,7 @@ ssize_t recvmsg_impl(int fd, DarwinMsghdr* m, int flags) {
         hm.msg_control = ctl.data();
         hm.msg_controllen = ctl.size();
     }
+    const cold::KernelWrites kernel_writes(hm.msg_iov, hm.msg_iovlen);
     const ssize_t n = ::recvmsg(fd, &hm, msg_flags_to_host(flags));
     const int e = errno;
     if ((n >= 0 || !sockjournal_would_block(e)) && sockjournal_take(fd)) {
@@ -2221,6 +2225,7 @@ struct SocketWait {
 };
 
 ssize_t recv_impl(int fd, void* buf, size_t n, int flags) {
+    const cold::KernelWrite kernel_write(buf, n);
     const SocketWait wait(fd);
     sockaddr_storage from{};
     socklen_t from_len = sizeof(from);
@@ -2237,6 +2242,7 @@ ssize_t recv_impl(int fd, void* buf, size_t n, int flags) {
     return r;
 }
 ssize_t recvfrom_impl(int fd, void* buf, size_t n, int flags, void* addr, socklen_t* len) {
+    const cold::KernelWrite kernel_write(buf, n);
     sockaddr_storage h{};
     socklen_t hl = sizeof(h);
     const SocketWait wait(fd);

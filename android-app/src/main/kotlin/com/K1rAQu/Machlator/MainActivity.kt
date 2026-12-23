@@ -707,7 +707,8 @@ class MainActivity : Activity(), TurnedScreen {
             val java = (GameProfiles.javaOptionsByItself(game.bundleId, GameSetup.DEVICE_RAM_MB) + " " +
                 setup.javaOptions.lines().joinToString(" ") { it.trim() }).trim()
             val saving = listOfNotNull(setup.textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
-                if (setup.sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null)
+                if (setup.sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null,
+                if (setup.coldMemory()) "${RuntimeVars.COLD_MEMORY}=1" else null)
             val driverVars = if (GameProfiles.hangsWithLrz(game.bundleId)) listOf("${RuntimeVars.TURNIP_NOLRZ}=1") else emptyList()
             val env = saving + driverVars + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
                 (if (dbg) LogStorage.parseEnvVars(setup.envVars) else emptyList())

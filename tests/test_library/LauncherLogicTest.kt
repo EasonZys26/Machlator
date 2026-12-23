@@ -87,6 +87,11 @@ fun runtimeVarsTests() {
         GameProfiles.textureSideByItself(robocop, 11170) to GameProfiles.sparseHeapsByItself(robocop, 11170), 256 to true)
     eq("memory profile: nothing by itself with 16 GB",
         GameProfiles.textureSideByItself(nms, 15100) to GameProfiles.sparseHeapsByItself(robocop, 15100), 0 to false)
+    val rust = "com.Facepunch-Studios-LTD.Rust"
+    eq("memory profile: Rust, textures of 512, unused memory on storage", listOf(7400, 11170, 15100).map {
+        GameProfiles.textureSideByItself(rust, it) to GameProfiles.coldMemoryByItself(rust, it) }, listOf(512 to true, 512 to true, 0 to false))
+    eq("memory profile: unused memory stays for the others",
+        listOf(robocop, nms, "com.aspyr.civ6.steam").map { GameProfiles.coldMemoryByItself(it, 7400) }, listOf(false, false, false))
     eq("memory profile: no texture limit for another game", GameProfiles.textureSideByItself("com.aspyr.civ6.steam", 7400), 0)
     val at = java.time.LocalDateTime.of(2026, 12, 19, 23, 5, 9)
     eq("video name: plain", RecordNames.file("No Man's Sky", at), "No Man's Sky 2026-12-19_23-05-09.mp4")

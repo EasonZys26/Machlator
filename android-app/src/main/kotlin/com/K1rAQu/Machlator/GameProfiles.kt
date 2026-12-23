@@ -11,14 +11,19 @@ object GameProfiles {
     const val POE = "pathofexile"
     const val POE2 = "pathofexile2"
 
-    /** The longest side of a texture, and whether the game's heaps are backed only where used, when memory is saved. */
-    private class MemoryProfile(val textureSide: Int, val sparseHeaps: Boolean)
+    /**
+     * When memory is saved: the longest side of a texture, whether the game's heaps are backed only where used, and whether
+     * what the game does not use goes to storage.
+     */
+    private class MemoryProfile(val textureSide: Int, val sparseHeaps: Boolean, val coldMemory: Boolean = false)
 
     private val MEMORY_PROFILES = mapOf(
         "com.nacon.robocoproguecity" to MemoryProfile(256, true),       // RoboCop: Rogue City
         "com.ubisoft.assassinscreed.Red" to MemoryProfile(256, true),   // Assassin's Creed Shadows
         // No Man's Sky: 5.3 GiB of textures while a world loads (0.5.14 log), none of them in a heap.
         "uk.co.hellogames.nms" to MemoryProfile(512, false),
+        // Rust: 7.2 GB of its own and 2.5 GB of the GPU's before its menu is there (0.5.80 logs), most of it unused.
+        "com.Facepunch-Studios-LTD.Rust" to MemoryProfile(512, false, coldMemory = true),
     )
 
     private fun memoryProfile(bundleId: String): MemoryProfile? =
@@ -54,7 +59,8 @@ object GameProfiles {
 
     /**
      * Games that run out of memory on phones (by bundle id; owner, 2026-12-19): their page has a panel that saves some,
-     * smaller textures and heaps backed only where used (MACHLATOR_TEXTURE_MAX, MACHLATOR_SPARSE_HEAPS).
+     * smaller textures, heaps backed only where used, unused memory on storage (MACHLATOR_TEXTURE_MAX,
+     * MACHLATOR_SPARSE_HEAPS, MACHLATOR_COLD_MEMORY).
      */
     fun hasMemoryProfile(bundleId: String): Boolean = memoryProfile(bundleId) != null
 
@@ -68,6 +74,10 @@ object GameProfiles {
     /** And whether its heaps are backed only where used. */
     fun sparseHeapsByItself(bundleId: String, ramMb: Int): Boolean =
         savesMemoryByItself(bundleId, ramMb) && memoryProfile(bundleId)!!.sparseHeaps
+
+    /** And whether the memory it does not use goes to storage. */
+    fun coldMemoryByItself(bundleId: String, ramMb: Int): Boolean =
+        savesMemoryByItself(bundleId, ramMb) && memoryProfile(bundleId)!!.coldMemory
 
     /**
      * Games whose GPU hangs on Turnip while its LRZ is on (MACHLATOR_TURNIP_NOLRZ, configure_driver in game_runner.cpp):

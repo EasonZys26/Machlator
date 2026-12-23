@@ -35,6 +35,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_fts.cpp"
     "${RUNTIME_DIR}/darwin/sd_reads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_memory.cpp"
+    "${RUNTIME_DIR}/darwin/cold_memory.cpp"
     "${RUNTIME_DIR}/darwin/darwin_threads.cpp"
     "${RUNTIME_DIR}/darwin/darwin_sync.cpp"
     "${RUNTIME_DIR}/darwin/thread_placement.cpp"

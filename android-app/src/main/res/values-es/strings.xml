@@ -917,6 +917,8 @@
     <string name="memory">Memoria</string>
     <string name="memory_for_the_game">Memoria para el juego</string>
     <string name="memory_only_where_it_is_used">Memoria solo donde se utiliza</string>
+    <string name="cold_memory">Memoria sin usar al almacenamiento</string>
+    <string name="cold_memory_hint">Experimental. Lo que el juego no toca desde hace un rato pasa a un archivo en el almacenamiento del teléfono; si no, se queda comprimido en la RAM. Para juegos que se cierran solos por falta de memoria. Necesita varios GB libres y escribe más en el almacenamiento; lo que vuelve a hacer falta tarda un poco en volver. Se aplica cuando el juego se inicia.</string>
     <string name="memory_told_to_the_game">Memoria que se le indica al juego</string>
     <string name="menu">Menú</string>
     <string name="menu_fixed">Fijo</string>
@@ -1623,7 +1625,7 @@
     <string name="this_game_carries_no_publisher_s">Este juego no lleva la firma del editor. Antes de consumir la imagen, se verifica solo con su propia suma de verificación: no se puede comprobar de antemano que los archivos queden bien colocados. Si la imagen es difícil de volver a conseguir, consérvela.</string>
     <string name="this_game_has_one_layout_add">Este juego tiene un diseño: agrega otro en la configuración</string>
     <string name="this_game_lives_on_a_pc">Este juego está en un PC con el que este teléfono ya no está emparejado. Elimine el juego y añádalo de nuevo desde el PC.</string>
-    <string name="this_game_needs_a_lot_of">Este juego necesita mucha memoria. En teléfonos con 12 GB de RAM o menos, el ahorro de memoria se activa solo; ambos ajustes se pueden cambiar aquí.</string>
+    <string name="this_game_needs_a_lot_of">Este juego necesita mucha memoria. En teléfonos con 12 GB de RAM o menos, el ahorro de memoria se activa solo; los ajustes se pueden cambiar aquí.</string>
     <string name="this_game_needs_a_lot_of_2">Este juego necesita mucha memoria. Este teléfono tiene suficiente para iniciarlo sin el ahorro; si aun así el juego se cierra solo, active el ahorro aquí.</string>
     <string name="this_game_s_mac_build_is">La versión para Mac de este juego se describe en un formato antiguo que esta versión aún no puede leer.</string>
     <string name="this_game_will_not_run">Este juego no se ejecutará</string>

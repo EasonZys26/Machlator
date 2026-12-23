@@ -54,6 +54,7 @@
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
+#include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/playfab_party_stub.hpp"
 #include "../darwin/darwin_crt.hpp"
@@ -701,6 +702,11 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     // Memory the runtime backs at its first touch (sparse placement heaps): backed now, the access runs again.
     if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR) {
         if (auto hook = core::g_memory_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
+            errno = saved_errno;
+            return;
+        }
+        // Memory on its way to storage (cold_memory.hpp): the write waited.
+        if (darwin::cold::on_fault(info->si_addr)) {
             errno = saved_errno;
             return;
         }
@@ -3078,6 +3084,11 @@ int run_game(const RunnerConfig& cfg) {
         if (first.metal4) gfx::metal::offer_metal4(resolver);
         if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
         gfx::metal::set_library_stand_in(first.library_stand_in);
+    }
+    if (const char* v = std::getenv("MACHLATOR_COLD_MEMORY"); v && std::strcmp(v, "1") == 0) {
+        // Pages the GPU reads where the program has them must stay where they are.
+        if (first.gpu_in_game_memory) MLR_LOGI(kTag, "MACHLATOR_COLD_MEMORY=1 is not for this program: its memory is the GPU's too");
+        else darwin::start_cold_memory(cfg.data_dir);
     }
     for (bool by_exec = other_first;; by_exec = true) {
         loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);

@@ -48,6 +48,7 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
     var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
     var textureChoice: Int? = null      // RuntimeVars.TEXTURE_SIDES; null = not chosen by the player
     var sparseChoice: Boolean? = null   // only for a game with a memory profile; null = not chosen
+    var coldChoice: Boolean? = null     // the game's unused memory goes to storage; null = not chosen
     var alarmSec = 0
     var driverId = DriverStore.SYSTEM_ID
     val tuFlags = mutableSetOf<String>()
@@ -152,6 +153,7 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
         textureChoice = if (p.contains(LogStorage.KEY_TEXTURE_MAX))
             p.getInt(LogStorage.KEY_TEXTURE_MAX, 0).takeIf { it in RuntimeVars.TEXTURE_SIDES } else null
         sparseChoice = if (p.contains(LogStorage.KEY_SPARSE_HEAPS)) p.getBoolean(LogStorage.KEY_SPARSE_HEAPS, false) else null
+        coldChoice = if (p.contains(LogStorage.KEY_COLD_MEMORY)) p.getBoolean(LogStorage.KEY_COLD_MEMORY, false) else null
         if (!p.getBoolean(LogStorage.KEY_VARS_MOVED, false)) {
             // Up to 0.5.6 debug variables, which counted only in debug mode. A game with a memory profile starts with that.
             val profile = GameProfiles.hasMemoryProfile(game.bundleId)
@@ -183,6 +185,7 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
                 // Not chosen (or put back): the game's profile decides again.
                 textureChoice.let { if (it != null) putInt(LogStorage.KEY_TEXTURE_MAX, it) else remove(LogStorage.KEY_TEXTURE_MAX) }
                 sparseChoice.let { if (it != null) putBoolean(LogStorage.KEY_SPARSE_HEAPS, it) else remove(LogStorage.KEY_SPARSE_HEAPS) }
+                coldChoice.let { if (it != null) putBoolean(LogStorage.KEY_COLD_MEMORY, it) else remove(LogStorage.KEY_COLD_MEMORY) }
             }
             .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
@@ -219,6 +222,9 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
 
     fun sparseHeaps(): Boolean = GameProfiles.hasMemoryProfile(game.bundleId) && (sparseChoice ?: sparseHeapsByItself())
     fun sparseHeapsByItself(): Boolean = GameProfiles.sparseHeapsByItself(game.bundleId, DEVICE_RAM_MB)
+
+    fun coldMemory(): Boolean = coldChoice ?: coldMemoryByItself()
+    fun coldMemoryByItself(): Boolean = GameProfiles.coldMemoryByItself(game.bundleId, DEVICE_RAM_MB)
 
     fun tuDebugString(): String = TuDebugFlags.join(tuFlags, tuDebugExtra)
 

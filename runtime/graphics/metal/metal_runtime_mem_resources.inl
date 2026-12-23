@@ -2714,6 +2714,8 @@ void start_holder_search(const std::string& what, std::vector<std::pair<uint64_t
 // Memory census (once a minute from the perf log): the largest live images and buffers, and how the images split by
 // size. What a phone with less RAM must lose has to be found here first (docs/memory-8gb.md).
 void log_memory_census() {
+    static std::mutex s_one;  // the frame reports and the memory watch
+    std::lock_guard one(s_one);
     struct Img {
         uint64_t bytes;
         ImageOwner o;

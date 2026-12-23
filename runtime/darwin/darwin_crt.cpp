@@ -1,4 +1,5 @@
 #include "darwin_crt.hpp"
+#include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
 #include "darwin_tsd.hpp"
@@ -954,6 +955,7 @@ constexpr auto errno_synced = &ErrnoSync<Fn, M>::call;
 size_t darwin_fread(void* ptr, size_t size, size_t n, FILE* f) {
     size_t bytes = 0;
     if (f && !__builtin_mul_overflow(size, n, &bytes)) sd_reads_before_fread(f, bytes);
+    const machlator::darwin::cold::KernelWrite kernel_write(ptr, bytes);  // a large read goes past the stream's buffer
     errno = 0;
     size_t r = std::fread(ptr, size, n, f);
     if (r < n && errno != 0) sync_darwin_errno_from_host();
