@@ -60,6 +60,7 @@ std::string psolib_fn_path(const std::string& dir, uint64_t key) {
 // asks for after a job. g_psolib_listed: in the file, or in g_psolib_built and waiting for the next save of the cache.
 std::unordered_set<std::string> g_psolib_listed;  // guarded by g_psolib_mtx
 std::vector<std::string> g_psolib_built;         // guarded by g_psolib_mtx
+BegunPipelines* g_psolib_begun = nullptr;        // set with g_psolib_loaded; never destroyed: a compile thread may outlive exit()
 // Of a driver that keeps its pipelines itself (open_pipeline_cache): what it has there, in a list of its own.
 std::string psolib_list_path() {
     const std::string& cache_path = g_debug_opts.pipeline_cache_path;
@@ -109,6 +110,9 @@ bool psolib_load_locked() {
             std::fclose(f);
         }
     }
+    const std::string& cache_path = g_debug_opts.pipeline_cache_path;
+    g_psolib_begun = new BegunPipelines(
+        cache_path.empty() ? std::string() : std::filesystem::path(cache_path).replace_extension(".begun.txt").string());
     g_psolib_loaded = true;
     MLR_LOGI(kTag, "PSO library: %zu pipeline states, %zu functions (%s)", g_psolib_states.size(),
              g_psolib_fns.size(), dir.c_str());
@@ -2362,6 +2366,7 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
         }
     }
     VkPipeline pipe = VK_NULL_HANDLE;
+    g_psolib_begun->begin(*s.line);
     t_psolib_warmup = true;
     if (s.compute) {
         const ComputeLimits& lim = compute_limits();
@@ -2377,6 +2382,7 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
                                                 s.clamp && g_static_depth_clamp, /*cache_only=*/false, /*no_stub_retry=*/true);
     }
     t_psolib_warmup = false;
+    g_psolib_begun->end(*s.line);
     (pipe != VK_NULL_HANDLE ? count.built : count.failed).fetch_add(1);
     if (pipe == VK_NULL_HANDLE) return false;
     vkDestroyPipeline(g_vk->device(), pipe, nullptr);  // only the VkPipelineCache entry is wanted
@@ -2565,9 +2571,13 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
     res.recorded = static_cast<uint32_t>(lines.size());
     std::vector<WarmState> todo;
     std::unordered_set<uint64_t> fn_keys;
-    uint32_t legacy_lines = 0, created_only_cs = 0;
+    uint32_t legacy_lines = 0, created_only_cs = 0, never_ended = 0;
     for (const auto& l : lines) {
         if (warmed.count(l)) continue;
+        if (g_psolib_begun->left_out(l)) {
+            ++never_ended;
+            continue;
+        }
         // "C": a compute state recorded when its pipeline was compiled, also by the compiles ahead of a first dispatch
         // that most often never came (Lies of P, 0.1.55: 25 of 483 used, then 0 of 170). Only "U" (used by a
         // dispatch, 0.1.57+) is built before the game starts; a "C" state the game uses comes back as "U".
@@ -2590,6 +2600,10 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
         todo.push_back(s);
     }
     res.pending = static_cast<uint32_t>(todo.size());
+    if (never_ended) {
+        MLR_LOGW(kTag, "PSO warm-up: %u recorded pipelines are left to the game: an earlier run ended while this driver was "
+                 "building them", never_ended);
+    }
     if (created_only_cs) {
         MLR_LOGI(kTag, "PSO warm-up: %u compute states recorded at creation (before 0.1.57, not known to be used) "
                  "skipped; those a dispatch uses are recorded again", created_only_cs);

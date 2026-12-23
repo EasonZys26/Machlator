@@ -12,6 +12,7 @@
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
+#include "metal_runtime_begun_pipelines.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"

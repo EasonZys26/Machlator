@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = {
     "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
                          "runtime/graphics/metal/compile_governor.cpp"],
+    "begun_pipelines": ["tests/test_metal_logic/begun_pipelines_test.cpp"],
     "bake_skip": ["tests/test_metal_logic/bake_skip_test.cpp"],
     "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "draw_trail": ["tests/test_metal_logic/draw_trail_test.cpp"],
