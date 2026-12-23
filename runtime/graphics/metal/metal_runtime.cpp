@@ -134,6 +134,8 @@ namespace machlator::gfx::metal {
 // Pixel format audit (defined next to the kMtlFormats table).
 void audit_format_use(uint64_t mtl_fmt, uint32_t use, const char* where);
 void log_format_capabilities();
+// Are A8Unorm textures images that hold alpha here (else R8 with a swizzle)?
+bool a8_images();
 
 // The Metal runtime is one translation unit: this file holds the public functions (metal_api.hpp) and includes the
 // parts below in a fixed order; each part sees everything before it. Split in 0.1.231 without changing the compiled

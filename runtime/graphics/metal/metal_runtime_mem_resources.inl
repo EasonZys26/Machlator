@@ -658,7 +658,7 @@ void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out
     // 4-byte default, giving wrong row pitches for their blits). Depth/stencil sizes are per copied aspect.
     switch (fmt) {
         case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
-        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT:
+        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT: case kVkFormatA8:
             out_block_bytes = 1; return;
         case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
         case VK_FORMAT_R8G8_SRGB:
@@ -1761,6 +1761,24 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL s, MlrMTLTextureDescriptor* d
     return v;
 }
 
+// The VkFormat of a new texture's image: that of its pixel format. An A8Unorm texture stays R8 (mtl_image_format_to_vk)
+// where the alpha format would take something away: views in the other 8-bit formats (MTLTextureUsagePixelFormatView;
+// Vulkan keeps the alpha format in a class of its own), shader writes on a driver that cannot do them in it, a
+// buffer's memory.
+VkFormat texture_image_format(const MlrMTLTextureDescriptor* d) {
+    const VkFormat f = mtl_image_format_to_vk(d->pixel_format);
+    if (f != kVkFormatA8) return f;
+    const bool written = (d->usage & 0x26) != 0;  // ShaderWrite, RenderTarget, ShaderAtomic
+    if (!(d->usage & 0x10) && !t_tbuf_backing && (!(d->usage & 0x22) || format_supports_storage(f))) return f;
+    static std::atomic<uint32_t> s_logs{0};
+    if (written && s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW(kTag, "A8Unorm texture %llux%llu, usage 0x%llx, stays R8: passes and shaders writing it store red, not alpha",
+                 static_cast<unsigned long long>(d->width), static_cast<unsigned long long>(d->height),
+                 static_cast<unsigned long long>(d->usage));
+    }
+    return mtl_pixel_format_to_vk(d->pixel_format);
+}
+
 void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc) {
     auto* tex = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
     tex->device = dev;
@@ -1849,7 +1867,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
         }
     }
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        VkFormat vk_fmt = mtl_pixel_format_to_vk(desc->pixel_format);
+        VkFormat vk_fmt = texture_image_format(desc);
         bool is_depth = vk_format_is_depth(vk_fmt);
         VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         // Attachment usage wherever the format can be an attachment, whatever MTLTextureUsage says: Apple GPUs often
@@ -2106,6 +2124,15 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
             log_image_compression(tex->vk_img.image, vk_fmt, u, view_aspect, desc->pixel_format, list_kind,
                                   static_cast<uint32_t>(tex->width), static_cast<uint32_t>(tex->height));
             tex->img_3d = is_3d;
+            // An A8Unorm volume stored as R8 (Unity's 4x4x16 dither mask) is read through a swizzled view, as 2D ones are:
+            // up to 0.5.95 its alpha read as 1. Not one a pass draws into: attachment views have no swizzle.
+            if (is_3d && desc->pixel_format == 1 && vk_fmt == VK_FORMAT_R8_UNORM && !(desc->usage & 0x4)) {
+                if (VkImageView alpha = create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect, tex->vk_img.mip_levels, 1,
+                                                             0, 0, VK_IMAGE_VIEW_TYPE_3D, own_view_usage, true)) {
+                    vkDestroyImageView(g_vk->device(), tex->vk_img.view, nullptr);
+                    tex->vk_img.view = alpha;
+                }
+            }
             tex->array_view = is_3d ? VK_NULL_HANDLE
                                     : create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect,
                                                            tex->vk_img.mip_levels, tex->vk_img.array_layers, 0, 0,
@@ -2114,7 +2141,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
             if (is_cube) {
                 tex->cube_view = create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect, tex->vk_img.mip_levels,
                                                       tex->vk_img.array_layers, 0, 0, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
-                                                      own_view_usage);
+                                                      own_view_usage, desc->pixel_format == 1);
                 if (tex->cube_view == VK_NULL_HANDLE) {
                     MLR_LOGW(kTag, "Cube-array view creation failed (fmt=%d %ux%u layers=%u); cube sampling unbound",
                              static_cast<int>(vk_fmt), tex->vk_img.width, tex->vk_img.height, tex->vk_img.array_layers);
@@ -2511,7 +2538,9 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         levels.length = end > std::max(first, skip) ? end - std::max(first, skip) : 1;
     }
     if (t && t->vk_img.image != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        VkFormat vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
+        VkFormat vk_fmt = mtl_image_format_to_vk(v->mtl_pixel_format);
+        // An A8Unorm view of an R8 image (texture_image_format) reads through the swizzle.
+        if (vk_fmt == kVkFormatA8 && t->vk_img.format != kVkFormatA8) vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
         bool is_depth = vk_format_is_depth(vk_fmt);
         auto in_class = [&](VkFormat a, VkFormat b) {
             const std::vector<VkFormat> cls = vk::reinterpret_view_formats(a);
@@ -2597,7 +2626,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         if (t->vk_img.depth > 1 || t->img_3d) {
             // View of a 3D texture: only a 3D view of the same image is valid (no 2D-array aliasing).
             VkImageView v3d = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, 1, base_mip, 0,
-                                                   VK_IMAGE_VIEW_TYPE_3D, vusage, false, swz);
+                                                   VK_IMAGE_VIEW_TYPE_3D, vusage, v->mtl_pixel_format == 1, swz);
             v->array_view = VK_NULL_HANDLE;
             v->vk_img.view = v3d ? v3d : t->vk_img.view;
             if (t->storage && format_supports_storage(storage_fmt)) {
@@ -2625,7 +2654,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
             const bool cube_type = v->texture_type == 5 || v->texture_type == 6;
             if (cube_type && t->cube_compat && layers >= 6 && (layers % 6) == 0) {
                 v->cube_view = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, layers, base_mip, base_layer,
-                                                    VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vusage, false, swz);
+                                                    VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vusage, v->mtl_pixel_format == 1, swz);
                 if (v->cube_view) register_bindless_texture_id(v->gpu_id, v->cube_view, home, VK_NULL_HANDLE, 4);
             }
             if (cube_type && !v->cube_view) {

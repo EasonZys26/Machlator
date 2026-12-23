@@ -1413,7 +1413,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
         cba.colorWriteMask = 0;
         if (!ca || ca->pixel_format == 0) continue;
         audit_format_use(ca->pixel_format, 16u, "renderPSO.color");
-        sig.color[i] = mtl_pixel_format_to_vk(ca->pixel_format);
+        sig.color[i] = mtl_image_format_to_vk(ca->pixel_format);
         if (sig.color[i] == VK_FORMAT_UNDEFINED) {
             MLR_LOGW(kTag, "Render PSO color[%u]: pixel format %llu has no Vulkan format, slot dropped (fs=%s)", i,
                      static_cast<unsigned long long>(ca->pixel_format), fn_name_or(desc->fragment_fn, "none"));
@@ -2205,7 +2205,9 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
             const int c2 = parse_blend_fields(p, s.blend[i]);
             if (c2 < 0) return false;
             p += c2;
-            s.sig.color[i] = static_cast<VkFormat>(fmt);
+            // Recorded with another driver or another setting of MACHLATOR_A8_FORMAT: as the pipeline would be made now.
+            const bool no_a8 = fmt == static_cast<int>(kVkFormatA8) && !a8_images();
+            s.sig.color[i] = no_a8 ? VK_FORMAT_R8_UNORM : static_cast<VkFormat>(fmt);
         }
         s.sig.ds = static_cast<VkFormat>(ds);
         while (*p == ' ') ++p;

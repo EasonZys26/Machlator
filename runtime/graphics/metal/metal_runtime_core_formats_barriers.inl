@@ -111,7 +111,7 @@ bool format_supports_storage(VkFormat fmt) {
 }
 
 // sRGB formats and their UNORM bit-compatible twin (Metal's *_sRGB <-> plain pixel-format views). The same pairs are
-// the two-entry format list of vk::VkContext::create_image; R8 / RG8 sRGB are not paired (yet).
+// the two-entry format list of vk::VkContext::create_image.
 VkFormat srgb_to_unorm(VkFormat f) {
     switch (f) {
         case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
@@ -125,7 +125,8 @@ VkFormat srgb_to_unorm(VkFormat f) {
         // PixelFormatView; Metal allows sRGB <-> UNORM views without it). Until 0.1.63 the pair was missing, the image
         // was not MUTABLE_FORMAT and the view kept the sRGB format, so the shader read sRGB-decoded (darker) values
         // ("Texture view format 9 differs from image format 15", log 202839). One-way: srgb_twin of R8_UNORM /
-        // R8G8_UNORM stays themselves, so those (very common) images keep a plain single format.
+        // R8G8_UNORM stays themselves, so those (very common) images keep a plain single format, but for the
+        // textures new_texture_plain gives the sRGB format itself.
         case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
         case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
         default: return f;

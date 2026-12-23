@@ -1497,7 +1497,7 @@ uint32_t decode(VkFormat f, const uint8_t* p, float out[4]) {
     auto u32i = [&](int i) { uint32_t v; std::memcpy(&v, p + 4 * i, 4); return static_cast<float>(v); };
     auto s32i = [&](int i) { int32_t v; std::memcpy(&v, p + 4 * i, 4); return static_cast<float>(v); };
     switch (f) {
-        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SRGB: out[0] = u8(0) / 255.f; return 1;
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SRGB: case kVkFormatA8: out[0] = u8(0) / 255.f; return 1;
         case VK_FORMAT_R8_SNORM: out[0] = s8(0) / 127.f; return 1;
         case VK_FORMAT_R8_UINT: case VK_FORMAT_S8_UINT: out[0] = u8(0); return 1;
         case VK_FORMAT_R8_SINT: out[0] = s8(0); return 1;

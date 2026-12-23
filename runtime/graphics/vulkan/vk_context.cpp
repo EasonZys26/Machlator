@@ -69,6 +69,13 @@ constexpr VkStructureType kStypeMapPlacedProps = static_cast<VkStructureType>(10
 constexpr VkStructureType kStypeMapPlacedInfo = static_cast<VkStructureType>(1000272002);
 constexpr VkFlags kMapPlacedBit = 0x1;     // VK_MEMORY_MAP_PLACED_BIT_EXT
 constexpr VkFlags kUnmapReserveBit = 0x1;  // VK_MEMORY_UNMAP_RESERVE_BIT_EXT
+// VK_KHR_maintenance5, likewise (the headers of NDK r26 are 1.3.237).
+constexpr const char* kMaintenance5Ext = "VK_KHR_maintenance5";
+struct MlrMaintenance5Features {
+    VkStructureType sType = static_cast<VkStructureType>(1000470000);
+    void* pNext = nullptr;
+    VkBool32 maintenance5 = VK_FALSE;
+};
 struct MlrMemoryMapInfo {
     VkStructureType sType;
     const void* pNext;
@@ -1169,6 +1176,19 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         enable_tail = &en_eds3.pNext;
         dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
         has_dyn_depth_clamp_ = true;
+    }
+    // VK_FORMAT_A8_UNORM_KHR: MTLPixelFormatA8Unorm as an image a pass or a shader can write (mtl_image_format_to_vk).
+    MlrMaintenance5Features en_m5;
+    if (avail_set.count(kMaintenance5Ext) && props.apiVersion >= VK_API_VERSION_1_3) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q.pNext = &en_m5;
+        vkGetPhysicalDeviceFeatures2(physical_device_, &q);
+        if (en_m5.maintenance5) {
+            *enable_tail = &en_m5;
+            enable_tail = &en_m5.pNext;
+            dev_exts.push_back(kMaintenance5Ext);
+            has_a8_format_ = true;
+        }
     }
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR en_exec{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};

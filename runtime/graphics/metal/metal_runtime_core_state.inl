@@ -1477,11 +1477,25 @@ VkImageView create_2d_array_view(VkImage img, VkFormat fmt, VkImageAspectFlags a
     ivci.image = img;
     ivci.viewType = view_type;
     ivci.format = fmt;
-    if (alpha_only) {
+    if (alpha_only && fmt == VK_FORMAT_R8_UNORM) {
         ivci.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
                            VK_COMPONENT_SWIZZLE_R};
     }
-    if (swizzle) ivci.components = *swizzle;
+    if (swizzle) {
+        // Of the texture's own channels, which for an A8Unorm texture stored as R8 are the ones above.
+        const VkComponentMapping own = ivci.components;
+        const auto of = [&](VkComponentSwizzle s, VkComponentSwizzle same) {
+            switch (s) {
+                case VK_COMPONENT_SWIZZLE_IDENTITY: return same;
+                case VK_COMPONENT_SWIZZLE_R: return own.r == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.r;
+                case VK_COMPONENT_SWIZZLE_G: return own.g == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.g;
+                case VK_COMPONENT_SWIZZLE_B: return own.b == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.b;
+                case VK_COMPONENT_SWIZZLE_A: return own.a == VK_COMPONENT_SWIZZLE_IDENTITY ? s : own.a;
+                default: return s;
+            }
+        };
+        ivci.components = {of(swizzle->r, own.r), of(swizzle->g, own.g), of(swizzle->b, own.b), of(swizzle->a, own.a)};
+    }
     ivci.subresourceRange = {aspect, base_mip, std::max(1u, mips), base_layer, std::max(1u, layers)};
     VkImageViewUsageCreateInfo ivuci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     if (view_usage != 0) {

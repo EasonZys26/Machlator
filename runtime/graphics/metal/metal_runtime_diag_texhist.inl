@@ -125,7 +125,7 @@ std::vector<Chain> g_chains;                                            // under
 std::unordered_map<std::string, std::vector<size_t>> g_chain_kernels;   // kernel tag -> indices into g_chains
 uint32_t chain_bpp(int fmt) {
     switch (fmt) {
-        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_UINT: return 1;
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_UINT: case kVkFormatA8: return 1;
         case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R8G8_UNORM: return 2;
         case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM:
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:

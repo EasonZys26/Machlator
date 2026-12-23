@@ -501,6 +501,8 @@ public:
     bool depth_bias_clamp_enabled() const { return has_depth_bias_clamp_; }
     // dualSrcBlend: Metal [[color(0), index(1)]] outputs and MTLBlendFactorSource1* blend factors.
     bool dual_src_blend_enabled() const { return has_dual_src_blend_; }
+    // Images may be made in VK_FORMAT_A8_UNORM_KHR (VK_KHR_maintenance5); what the format can do is asked for apart.
+    bool a8_format_enabled() const { return has_a8_format_; }
     bool depth_clamp_dynamic_enabled() const { return has_dyn_depth_clamp_; }
     // depthClamp feature (enabled whenever offered): depthClampEnable in a pipeline's rasterization state.
     bool depth_clamp_enabled() const { return has_depth_clamp_; }
@@ -710,6 +712,7 @@ private:
     bool swapchain_input_attachment_ = false;
     bool has_occlusion_precise_ = false;
     bool has_dual_src_blend_ = false;
+    bool has_a8_format_ = false;
     bool has_dyn_depth_clamp_ = false;
     bool has_sampler_aniso_ = false;
     float max_sampler_aniso_ = 1.0f;
