@@ -188,10 +188,6 @@ bool psolib_read_file(const std::string& dir, uint64_t key, uint32_t version, Me
     std::fclose(f);
     return ok;
 }
-bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out) {
-    return psolib_read_file(dir, key, kPsoLibFnVersion, out) && psolib_fn_key_of(out) == key;
-}
-
 // The key of a vertex function with what is linked into it: `parts` = its own key, then those of the linked functions.
 uint64_t psolib_linked_key(const std::vector<uint64_t>& parts) {
     uint64_t key = parts[0];
@@ -204,26 +200,66 @@ uint64_t psolib_linked_key(const std::vector<uint64_t>& parts) {
     return key ? key : 1;
 }
 
+bool psolib_read_air(const std::string& dir, uint64_t key, MetallibFunction& out) {
+    return psolib_read_file(dir, key, kPsoLibFnVersion, out) && psolib_fn_key_of(out) == key;
+}
+// The file of a linked function: `out` without AIR, `parts` = the keys of what it was made of.
+bool psolib_read_linked(const std::string& dir, uint64_t key, MetallibFunction& out, std::vector<uint64_t>& parts) {
+    if (!psolib_read_file(dir, key, kPsoLibLinkedVersion, out) || out.bitcode.size() < 2 * sizeof(uint64_t) ||
+        out.bitcode.size() % sizeof(uint64_t) != 0) {
+        return false;
+    }
+    parts.resize(out.bitcode.size() / sizeof(uint64_t));
+    std::memcpy(parts.data(), out.bitcode.data(), out.bitcode.size());
+    out.bitcode.clear();
+    return psolib_linked_key(parts) == key;
+}
+
+// A file that does not give its function back is thrown away, and written again when the game next makes the function. The
+// library knew it by its name alone: at every start the function gave up its AIR for that file (drop_fn_sources), and what
+// needs the AIR later (a stage-in function, an argument encoder's reflection, a damaged cache entry) went without.
+void psolib_drop_damaged(const std::string& dir, uint64_t key) {
+    std::lock_guard lock(g_psolib_mtx);
+    if (!psolib_load_locked() || !g_psolib_fns.count(key)) return;
+    const std::string path = psolib_fn_path(dir, key);
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        std::fclose(f);
+        MetallibFunction fn;
+        std::vector<uint64_t> parts;
+        // Whole after all: another thread has written it meanwhile.
+        if (psolib_read_air(dir, key, fn) || psolib_read_linked(dir, key, fn, parts)) return;
+        std::remove(path.c_str());
+    } else if (errno != ENOENT) {
+        return;
+    }
+    g_psolib_fns.erase(key);
+    MLR_LOGW(kTag, "PSO library: %s is damaged or gone; it is written again when the game next asks for its function", path.c_str());
+}
+
+// The AIR of a function of the library.
+bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out) {
+    if (psolib_read_air(dir, key, out)) return true;
+    psolib_drop_damaged(dir, key);
+    return false;
+}
+
 // The SPIR-V of a function of the library, translated again or from the disk cache. `meta`: of it, without the AIR of a
 // linked one. `parts`: what that was made of, else empty.
 bool psolib_translate(const std::string& dir, uint64_t key, MetallibFunction& meta, std::vector<uint64_t>& parts,
                       std::vector<uint32_t>& spirv, std::string& err, ShaderTranslateInfo& info) {
     parts.clear();
-    if (psolib_load_fn(dir, key, meta)) return translate_air_to_spirv(meta, spirv, err, &info);
-    if (!psolib_read_file(dir, key, kPsoLibLinkedVersion, meta) || meta.bitcode.size() < 2 * sizeof(uint64_t) ||
-        meta.bitcode.size() % sizeof(uint64_t) != 0) {
+    if (psolib_read_air(dir, key, meta)) return translate_air_to_spirv(meta, spirv, err, &info);
+    if (!psolib_read_linked(dir, key, meta, parts)) {
+        psolib_drop_damaged(dir, key);
         return false;
     }
-    parts.resize(meta.bitcode.size() / sizeof(uint64_t));
-    std::memcpy(parts.data(), meta.bitcode.data(), meta.bitcode.size());
-    meta.bitcode.clear();
     std::vector<MetallibFunction> air(parts.size());
     std::vector<const MetallibFunction*> linked;
     for (size_t i = 0; i < parts.size(); ++i) {
         if (!psolib_load_fn(dir, parts[i], air[i])) return false;
         if (i != 0) linked.push_back(&air[i]);
     }
-    return psolib_linked_key(parts) == key && translate_linked_vertex_to_spirv(air[0], linked, spirv, err, &info);
+    return translate_linked_vertex_to_spirv(air[0], linked, spirv, err, &info);
 }
 
 // A game function keeps its AIR bitcode (~13 KiB average) and translated SPIR-V (~35 KiB) only while nothing else

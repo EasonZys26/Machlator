@@ -370,7 +370,7 @@ void find_in_library(Work& work) {
         keys.assign(g_psolib_fns.begin(), g_psolib_fns.end());
         for (const auto& [key, sizes] : g_psolib_cs_sizes) dispatched.insert(key);
     }
-    // Read once for each number of functions: none ever leaves the library. The first number: which kinds are looked for.
+    // Read once for each number of functions: none leaves the library but one whose file is damaged. The first number: which kinds are looked for.
     const std::string what = "functions 4 " + std::to_string(keys.size());
     const uint64_t id = PipelinePack::hash(what.data(), what.size());
     uint32_t unknown = 0, states = 0;
