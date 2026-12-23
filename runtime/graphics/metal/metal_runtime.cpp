@@ -907,13 +907,14 @@ bool skip_startup_compiling() {
     int stage = 0;
     uint32_t done = 0, total = 0;
     get_startup_progress(stage, done, total);
-    const bool shaders = stage == static_cast<int>(StartupStage::WarmupShaders);
-    if (!shaders && stage != static_cast<int>(StartupStage::WarmupPipelines)) return false;
+    const bool shaders = stage == static_cast<int>(StartupStage::WarmupShaders), effects = stage == kStartupStageParticles;
+    if (!shaders && !effects && stage != static_cast<int>(StartupStage::WarmupPipelines)) return false;
     if (g_skip_compiling.exchange(true)) return false;
     MLR_LOGI(kTag, "Compiling before the start skipped by the player at %u of %u %s: what is in work is finished first", done, total,
-             shaders ? "shaders" : "pipelines");
+             shaders ? "shaders" : effects ? "effects" : "pipelines");
     return true;
 }
+uint32_t startup_seconds_left() { return particles::g_seconds_left.load(std::memory_order_relaxed); }
 
 uint32_t pipelines_holding_frame() {
     return g_pso_pool.stats.waiting.load(std::memory_order_relaxed) +

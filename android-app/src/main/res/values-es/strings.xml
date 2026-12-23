@@ -486,7 +486,6 @@
     <string name="fire_and_aim_rt">Disparar y apuntar: RT</string>
     <string name="first_game_note">Descárgalo de una tienda, extrae una imagen .dmg, elige una carpeta con un juego o ejecuta uno desde un PC.</string>
     <string name="first_what_the_game_would_stand">Primero, aquello por lo que el juego se detendría. Se hace una vez.</string>
-    <string name="five_minutes_per_start_at_most">" Cinco minutos por inicio como máximo, el resto después."</string>
     <string name="floating">Flotante</string>
     <string name="floating_stick">Joystick flotante</string>
     <string name="floating_stick_with_run">Joystick flotante con carrera</string>
@@ -1615,6 +1614,7 @@
     <string name="the_screen_s_pass_is_cleared">La pasada de la pantalla se rellena de magenta: lo que el juego nunca cubre al dibujar sigue magenta.</string>
     <string name="the_shader_translator_s_warnings_in">Las advertencias del traductor de sombreadores en el registro, y el AIR y el SPIR-V de cada uno de esos sombreadores en la carpeta de volcados.</string>
     <string name="the_sign_in_was_not_confirmed">El inicio de sesión no fue confirmado</string>
+    <string name="the_start_waits_only_for_a">" El inicio solo espera una parte, el resto se prepara mientras juegas."</string>
     <string name="the_steam_account_of_the_stores">La cuenta de Steam de la pestaña Tiendas. Los logros, los amigos y el juego en línea funcionan a través de ella.</string>
     <string name="the_steam_client_is_not_downloaded">El cliente Steam no está descargado.</string>
     <string name="the_steam_client_is_not_downloaded_2">El cliente Steam aún no se ha descargado (Configuración, Steam): hasta entonces, el juego comienza sin conexión.</string>

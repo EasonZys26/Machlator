@@ -612,10 +612,11 @@ object MachlatorJni {
 
     // What the runtime does before the first frame: out[0] = stage (1 warm-up shaders, 2 warm-up pipelines,
     // 3 loading the game, 4 the game starts, 5 particle effects built ahead, 6 the shaders and pipelines the game would
-    // stand still for), out[1] = done, out[2] = total. In the order 6, 5, 1, 2, 3, 4.
+    // stand still for), out[1] = done, out[2] = total, out[3] = heat (0 .. 4), out[4] = seconds after which stage 5 ends at
+    // the latest (0 = with the last effect). In the order 6, 5, 1, 2, 3, 4.
     external fun nativeGetStartupProgress(out: IntArray)
 
-    // Ends stages 1 and 2: what is being compiled is finished, the game starts, the rest is compiled while it runs. In
+    // Ends stages 5, 1 and 2: what is being compiled is finished, the game starts, the rest is compiled while it runs. In
     // another stage, or a second time, the call does nothing.
     external fun nativeSkipStartupCompiling()
 

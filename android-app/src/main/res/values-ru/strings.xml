@@ -496,7 +496,6 @@
     <string name="fire_and_aim_rt">Огонь с прицелом: RT</string>
     <string name="first_game_note">Скачайте её из магазина, распакуйте образ .dmg, выберите папку с игрой или запустите игру с компьютера.</string>
     <string name="first_what_the_game_would_stand">Сначала то, ради чего игра бы останавливалась. Делается один раз.</string>
-    <string name="five_minutes_per_start_at_most">" Не дольше 5 минут за один запуск, остальное потом."</string>
     <string name="floating">Плавающий</string>
     <string name="floating_stick">Плавающий стик</string>
     <string name="floating_stick_with_run">Плавающий стик с бегом</string>
@@ -1657,6 +1656,7 @@
     <string name="the_screen_s_pass_is_cleared">Проход вывода на экран очищается пурпурным: всё, что игра не нарисовала, остаётся пурпурным.</string>
     <string name="the_shader_translator_s_warnings_in">Предупреждения переводчика шейдеров в лог, а AIR и SPIR-V каждого такого шейдера — в папку дампов.</string>
     <string name="the_sign_in_was_not_confirmed">Вход не был подтверждён</string>
+    <string name="the_start_waits_only_for_a">" Старт ждёт только часть из них, остальное собирается во время игры."</string>
     <string name="the_steam_account_of_the_stores">Аккаунт Steam со вкладки «Магазины». Через него работают достижения, друзья и сетевая игра.</string>
     <string name="the_steam_client_is_not_downloaded">Клиент Steam не скачан.</string>
     <string name="the_steam_client_is_not_downloaded_2">Клиент Steam ещё не скачан («Настройки», «Steam»): до этого игра запускается офлайн.</string>

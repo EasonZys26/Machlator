@@ -485,7 +485,6 @@
     <string name="fire_and_aim_rt">Atirar e mirar: RT</string>
     <string name="first_game_note">Baixe de uma loja, extraia uma imagem .dmg, escolha uma pasta com um jogo ou execute um jogo de um PC.</string>
     <string name="first_what_the_game_would_stand">Primeiro, o que faria o jogo parar. Feito uma vez.</string>
-    <string name="five_minutes_per_start_at_most">" Cinco minutos por inicialização no máximo, o resto depois."</string>
     <string name="floating">Flutuante</string>
     <string name="floating_stick">Analógico flutuante</string>
     <string name="floating_stick_with_run">Analógico flutuante com corrida</string>
@@ -1611,6 +1610,7 @@
     <string name="the_screen_s_pass_is_cleared">A passagem da tela é preenchida com magenta: o que o jogo nunca cobre ao desenhar continua magenta.</string>
     <string name="the_shader_translator_s_warnings_in">Os avisos do tradutor de shaders no log, e o AIR e o SPIR-V de cada shader desses na pasta de dumps.</string>
     <string name="the_sign_in_was_not_confirmed">A entrada não foi confirmada</string>
+    <string name="the_start_waits_only_for_a">" O início espera só uma parte deles, o resto é preparado enquanto você joga."</string>
     <string name="the_steam_account_of_the_stores">A conta Steam da aba Lojas. Conquistas, amigos e partidas online funcionam por ela.</string>
     <string name="the_steam_client_is_not_downloaded">O cliente Steam não foi baixado.</string>
     <string name="the_steam_client_is_not_downloaded_2">O cliente Steam ainda não foi baixado (Configurações, Steam): até lá, o jogo começa offline.</string>
