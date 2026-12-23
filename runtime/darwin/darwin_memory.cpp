@@ -590,12 +590,16 @@ extern "C" int darwin_munmap(void* addr, size_t len) {
     }
     core::before_unmap(addr, len);
     cold::Change change(addr, len);
+    // Before the munmap: after it another thread's mmap may get the same address, and its MAP_JIT region would be the
+    // one that is forgotten.
+    if (len != 0 && (reinterpret_cast<uintptr_t>(addr) & (static_cast<uintptr_t>(getpagesize()) - 1)) == 0) {
+        jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
+    }
     int r = ::munmap(addr, len);
     if (r < 0) {
         sync_darwin_errno_from_host();
     } else {
         change.unmapped();
-        jit_region_remove(reinterpret_cast<uintptr_t>(addr), len);
         note_guest_unmap(addr, len);
     }
     return r;
