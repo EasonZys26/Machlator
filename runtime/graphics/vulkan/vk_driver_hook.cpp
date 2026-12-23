@@ -204,7 +204,18 @@ int driver_ioctl_inner(int fd, int request, void* arg) {
     return r;
 }
 
+bool g_answer_polls = false;  // kgsl::poll_of; Turnip only
+
 int driver_ioctl(int fd, int request, void* arg) {
+    if (g_answer_polls) {
+        const auto req = static_cast<unsigned long>(static_cast<unsigned int>(request));
+        const kgsl::Poll p = kgsl::poll_of(kernel, fd, req, arg);
+        if (p == kgsl::Poll::kDone) return 0;
+        if (p == kgsl::Poll::kPending) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    }
     const int r = driver_ioctl_inner(fd, request, arg);
     if (r >= 0) return r;
     const int err = errno;  // the driver reads it after us
@@ -340,16 +351,22 @@ bool system_library(const char* name) {
     return false;
 }
 
+// Turnip is one library over the system's; Qualcomm's driver brings others, the first of which is returned.
+const char* foreign_library(const DriverImage& im) {
+    for (const auto* d = im.dynamic; d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag == DT_NEEDED && !system_library(im.strtab + d->d_un.d_val)) return im.strtab + d->d_un.d_val;
+    }
+    return nullptr;
+}
+
 void redirect_driver_heap(const DriverImage& im) {
     if (im.packed) {
         note(ANDROID_LOG_WARN, "driver heap: off, the driver's relocations are packed");
         return;
     }
-    for (const auto* d = im.dynamic; d->d_tag != DT_NULL; ++d) {
-        if (d->d_tag == DT_NEEDED && !system_library(im.strtab + d->d_un.d_val)) {
-            note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (this driver needs %s)", im.strtab + d->d_un.d_val);
-            return;
-        }
+    if (const char* other = foreign_library(im)) {
+        note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (this driver needs %s)", other);
+        return;
     }
     // Both ends of a block's life must come here, so every import is either known below or has no block to pass on.
     struct Import {
@@ -460,6 +477,7 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
     }
     read_chip_id_override();
     read_fault_go_on();
+    g_answer_polls = !foreign_library(im);
     redirect_driver_ioctl(im);
     if (g_params.driver_heap) redirect_driver_heap(im);
     return h;
