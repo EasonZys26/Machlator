@@ -56,10 +56,10 @@ uint64_t g_recent_submit_seq = 0;
 // noted before they are submitted), but the GPU never had it. 0 = none, or its first parts did reach the GPU.
 std::atomic<uint64_t> g_refused_seq{0};
 
+// `item` has no spaces: they stand between the items. One that the trace ends with is not written again.
 void trace_append(std::string& t, std::string_view item) {
     if (t.size() > 6000) return;
-    size_t last = t.rfind(' ');
-    if (std::string_view(t).substr(last == std::string::npos ? 0 : last + 1) == item) return;
+    if (t.ends_with(item) && (t.size() == item.size() || t[t.size() - item.size() - 1] == ' ')) return;
     if (!t.empty()) t.push_back(' ');
     t += item;
 }

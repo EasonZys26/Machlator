@@ -26,7 +26,8 @@ struct PsoLibFnHeader {
 
 std::mutex g_psolib_mtx;
 bool g_psolib_loaded = false;                       // guarded by g_psolib_mtx
-std::unordered_set<std::string> g_psolib_states;    // lines of states.txt
+std::unordered_set<std::string> g_psolib_states;    // lines of states.txt; none is ever taken out
+std::vector<const std::string*> g_psolib_order;     // the same lines as the file has them (guarded by g_psolib_mtx)
 std::unordered_set<uint64_t> g_psolib_fns;          // fn_<key>.bin files present
 size_t g_psolib_drawn_before = 0;                   // graphics states of earlier runs (guarded by g_psolib_mtx)
 // Threadgroup sizes recorded for each compute function ("C" lines), for the background compiles that build them ahead
@@ -84,7 +85,7 @@ bool psolib_load_locked() {
             if (s.size() > 2) {
                 if (s[0] == 'R') ++g_psolib_drawn_before;
                 psolib_index_compute_line(s);
-                g_psolib_states.insert(std::move(s));
+                if (const auto [it, added] = g_psolib_states.insert(std::move(s)); added) g_psolib_order.push_back(&*it);
             }
         }
         std::fclose(f);
@@ -446,7 +447,9 @@ bool save_pipeline_cache_and_list(const std::string& path) {
 // `in_cache`: the full pipeline was made just now, so the driver's cache has it.
 void psolib_add_state_locked(const std::string& line, bool in_cache) {
     if (in_cache && g_vk->pipeline_cache() != VK_NULL_HANDLE && g_psolib_listed.insert(line).second) g_psolib_built.push_back(line);
-    if (!g_psolib_states.insert(line).second) return;
+    const auto [it, added] = g_psolib_states.insert(line);
+    if (!added) return;
+    g_psolib_order.push_back(&*it);
     psolib_index_compute_line(line);
     if (!g_psolib_states_file) {
         const std::string path = g_debug_opts.pso_library_dir + "/states.txt";
@@ -2384,6 +2387,20 @@ struct RestOfTheStart {
     }
 };
 
+// As states.txt has them: first what the game came to first. They come out of a set, that is in no order at all, and up to
+// 0.5.89 were built like that: a run of Odyssey asked for 242 of 553 before their turn had come (log 195841).
+std::vector<WarmState> in_recorded_order(const std::vector<WarmState>& states) {
+    std::unordered_map<std::string_view, const WarmState*> by_line;
+    for (const WarmState& s : states) by_line.emplace(*s.line, &s);
+    std::vector<WarmState> out;
+    out.reserve(states.size());
+    std::lock_guard lock(g_psolib_mtx);
+    for (const std::string* l : g_psolib_order) {
+        if (const auto it = by_line.find(*l); it != by_line.end()) out.push_back(*it->second);
+    }
+    return out;
+}
+
 void build_rest_in_game(const std::vector<WarmState>& rest) {
     const auto work = std::make_shared<RestOfTheStart>();
     std::vector<const std::string*> lines;
@@ -2564,7 +2581,7 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
     WarmCounts count;
     std::vector<WarmState> left_states = build_warm_states(todo, true, count);
     if (how != StartupBuild::kLeast) particles::prepare(shader_files, game_follows);
-    const std::vector<WarmState> later = how == StartupBuild::kAll ? build_warm_states(rest, false, count) : rest;
+    const std::vector<WarmState> later = in_recorded_order(how == StartupBuild::kAll ? build_warm_states(rest, false, count) : rest);
     left_states.insert(left_states.end(), later.begin(), later.end());
 
     res.built = count.built.load();

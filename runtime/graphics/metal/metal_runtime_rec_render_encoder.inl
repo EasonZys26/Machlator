@@ -1374,12 +1374,21 @@ void enc_set_pso(MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLRenderPipelin
     const bool new_trace = enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != pso &&
                            enc->cmd_buf->last_traced_pso.exchange(pso, std::memory_order_relaxed) != pso;
     if (new_trace || want_pass_desc || rb_trace::on()) {
-        // "vs:<hash>+fs:<hash>" on the stack: this runs on every change of pipeline state, and the concatenated
-        // std::string was a heap allocation each time (the two tags alone fit a small string).
+        // "vs:<hash>+fs:<hash>" on the stack: this runs on every change of pipeline state, in every run. The two tags were
+        // written when their functions were made and are only copied here (up to 0.5.89 snprintf put them together).
         char tag_buf[96];
-        const int tag_len = std::snprintf(tag_buf, sizeof(tag_buf), "%s+%s", trace_fn_tag(pso->vertex_fn).c_str(),
-                                          trace_fn_tag(pso->fragment_fn).c_str());
-        const std::string_view tag(tag_buf, static_cast<size_t>(std::clamp(tag_len, 0, static_cast<int>(sizeof(tag_buf)) - 1)));
+        size_t tag_len = 0;
+        const auto add = [&](const MlrMTLFunction* fn) {
+            std::string made;
+            const char* s = !fn ? "-" : fn->trace_tag[0] ? fn->trace_tag : (made = trace_fn_tag(fn)).c_str();
+            const size_t n = std::min(std::strlen(s), sizeof(tag_buf) - tag_len);
+            std::memcpy(tag_buf + tag_len, s, n);
+            tag_len += n;
+        };
+        add(pso->vertex_fn);
+        tag_buf[tag_len++] = '+';  // a function's tag is at most 31 characters long
+        add(pso->fragment_fn);
+        const std::string_view tag(tag_buf, tag_len);
         if (new_trace) trace_cb(enc->cmd_buf, tag);
         if (rb_trace::on()) {
             rb_trace::pass_pso((enc->parallel_child && enc->parallel_root) ? enc->parallel_root : enc, tag);

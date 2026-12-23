@@ -312,6 +312,19 @@ uint64_t file_id(const std::string& path) {
     return PipelinePack::hash(id.data(), id.size());
 }
 
+// Takes out of `keys` (functions of the PSO library) those the function index knows to be no kernel of a kind `wanted`: their
+// files are not opened. All of Path of Exile 2's, 11 862 to 13 867, took 2.9 to 3.7 s of a start (0.5.69 - 0.5.72), again at
+// each start after a run that had made a new function. In two of those four starts the index knew four in five of them, in
+// the other two none: it is empty at the first start with a new translator, and then all are opened.
+template <typename Wanted>
+void leave_out_known(std::vector<uint64_t>& keys, Wanted&& wanted) {
+    std::unordered_set<uint64_t> others;
+    g_fn_index.each([&](const FunctionRecord& r) {
+        if (r.stage != static_cast<uint8_t>(ShaderStage::Compute) || !wanted(static_cast<KernelKind>(r.kind))) others.insert(r.key);
+    });
+    std::erase_if(keys, [&others](uint64_t key) { return others.count(key) != 0; });
+}
+
 // The kernels of the PSO library by key_of(): which the game has made, and the group sizes it has dispatched them with.
 struct Known {
     std::unordered_set<uint64_t> made;
@@ -320,13 +333,14 @@ struct Known {
 Known known_kernels() {
     Known out;
     const std::string& dir = g_debug_opts.pso_library_dir;
-    std::unordered_set<uint64_t> keys;
+    std::vector<uint64_t> keys;
     std::unordered_map<uint64_t, std::vector<std::array<uint32_t, 3>>> sizes;
     {
         std::lock_guard lock(g_psolib_mtx);
-        keys = g_psolib_fns;
+        keys.assign(g_psolib_fns.begin(), g_psolib_fns.end());
         sizes = g_psolib_cs_sizes;
     }
+    leave_out_known(keys, [](KernelKind k) { return k != KernelKind::None; });
     for (const uint64_t key : keys) {
         PsoLibFnHeader h{};  // first, for most are no kernels
         if (FILE* f = std::fopen(psolib_fn_path(dir, key).c_str(), "rb")) {
@@ -360,6 +374,11 @@ void find_in_library(Work& work) {
     uint32_t unknown = 0, states = 0;
     if (keys.empty() || g_pack.file_is_done(id, &unknown, &states)) return;
     const int64_t t0 = steady_now_ns();
+    const size_t all = keys.size();
+    // build() takes none whose AIR is of another kind than its name says, so the index's kind is enough to leave one out.
+    leave_out_known(keys, [](KernelKind k) {
+        return k == KernelKind::EffectStart || k == KernelKind::EffectStep || k == KernelKind::GraphStep || k == KernelKind::GraphOther;
+    });
     uint32_t found = 0, used = 0, settled = 0;
     std::vector<Kernel> kernels;
     bool graphs = false;  // else those of kind GraphOther are another engine's, and may be any number of anything
@@ -395,9 +414,10 @@ void find_in_library(Work& work) {
     const auto others = std::count_if(kernels.begin(), kernels.end(), [](const Kernel& k) { return k.kind == KernelKind::GraphOther; });
     std::stable_sort(kernels.begin(), kernels.end(), [](const Kernel& a, const Kernel& b) { return a.bytes > b.bytes; });
     if (found) {
-        MLR_LOGI(kTag, "Particle kernels: %u among %zu functions of earlier runs (%.0f ms): %u used by the game "
-                 "before, %u settled, %zu to build (%lld of them without group memory)", found, keys.size(),
-                 static_cast<double>(steady_now_ns() - t0) * 1e-6, used, settled, kernels.size(), static_cast<long long>(others));
+        MLR_LOGI(kTag, "Particle kernels: %u among %zu functions of earlier runs (%.0f ms, %zu files read): %u used by the game "
+                 "before, %u settled, %zu to build (%lld of them without group memory)", found, all,
+                 static_cast<double>(steady_now_ns() - t0) * 1e-6, keys.size(), used, settled, kernels.size(),
+                 static_cast<long long>(others));
     }
     std::move(kernels.begin(), kernels.end(), std::back_inserter(work.kernels));
 }
