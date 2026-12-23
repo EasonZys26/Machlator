@@ -1550,7 +1550,11 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
             if (std::fgets(buf, sizeof(buf), f)) have.assign(buf, std::strcspn(buf, "\r\n"));
             std::fclose(f);
         }
-        if (have != want) {
+        std::string was = have.empty() ? "unmarked" : have;
+        if (have == want && !constexpr_sampler_registry_whole((root / cur_name).string())) {
+            was = "without a whole list of its samplers";
+        }
+        if (was != want) {
             size_t removed = 0, kept_caches = 0;
             const std::string keep = std::string(kGpuFaultFile).substr(1);
             // The driver's pipeline cache stays (2026-12-08): the driver finds an entry by the SPIR-V it was compiled
@@ -1584,7 +1588,7 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
             }
             MLR_LOGI(kTag, "Shader cache: translator %s (cache was %s): %zu cached entries removed, modules are "
                      "translated anew; %zu driver pipeline cache file(s) kept (unchanged shaders keep their compiled "
-                     "pipelines)", want, have.empty() ? "unmarked" : have.c_str(), removed, kept_caches);
+                     "pipelines)", want, was.c_str(), removed, kept_caches);
         } else {
             MLR_LOGI(kTag, "Shader cache: translator %s, cache matches", want);
         }
@@ -1671,6 +1675,10 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
         g_gpu_fault_deny = std::move(deny);
         g_gpu_fault_strikes = std::move(strikes);
         g_gpu_fault_driver = driver_tag;
+    }
+    {
+        std::lock_guard lock(g_words_at_mtx);
+        g_words_at.clear();  // what a cache emptied above had
     }
     MLR_LOGI(kTag, "Shader cache v%u at %s (%zu cached modules)", kShaderCacheVersion, dir.c_str(), existing);
     constexpr_sampler_registry_open(dir);  // the slots cached modules name (constexpr_sampler.hpp)
