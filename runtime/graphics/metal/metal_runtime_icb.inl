@@ -282,6 +282,7 @@ void check_batches(MlrMTLRenderCommandEncoder* enc, uint64_t heads, uint64_t arg
     if (pipe == VK_NULL_HANDLE) return;
     const CheckPush push{heads, args, kMostBatchDraws, 0};
     RecGuard rg(enc->rec);
+    pass_overlap::wait_locked(enc);  // it reads tables and writes the counts
     VkCommandBuffer cmd = enc->rec->cmd;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(push), &push);
@@ -566,6 +567,7 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
 
     RecGuard rg(enc->rec);
     MlrMTLCommandBuffer* rec = enc->rec;
+    pass_overlap::wait_locked(enc);  // the unpack writes its lists
     VkCommandBuffer cmd = rec->cmd;
     // The game's shader writes (records, ranges) and the previous execution's indirect reads -> the unpack.
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

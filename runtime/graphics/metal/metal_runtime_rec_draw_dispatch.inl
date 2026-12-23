@@ -1220,6 +1220,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
         auto end_pass = [&]() {
             vis_end_active_locked(enc);  // inside the pass that began it
             vkCmdEndRenderPass(enc->cmd_buf->cmd);
+            const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->vis_buf;
             for (uint32_t i = 0; i < enc->shadow3d_n; ++i) shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d[i]);
             enc->shadow3d_n = 0;
             for (uint32_t i = 0; i < enc->resolve_n; ++i) msaa_resolve::store(enc->cmd_buf, enc->resolves[i]);
@@ -1228,6 +1229,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             resolve_visibility_results_locked(enc);
             enc->cmd_buf->enc_since_rp = 0;
             enc->cmd_buf->last_rp_att_hash = enc->att_hash;
+            if (pass_overlap::on()) pass_overlap::pass_ended_locked(enc, left_more);
             if (bc_wanted(enc->cmd_buf)) {
                 if (g_bc_forensic) {
                     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

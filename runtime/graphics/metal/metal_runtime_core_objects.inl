@@ -255,6 +255,8 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     std::vector<uint64_t> linked_keys;
     // Arm's Mali: what was found out about the kernel's barriers (group_parts::Rule); 0 = not looked at.
     std::atomic<uint8_t> group_rule{0};
+    // Arm's Mali, MACHLATOR_PASS_OVERLAP: pass_overlap::Access bits; 0 = not looked at.
+    std::atomic<uint8_t> memory_access{0};
     // particles::recognise: one of the kernels built before the start, and its key in their file.
     KernelKind kind = KernelKind::None;
     uint64_t pack_key = 0;
@@ -660,6 +662,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // next pass directly follows it) and that pass's attachment hash.
     uint32_t enc_since_rp = 1;
     uint64_t last_rp_att_hash = 0;
+    pass_overlap::Chain overlap_chain{};  // Mali: may the next pass's vertex work go beside this one's fragments
     // Pipeline state last added to this command buffer's fault trace (trace_cb collapses repeats anyway): repeated
     // binds of one PSO skip the trace's string building and lock. Atomic: parallel sub-encoders share the buffer.
     std::atomic<const void*> last_traced_pso{nullptr};

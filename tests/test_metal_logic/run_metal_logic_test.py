@@ -37,6 +37,7 @@ TESTS = {
     "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
+    "pass_overlap": ["tests/test_metal_logic/pass_overlap_test.cpp"],
     "present_fit": ["tests/test_metal_logic/present_fit_test.cpp"],
     "present_pacing": ["tests/test_metal_logic/present_pacing_test.cpp"],
     "pso_wait": ["tests/test_metal_logic/pso_wait_test.cpp"],
