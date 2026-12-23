@@ -26,6 +26,7 @@
 #include "metal_runtime_pso_wait.hpp"
 #include "metal_runtime_driver_crowd.hpp"
 #include "metal_runtime_present_pacing.hpp"
+#include "metal_runtime_queued_uploads.hpp"
 #include "metal_runtime_readback_run.hpp"
 #include "metal_runtime_span_index.hpp"
 #include "metal_runtime_staging_pool.hpp"
