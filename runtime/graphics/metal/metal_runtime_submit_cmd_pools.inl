@@ -37,6 +37,7 @@ struct CmdOwnedHandles {
     std::vector<VkFramebuffer> fbs;
     VkCommandPool pool = VK_NULL_HANDLE;   // the primary's pool: cmd and prior_cmds
     std::vector<VkCommandBuffer> prior_cmds;
+    std::vector<uint8_t> prior_alone;  // for each: nothing goes into the same vkQueueSubmit behind it (it ends in heavy compute)
     std::vector<SecondaryCmd> secondaries;  // parallel sub-encoders, executed by cmd / prior_cmds
 };
 struct RetiredCmdBatch {

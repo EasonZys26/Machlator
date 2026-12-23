@@ -843,6 +843,9 @@ void init_gpu_timestamps(VkDevice dev) {
     MLR_LOGI(kTag, "GPU timestamps on: period %.3f ns, %u valid bits", g_ts_period_ns, bits);
 }
 
+// The first unit of a chunk that began with the wait for an MTLEvent (start_next_chunk_locked): work of other command buffers.
+constexpr const char* kEventWaitUnit = "wait for an event";
+
 // Completion thread, after the command buffer's fence signalled.
 void gpu_timing_collect(uint64_t submit_seq) {
     if (g_ts_pool == VK_NULL_HANDLE || !g_vk) return;
@@ -881,10 +884,7 @@ void gpu_timing_collect(uint64_t submit_seq) {
     auto span_ms = [](uint64_t a, uint64_t b) {
         return b >= a ? static_cast<double>(b - a) * g_ts_period_ns * 1e-6 : 0.0;
     };
-    const double cb_ms = span_ms(ts.front(), ts.back());
-    // Sampled profiling: one frame in kProfileEvery carries timestamps; scale to an every-frame estimate.
-    const double sample_scale = g_bc_forensic ? 1.0 : static_cast<double>(kProfileEvery);
-    g_gpu_busy_ns_total.fetch_add(static_cast<uint64_t>(cb_ms * 1e6 * sample_scale), std::memory_order_relaxed);
+    double cb_ms = span_ms(ts.front(), ts.back());
     std::vector<std::pair<double, uint32_t>> units;
     units.reserve(seqs.size() - 1);
     for (size_t i = 1; i < seqs.size(); ++i) units.emplace_back(span_ms(ts[i - 1], ts[i]), seqs[i]);
@@ -893,8 +893,18 @@ void gpu_timing_collect(uint64_t submit_seq) {
     all.reserve(units.size());
     {
         std::lock_guard lock(g_trace_mtx);
-        for (const auto& [ms, s] : units) all.emplace_back(ms, g_bc_desc[s % kBcSlots].substr(0, 240));
+        for (const auto& [ms, s] : units) {
+            const std::string& desc = g_bc_desc[s % kBcSlots];
+            if (desc == kEventWaitUnit) {
+                cb_ms -= ms;
+            } else {
+                all.emplace_back(ms, desc.substr(0, 240));
+            }
+        }
     }
+    // Sampled profiling: one frame in kProfileEvery carries timestamps; scale to an every-frame estimate.
+    const double sample_scale = g_bc_forensic ? 1.0 : static_cast<double>(kProfileEvery);
+    g_gpu_busy_ns_total.fetch_add(static_cast<uint64_t>(std::max(cb_ms, 0.0) * 1e6 * sample_scale), std::memory_order_relaxed);
     std::vector<std::pair<double, std::string>> named;
     {
         std::vector<size_t> order(all.size());

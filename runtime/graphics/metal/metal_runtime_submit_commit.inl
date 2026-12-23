@@ -237,16 +237,29 @@ void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
     rb_trace::resolve_args(cb, false);  // diagnostic: kernel argument tables as the game left them at commit
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted, also while it is held below
     // Behind a buffer the game enqueued earlier and has not committed yet: submitted when that one is (enqueue_order).
-    const bool held = enqueue_order::hold(cb);
-    if (!held) cb_commit_now(cb);
+    const bool held = enqueue_order::hold(cb) || !cb_commit_now(cb);
     enqueue_order::release_ready();
     // "GPU polls" statistics (a held buffer is counted when it is submitted on another thread: not here).
     gpu_polls_commit(held ? nullptr : cb);
 }
 
-// The commit itself, for a buffer whose turn it is. Runs on the thread that called -commit, or, for a buffer that
-// was held, on the thread that committed the buffer it waited for.
-void cb_commit_now(MlrMTLCommandBuffer* cb) {
+namespace mtl_events {
+bool admit(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_event_order.inl
+}
+void cb_commit_final(MlrMTLCommandBuffer* cb, PendingPresent& pp);
+// The commit of a buffer whose turn it is by -enqueue. Runs on the thread that called -commit, or, for a buffer that
+// was held, on the thread that committed the buffer it waited for. False: MTLEvents decide when it goes (mtl_events), it may
+// be submitted already or not.
+bool cb_commit_now(MlrMTLCommandBuffer* cb) {
+    if (!mtl_events::admit(cb)) return false;
+    PendingPresent pp;
+    cb_commit_final(cb, pp);
+    if (pp.active) present_after_commit(pp);
+    return true;
+}
+
+// The commit itself. The caller presents what is in `pp` (present_after_commit).
+void cb_commit_final(MlrMTLCommandBuffer* cb, PendingPresent& pp) {
     cb->commit_tid = static_cast<int32_t>(gettid());
     machlator::darwin::placement::note_commit();
     cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
@@ -260,7 +273,6 @@ void cb_commit_now(MlrMTLCommandBuffer* cb) {
         }
     }
     cb->presents = cb->pending_present != nullptr;
-    PendingPresent pp;
     // Frame generation: what the engine plans for this frame and a swapchain image per generated frame. Before the
     // recording lock, because the wait for an image can take a display refresh.
     fg_present::Frame fg_frame;
@@ -284,7 +296,6 @@ void cb_commit_now(MlrMTLCommandBuffer* cb) {
         reap_completed_cmds();
         reap_released_resources();
     }
-    if (pp.active) present_after_commit(pp);
 }
 
 // Submission number and the bookkeeping that must follow submission order (first part of the g_submit_mtx section).
@@ -338,6 +349,10 @@ void cb_complete_unsubmitted_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& 
         retire_cmd_batch(std::move(sems));
     }
     fg_frame.count = 0;
+    if (cb->chunks_sent != 0) {  // its first parts went ahead (mtl_events): the GPU may still be at them
+        std::lock_guard qlock(g_vk->queue_mutex());
+        vkQueueWaitIdle(g_vk->graphics_queue());
+    }
     cb_drop_unsubmitted(cb);
     enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/false);
 }
@@ -442,6 +457,34 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
     if (cb->pending_present) flash_probe::record_locked(cb, present_sync);
 }
 
+// Does what the game recorded write a swapchain image? Else only the present's own work at the end of the buffer does.
+bool cb_draws_to_swapchain(const MlrMTLCommandBuffer* cb) { return cb->swap_direct || cb->swap_passes > 0; }
+
+// Submits the chunks [from, to) of a command buffer (queue lock held): one vkQueueSubmit up to each chunk that ends in heavy
+// compute (prior_alone), and one for the rest. `first_wait`: the semaphore the first of them waits for, null once one did.
+// `taken` counts the chunks the driver accepted.
+VkResult submit_chunks_locked(const CmdOwnedHandles& h, size_t from, size_t to, VkSemaphore& first_wait, size_t& taken) {
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    while (from < to) {
+        size_t end = from + 1;
+        while (end < to && !h.prior_alone[end - 1]) ++end;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        if (first_wait != VK_NULL_HANDLE) {
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &first_wait;
+            si.pWaitDstStageMask = &wait_stage;
+        }
+        si.commandBufferCount = static_cast<uint32_t>(end - from);
+        si.pCommandBuffers = h.prior_cmds.data() + from;
+        const VkResult r = vkQueueSubmit(g_vk->graphics_queue(), 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) return r;
+        first_wait = VK_NULL_HANDLE;
+        taken += end - from;
+        from = end;
+    }
+    return VK_SUCCESS;
+}
+
 // The rest of the g_submit_mtx section of a commit whose recording has ended (vkEndCommandBuffer done).
 void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::Frame& fg_frame)
     MLR_REQUIRES(g_submit_mtx) {
@@ -452,7 +495,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     // The buffer's earlier chunks, pool and parallel sub-encoders (recording of `cb` has ended: nothing adds to them).
     CmdOwnedHandles owned = take_cmd_handles(cb);
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    bool acquire_pending = (cb->acquire_sem != VK_NULL_HANDLE);
+    bool acquire_pending = cb->acquire_sem != VK_NULL_HANDLE && !cb->acquire_waited;
     trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
     gpu_timing_note_submit(cb->submit_seq);
     // The semaphores the main submission signals, taken before the queue lock (R6: from the free list when it has one).
@@ -471,22 +514,19 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         while (qw > mx && !g_stat_qlock_wait_max_ns.compare_exchange_weak(mx, qw, std::memory_order_relaxed)) {
         }
     }
-    size_t parts_taken = 0;  // chunks of this command buffer the driver has accepted
-    if (!owned.prior_cmds.empty()) {
-        for (VkCommandBuffer pcmd : owned.prior_cmds) {
-            VkSubmitInfo psi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            if (acquire_pending) {
-                psi.waitSemaphoreCount = 1;
-                psi.pWaitSemaphores = &cb->acquire_sem;
-                psi.pWaitDstStageMask = &wait_stage;
-                acquire_pending = false;
-            }
-            psi.commandBufferCount = 1;
-            psi.pCommandBuffers = &pcmd;
-            sub_res = vkQueueSubmit(g_vk->graphics_queue(), 1, &psi, VK_NULL_HANDLE);
-            if (sub_res != VK_SUCCESS) break;
-            ++parts_taken;
-        }
+    // The chunks not submitted yet. The last vkQueueSubmit takes those that were cut for an event along ([own, end)), unless it
+    // waits for the swapchain image, which they do not touch.
+    const size_t n_prior = owned.prior_cmds.size();
+    size_t parts_taken = cb->chunks_sent;  // chunks of this command buffer the driver has accepted
+    size_t own = n_prior;
+    if (!acquire_pending) {
+        while (own > cb->chunks_sent && !owned.prior_alone[own - 1]) --own;
+    }
+    {
+        const bool early = acquire_pending && cb_draws_to_swapchain(cb);
+        VkSemaphore first_wait = early ? cb->acquire_sem : VK_NULL_HANDLE;
+        sub_res = submit_chunks_locked(owned, cb->chunks_sent, own, first_wait, parts_taken);
+        if (early && first_wait == VK_NULL_HANDLE) acquire_pending = false;
     }
     if (sub_res == VK_SUCCESS) {
         // Waits: this frame's swapchain image (unless an earlier chunk already waited) and the images of the
@@ -501,8 +541,13 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         VkSemaphore signal_sems[1 + fg_present::kMaxGen];
         uint32_t n_signal = 0;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cb->cmd;
+        std::vector<VkCommandBuffer> with_own;
+        if (own < n_prior) {
+            with_own.assign(owned.prior_cmds.begin() + static_cast<ptrdiff_t>(own), owned.prior_cmds.end());
+            with_own.push_back(cb->cmd);
+        }
+        si.commandBufferCount = with_own.empty() ? 1 : static_cast<uint32_t>(with_own.size());
+        si.pCommandBuffers = with_own.empty() ? &cb->cmd : with_own.data();
         if (cb->pending_present) {
             if (cb->render_done_sem == VK_NULL_HANDLE) {
                 cb->render_done_sem = new_done;

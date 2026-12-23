@@ -990,7 +990,7 @@ MTLSizeAndAlign heap_tex_texel_size_and_align(const MlrMTLTextureDescriptor* d) 
     return {total, kAlign};
 }
 
-// -newFence, -newEvent: all work runs on one queue, in order, so nothing waits on them.
+// -newFence: the work of one MTLCommandQueue runs in order, so nothing waits on it. (-newEvent: mtl_events::new_event.)
 void* dev_new_opaque_obj(MlrMTLDevice*, objc::SEL) {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("MLRMTLFence", objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));

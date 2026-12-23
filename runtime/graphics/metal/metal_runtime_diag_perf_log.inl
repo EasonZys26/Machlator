@@ -618,10 +618,10 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         static uint64_t s_cl = 0;
         const uint64_t cl = ev_order::g_cpu_late.load(std::memory_order_relaxed);
         MLR_LOGI(kTag, "Event order %.1fs: %llu shared-event waits committed, %llu of them before their signal, %llu "
-                 "set later by the CPU | plain MTLEvent (ignored): %llu waits, %llu signals", secs,
+                 "set later by the CPU | plain MTLEvent: %llu waits, %llu signals: %s", secs,
                  static_cast<unsigned long long>(w - s_w), static_cast<unsigned long long>(we - s_we),
                  static_cast<unsigned long long>(cl - s_cl), static_cast<unsigned long long>(pw - s_pw),
-                 static_cast<unsigned long long>(ps - s_ps));
+                 static_cast<unsigned long long>(ps - s_ps), mtl_events::take_stats().c_str());
         s_cl = cl;
         s_w = w;
         s_we = we;

@@ -1456,6 +1456,7 @@
     <string name="supported_the_game_was_checked_and">Supported: the game was checked and plays on a phone</string>
     <string name="sure">Sure?</string>
     <string name="switch_ao_tile">Cyberpunk 2077, speed test: soft shadows in corners (ambient occlusion) are computed in smaller blocks. The picture should stay the same.</string>
+    <string name="switch_event_order">On by default: when a game uses two command queues, their work runs in the order it asks for with its events (MTLEvent). \"0\" = in the order it is handed in, as up to 0.5.90, to compare the picture.</string>
     <string name="switch_host_prologue">On by default: compute work waits for what the processor wrote. Without the tick the wait is left out, which may save a little time on Adreno. If the picture breaks, put the tick back.</string>
     <string name="switch_over">Switch</string>
     <string name="switch_probe_skip">Cyberpunk 2077, speed test: extra hidden views of braindances are not drawn. Look for missing reflections or lighting.</string>

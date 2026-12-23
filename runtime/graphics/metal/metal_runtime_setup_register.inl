@@ -133,7 +133,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_device, "heapBufferSizeAndAlignWithLength:options:", reinterpret_cast<objc::IMP>(&dev_heap_size_and_align));
     objc::register_method(g_cls_device, "heapTextureSizeAndAlignWithDescriptor:", reinterpret_cast<objc::IMP>(&dev_heap_tex_size_and_align));
     objc::register_method(g_cls_device, "newFence", reinterpret_cast<objc::IMP>(&dev_new_opaque_obj));
-    objc::register_method(g_cls_device, "newEvent", reinterpret_cast<objc::IMP>(&dev_new_opaque_obj));
+    objc::register_method(g_cls_device, "newEvent", reinterpret_cast<objc::IMP>(&mtl_events::new_event));
     objc::register_method(g_cls_device, "newTextureWithDescriptor:", reinterpret_cast<objc::IMP>(&dev_new_texture));
     objc::register_method(g_cls_device, "newDefaultLibrary", reinterpret_cast<objc::IMP>(&dev_new_default_library));
     objc::register_method(g_cls_device, "newDefaultLibraryWithBundle:error:", reinterpret_cast<objc::IMP>(&dev_new_default_library_bundle));
@@ -2373,7 +2373,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             while (prev < val && !ev->encoded_max.compare_exchange_weak(prev, val, std::memory_order_relaxed)) {}
             cb_queue_event_signal(cb, ev, &ev->signaled_value, val);
         } else if (ev) {
-            ev_order::g_plain_signals.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent): ignored
+            ev_order::g_plain_signals.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent)
+            mtl_events::encode_signal(cb, ev, val);
         }
     }));
     g_signal_after_submitted = +[](void* event, uint64_t val) {
@@ -2385,12 +2386,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         gpu_polls::signals.fetch_add(1, std::memory_order_relaxed);
         return true;
     };
-    // Same-queue waits are satisfied by submission order (every command buffer starts with a full
+    // MTLSharedEvent: same-queue waits are satisfied by submission order (every command buffer starts with a full
     // memory barrier); a value only the CPU will set later cannot be waited for on the GPU here. Since 0.1.242 the
     // present of such a command buffer is held until the value is reached (PresentGate, ev_order::on_commit).
     objc::register_method(g_cls_cmd_buf, "encodeWaitForEvent:value:", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer* cb, objc::SEL, ExtraMetalTypes::SharedEvent* ev, uint64_t val) {
         if (ev && ev->isa != ExtraMetalTypes::cls_shared_event()) {
-            ev_order::g_plain_waits.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent): ignored
+            ev_order::g_plain_waits.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent)
+            mtl_events::encode_wait(cb, ev, val, /*in_front=*/false);
             return;
         }
         if (ev) cb_queue_event_wait(cb, ev, &ev->signaled_value, val);
@@ -3066,6 +3068,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             note_other_work(be->cmd_buf);
         } else {
             be->cmd_buf->tex_copies.fetch_add(1, std::memory_order_relaxed);
+            be->cmd_buf->chunk_work.store(true, std::memory_order_relaxed);
         }
         if (src->mip_skip || dst->mip_skip) {
             // Levels one of the two images goes without (texture_mip_skip). With the same limit for both, a level is in
@@ -4280,7 +4283,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }
     // MTLFence: GPU ordering between encoders of one queue. Accepted and not recorded: this runtime orders encoders
     // itself (render pass dependencies, the barriers at the end of compute / blit work and before the first dispatch
-    // after other work, a full barrier at every command buffer start), as it does for MTLEvent waits.
+    // after other work, a full barrier at every command buffer start). MTLEvents, which order several queues: mtl_events.
     {
         static std::atomic<uint32_t> s_fence_logs{0};
         auto fence_note = [](const char* what) {

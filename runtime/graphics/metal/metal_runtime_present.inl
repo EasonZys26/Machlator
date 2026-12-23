@@ -769,10 +769,15 @@ bool take_returned_image(ReturnedImage& out) MLR_REQUIRES(g_swapchain_op_mtx) {
 // Metal's nextDrawable gives up after one second and returns nil. Here a frame can take that long on the GPU while
 // nothing is wrong, so the limit is longer; without one, a game holding every drawable stopped here for ever.
 constexpr int64_t kAcquireGiveUpNs = 3'000'000'000;
+// After this long a present that stands for an MTLEvent goes without it: its image may be the one missing here.
+constexpr int64_t kAcquireLetGoNs = 100'000'000;
+namespace mtl_events {
+void let_present_go();  // metal_runtime_submit_event_order.inl
+}
 
 // `sem` may come back changed (a returned image brings its own, or none).
 bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, AcquiredFrom& from) {
-    const int64_t give_up = mono_now_ns() + kAcquireGiveUpNs;
+    const int64_t begin = mono_now_ns(), give_up = begin + kAcquireGiveUpNs;
     for (;;) {
         const int64_t t0 = mono_now_ns();
         {
@@ -796,6 +801,7 @@ bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, Acqu
         if (res != VK_TIMEOUT && res != VK_NOT_READY) return false;
         if (g_surface_lost.load(std::memory_order_acquire)) return false;
         if (t0 > give_up) return false;
+        if (t0 > begin + kAcquireLetGoNs) mtl_events::let_present_go();
         acquire_retry_pause(t0);
     }
 }

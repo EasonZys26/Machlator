@@ -1415,6 +1415,7 @@
     <string name="supported_the_game_was_checked_and">Compatível: o jogo foi verificado e funciona no telefone</string>
     <string name="sure">Tem certeza?</string>
     <string name="switch_ao_tile">Cyberpunk 2077, teste de velocidade: as sombras suaves nos cantos (ambient occlusion) são calculadas em blocos menores. A imagem deve continuar igual.</string>
+    <string name="switch_event_order">Ligado por padrão: quando um jogo usa duas filas de comandos, o trabalho delas segue a ordem que ele pede com seus eventos (MTLEvent). \"0\" = na ordem de entrega, como até a 0.5.90, para comparar a imagem.</string>
     <string name="switch_host_prologue">Ativado por padrão: o trabalho de computação espera o que o processador escreveu. Sem a marca, não há espera, o que pode poupar um pouco de tempo em Adreno. Se a imagem quebrar, marque de novo.</string>
     <string name="switch_over">Mudar</string>
     <string name="switch_probe_skip">Cyberpunk 2077, teste de velocidade: vistas ocultas extras das neurodanças não são desenhadas. Veja se faltam reflexos ou iluminação.</string>

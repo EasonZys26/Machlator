@@ -479,7 +479,11 @@ void take_waits(Queue* q, MlrMTLCommandBuffer* cb) {
         waits.swap(q->waits);
     }
     for (auto& [ev, value] : waits) {
-        if (g_wait) g_wait(cb, nullptr, ev, value);  // keeps the event itself
+        if (static_cast<objc::ObjcObject*>(ev)->isa == mtl_events::event_class()) {
+            mtl_events::encode_wait(cb, ev, value, /*in_front=*/true);
+        } else if (g_wait) {
+            g_wait(cb, nullptr, ev, value);  // keeps the event itself
+        }
         release(ev);
     }
 }
@@ -499,6 +503,7 @@ void queue_commit(Queue* q, SEL, CommandBuffer* const* list, uint64_t count, Com
         if (MlrMTLCommandBuffer* cb = new_classic(classic_queue())) cbs.push_back(cb);
         if (cbs.empty()) return;
     }
+    for (MlrMTLCommandBuffer* cb : cbs) cb->queue = q;  // what waits for an event holds back this queue, not all of them
     take_waits(q, cbs.front());
     if (told) {
         auto* call = new FeedbackCall;
@@ -528,6 +533,7 @@ void queue_signal(Queue* q, SEL, void* event, uint64_t value) {
     if (!waits && g_signal_after_submitted && g_signal_after_submitted(event, value)) return;
     objc::AutoreleasePoolScope pool;
     if (MlrMTLCommandBuffer* cb = new_classic(classic_queue())) {
+        cb->queue = q;
         take_waits(q, cb);
         g_signal(cb, nullptr, event, value);
         cb_commit(cb, nullptr);

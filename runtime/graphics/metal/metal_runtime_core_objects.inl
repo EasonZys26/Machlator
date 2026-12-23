@@ -696,7 +696,9 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     std::atomic<bool> wait_left_out{false};  // a -waitUntilCompleted returned early: the game is told it is completed
     ScratchDraws scratch_draws;  // compression draws that are spared if the texture goes without the level (bake_skip.hpp)
     friend void note_other_work(MlrMTLCommandBuffer* cb) {
-        if (cb) cb->other_work.store(true, std::memory_order_relaxed);
+        if (!cb) return;
+        cb->other_work.store(true, std::memory_order_relaxed);
+        cb->chunk_work.store(true, std::memory_order_relaxed);
     }
     OpenCmdBufs::Entry open{};    // open_cmdbufs.hpp: released objects wait for it until it is committed
     uint64_t enqueue_serial = 0;  // its place in the queue's order: set by -enqueue, else by -commit (enqueue_order)
@@ -711,6 +713,15 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // Compute dispatches of >= kHeavyDispatchGroups groups recorded into this command buffer (under its RecGuard):
     // the only work split_cmd_buf_after_heavy_compute_locked can move into submissions of its own.
     uint32_t heavy_dispatches = 0;
+    // MTLEvents (mtl_events, metal_runtime_submit_event_order.inl). ev_uses: the signals and waits encoded so far, null = none.
+    // chunk_n: VkCommandBuffers ended so far (CmdOwnedHandles::prior_cmds); chunks_sent: of those, submitted ahead of the
+    // rest. acquire_waited: one of them waited for the swapchain image. chunk_work: something was encoded since the last
+    // cut (note_other_work, and the texture copies that do not call it).
+    std::vector<EventUse>* ev_uses = nullptr;
+    uint32_t chunk_n = 0;
+    uint32_t chunks_sent = 0;
+    bool acquire_waited = false;
+    std::atomic<bool> chunk_work{false};
     std::atomic<int64_t> complete_ns{0};
     // GPU timing: this command buffer records per-unit timestamps (sampled frames only, see "GPU timing").
     bool profiled = false;

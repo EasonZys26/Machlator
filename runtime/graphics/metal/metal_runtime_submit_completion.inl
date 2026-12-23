@@ -121,7 +121,7 @@ void cb_drop_unsubmitted(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_cmd_
 // that never commits or releases an enqueued buffer would hang a Mac; here it costs a late frame and a log line). The
 // order among buffers that were never enqueued and are committed from different threads at the same moment stays what
 // it was: whoever reaches the submission lock first.
-void cb_commit_now(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_commit.inl
+bool cb_commit_now(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_commit.inl
 namespace enqueue_order {
 constexpr int64_t kHoldLimitNs = 100'000'000;
 struct Held {
@@ -319,6 +319,12 @@ void release_for(MlrMTLCommandBuffer* cb) {
     }
 }
 }  // namespace enqueue_order
+namespace mtl_events {  // metal_runtime_submit_event_order.inl
+void drop(MlrMTLCommandBuffer* cb);
+void wait_for(MlrMTLCommandBuffer* cb);
+bool any_held();
+std::string take_stats();
+}  // namespace mtl_events
 void cmd_buffer_dtor(objc::ObjcObject* o) {
     // Phase 2 item 4 state kept in the object itself (all empty for a command buffer that completed: commit dropped its
     // args ring references, trace_submit took its trace, the completion thread released its inline keeps).
@@ -329,6 +335,7 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
         cb_drop_unsubmitted(cb);
     }
     delete std::exchange(cb->readback, nullptr);
+    mtl_events::drop(cb);
     cb_swapchain_use_ends(cb);  // never committed: surface_lost() does not wait for it (g_swap_direct_open)
     g_open_cbs.close(cb->open);
     if (cb->bg3) bg3fx::drop(cb);
@@ -1352,9 +1359,10 @@ void cb_queue_event_signal(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64
 
 // The event gets the value once everything submitted so far is finished, at once when it is: what an empty command buffer
 // with that signal would do, without a submission. False = the caller needs that command buffer: a buffer committed before
-// this call may still be held for one enqueued earlier (enqueue_order), so that the submissions do not tell the order.
+// this call may still be held for one enqueued earlier (enqueue_order) or for an event (mtl_events), so that the submissions
+// do not tell the order.
 bool signal_after_submitted(void* ev, std::atomic<uint64_t>* value, uint64_t v) {
-    if (!ev || !value || enqueue_order::g_used.load(std::memory_order_acquire) != 0) return false;
+    if (!ev || !value || enqueue_order::g_used.load(std::memory_order_acquire) != 0 || mtl_events::any_held()) return false;
     {
         std::lock_guard submit(g_submit_mtx);  // no submission between its number and its place in g_cq
         const uint64_t seq = g_next_submit_seq;
@@ -1430,6 +1438,7 @@ void wait_on_completion_thread(MlrMTLCommandBuffer* cb) {
 // would wait on forever).
 void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     enqueue_order::release_for(cb);  // a buffer held for an earlier one cannot be waited for: it goes now
+    mtl_events::wait_for(cb);        // one that waits for an event is submitted first
     if (!cb || cb->submit_seq == 0) return;
     if (g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
     if (g_skip_copy_waits.load(std::memory_order_relaxed) &&

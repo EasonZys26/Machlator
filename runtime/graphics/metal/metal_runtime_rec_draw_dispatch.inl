@@ -1798,12 +1798,13 @@ void log_video_sized_upload(const char* how, const MlrMTLTexture* t, uint64_t w,
 }
 
 // Ends the current primary VkCommandBuffer on `cb` (must be outside a render pass, caller holds
-// g_vk_cmd_mtx) and starts a fresh one so cb_commit can submit heavy compute dispatches as separate
-// queue submissions without tripping Adreno's per-IB 2s hangcheck (TDR).
+// g_vk_cmd_mtx) and starts a fresh one. False: no new one could be had, nothing changed.
+// `alone`: what follows goes into another vkQueueSubmit. Else (a wait for an MTLEvent, mtl_events) only where the wait asks
+// for it, and work of other command buffers may come in between.
 // Runs under RecGuard(cb) (shared mode): the fresh buffer comes from cb's own pool.
-void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !g_vk || g_vk->device() == VK_NULL_HANDLE || cb->pool == VK_NULL_HANDLE) {
-        return;
+        return false;
     }
     VkCommandBuffer fresh = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1811,15 +1812,18 @@ void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUI
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(g_vk->device(), &cbai, &fresh) != VK_SUCCESS || fresh == VK_NULL_HANDLE) {
-        return;
+        return false;
     }
     hot_add(kHotCmdBufAllocs);
     upload_run_close_locked(cb);  // an uploaded image returns to its home layout inside the chunk that moved it
     vkEndCommandBuffer(cb->cmd);
     {
         std::lock_guard hlock(g_cmd_book_mtx);
-        g_cmd_handles[cb].prior_cmds.push_back(cb->cmd);
+        CmdOwnedHandles& h = g_cmd_handles[cb];
+        h.prior_cmds.push_back(cb->cmd);
+        h.prior_alone.push_back(alone ? 1 : 0);
     }
+    ++cb->chunk_n;
     cb->cmd = fresh;
     cb->raster_owner = nullptr;
     cb->graphics_desc_bound = false;
@@ -1840,6 +1844,13 @@ void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUI
     vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
                          0, nullptr, 0, nullptr);
     count_barrier(kBarCbStart);
+    if (!alone) breadcrumb(cb, cb->cmd, kEventWaitUnit);  // the time up to here belongs to whatever ran in between
+    return true;
+}
+// So that cb_commit can submit heavy compute dispatches as separate queue submissions without tripping Adreno's per-IB 2s
+// hangcheck (TDR).
+void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    start_next_chunk_locked(cb, /*alone=*/true);
 }
 
 // A compute shader whose dispatches a game's profile checks first (set_dispatch_guard); false = this dispatch is skipped.

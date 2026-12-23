@@ -12,6 +12,7 @@
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
+#include "metal_runtime_event_order.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
 #include "metal_runtime_heap_rules.hpp"
@@ -244,6 +245,9 @@ vk::VkContext* g_vk = nullptr;
 // presentDrawable:, commit and present pacing: metal_runtime_submit_commit.inl
 #include "metal_runtime_recorder.inl"
 #include "metal_runtime_submit_commit.inl"
+
+// MTLEvent and the submission order it asks for: metal_runtime_submit_event_order.inl
+#include "metal_runtime_submit_event_order.inl"
 
 // Surface, swapchain and present of a game that calls Vulkan itself: metal_runtime_vk_direct.inl
 #include "metal_runtime_vk_direct.inl"
