@@ -441,7 +441,7 @@ bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     return v && *v && std::strcmp(v, "0") != 0;
 }
-// Read at the first use, not when the library loads: the settings file next to the game (machlator_env.txt) reaches the
+// Read at the first use, not when the library loads: the settings file next to the game reaches the
 // environment only after that, and a plain global initialiser misses it (0.5.21 ran with its switches off this way).
 template <class F>
 struct LazySwitch {

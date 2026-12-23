@@ -2324,7 +2324,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     // alone, at either resolution), then the basic passes below.
     bool enlarge_only = false;  // the player's Off (kImplOff): the basic passes without history or motion
     if (s->temporal) {
-        // Test automation (machlator_env.txt): MACHLATOR_MTLFX_UPSCALER=<id> wins over the player's choice. Read late
+        // Test automation: MACHLATOR_MTLFX_UPSCALER=<id> wins over the player's choice. Read late
         // on purpose (the first temporal encode is long after the startup env files): the file always applies.
         static const bool s_env_impl_once = [] {
             const char* e = std::getenv("MACHLATOR_MTLFX_UPSCALER");

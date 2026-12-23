@@ -142,7 +142,7 @@ double g_starve_sum_ms MLR_GUARDED_BY(g_mtx) = 0.0;
 // How long the committing thread of an ordinary present should sleep before the game starts its next frame.
 // `prev_present_seq`: the submission of the frame before (already finished on the GPU when this is called).
 int64_t frame_start_delay(uint64_t prev_present_seq) {
-    // Test automation (machlator_env.txt): MACHLATOR_LOW_LATENCY=0/1 wins over the player's choice; read late on
+    // Test automation: MACHLATOR_LOW_LATENCY=0/1 wins over the player's choice; read late on
     // purpose (the first frame is long after the startup env files), so the file always applies.
     static const bool s_env_once = [] {
         if (const char* e = std::getenv("MACHLATOR_LOW_LATENCY")) {

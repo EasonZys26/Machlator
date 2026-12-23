@@ -1,5 +1,5 @@
 // Cronos: The New Dawn (Unreal Engine 5.6.1, Mac build of 2025): changes to the engine's own code that shorten the time
-// the GPU waits for the CPU. Each is behind its switch (machlator_env.txt) and is written only where the whole group of
+// the GPU waits for the CPU. Each is behind its switch and is written only where the whole group of
 // words is found, so another build of the game, or another game, is left alone.
 //
 //   MACHLATOR_UE_EARLY_SUBMIT=1  FRHICommandListImmediate::QueueAsyncCommandListSubmit passes ERHISubmitFlags::SubmitToGPU

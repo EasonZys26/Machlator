@@ -1971,7 +1971,7 @@ bool is_turnip_driver(const RunnerConfig& cfg) {
 }
 
 // Cronos: The New Dawn on Turnip: the switches its frame rate was measured with (AYN Odin 3, Adreno 830). Only what is
-// not set already: a value from the launcher or from machlator_env.txt wins.
+// not set already: a value from the launcher wins.
 bool is_cronos(const RunnerConfig& cfg) { return cfg.bundle_id == "com.bloober.Cronos"; }
 
 void apply_cronos_defaults(const RunnerConfig& cfg, bool turnip) {
@@ -2108,7 +2108,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     // Launcher Debug "Draw bounds check" (Adreno 830 DEVICE_LOST hunt): logged by the Metal layer when it turns on.
     mdo.draw_bounds_check = (cfg.ab_flags & RunnerConfig::kExpDrawBounds) != 0;
     mdo.placement_heap_textures = (cfg.ab_flags & RunnerConfig::kExpHeapTextures) != 0;
-    // Test automation (machlator_env.txt): the launcher Debug switch in env form, for A/B runs straight from tools.
+    // Test automation: the launcher Debug switch in env form, for A/B runs straight from tools.
     if (const char* v = std::getenv("MACHLATOR_TEX_PLACE")) mdo.placement_heap_textures = v[0] == '1';
     mdo.slot_quarantine = m.slot_quarantine;
     // 0.1.76 launcher Debug switch of the texture garbage hunt (Lies of P / Stray).
@@ -2123,7 +2123,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     // its bit 0x20 is "Wait for the GPU at every commit" since 0.4.53.
     // The launcher's Debug switch (Auto / Off / On); logged by the Metal layer once the GPU is known.
     mdo.split_indexed_draws = cfg.split_indexed_draws <= 2 ? cfg.split_indexed_draws : 0;
-    // Test automation (machlator_env.txt): the same switch in env form, for A/B runs straight from tools.
+    // Test automation: the same switch in env form, for A/B runs straight from tools.
     if (const char* v = std::getenv("MACHLATOR_SPLIT_INDEXED_DRAWS"); v && v[0] >= '0' && v[0] <= '3' && v[1] == '\0') {
         mdo.split_indexed_draws = static_cast<uint32_t>(v[0] - '0');
     }

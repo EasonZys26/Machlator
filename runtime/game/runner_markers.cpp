@@ -84,16 +84,9 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         // config variables the game profile / engine module apply.
         m.game_args = read_game_args(log_dir + "/machlator_game_args.txt");
         m.cvar_commands = log_dir + "/machlator_cvars.txt";
-        // Test automation (tools/cronos_autotest.sh): NAME=value lines set before the runtime reads its variables;
-        // after the player's own, so the file wins.
-        for (const std::string& kv : read_game_args(log_dir + "/machlator_env.txt")) {
-            const size_t eq = kv.find('=');
-            if (eq == 0 || eq == std::string::npos) continue;
-            setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
-        }
     }
     // Measurement experiments without a launcher switch: wired to env here so the harness can
-    // A/B them through machlator_env.txt; the consumption side in the metal runtime never went away.
+    // A/B them; the consumption side in the metal runtime never went away.
     if (const char* v = std::getenv("MACHLATOR_GBUFFER_NULL_FS"); v && v[0] && v[0] != '0') m.gbuffer_null_fs = true;
     if (const char* v = std::getenv("MACHLATOR_GBUFFER_NULL_VS"); v && v[0] && v[0] != '0') m.gbuffer_null_vs = true;
     if (const char* v = std::getenv("MACHLATOR_GBUFFER_RASTER_DISCARD"); v && v[0] && v[0] != '0') m.gbuffer_raster_discard = true;
