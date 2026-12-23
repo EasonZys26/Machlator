@@ -1219,7 +1219,10 @@ extern "C" int darwin_open_mode(const char* path, int oflag, int mode_arg) {
 }
 
 static FILE* opened_game_stream(FILE* f, const std::string& mapped, const char* mode) {
-    MLR_LOGI(kTag, "fopen ok: '%s' (%s)", mapped.c_str(), mode ? mode : "");
+    // Once per path and mode: Baldur's Gate 3 opened one file 2,272 times in three seconds.
+    if (log_first_time(("fopen:" + mapped + ":" + (mode ? mode : "")).c_str())) {
+        MLR_LOGI(kTag, "fopen ok: '%s' (%s) (logged once per path)", mapped.c_str(), mode ? mode : "");
+    }
     guest_fd_stdio_seen(::fileno(f));  // the game's FILE: its descriptor is not a closed number of the game's
     darwin_note_opened_file(f, mapped.c_str(), mode);  // darwin_crt.cpp: the game's own log is copied
     sd_reads_opened(f, mode);
