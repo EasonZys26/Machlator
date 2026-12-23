@@ -161,8 +161,9 @@ struct Stats {
     uint64_t sfb_align = 0, sfb_end = 0, sfb_alloc = 0, sfb_other = 0;
     // ... chunks backed at the CPU's first touch, and such touches that found no memory for the chunk.
     uint64_t sfault_chunks = 0, sfault_fail = 0;
-    // ... chunks mapped for the CPU now, and chunks of GPU-only heaps it touched (run, Block::late).
-    uint64_t sshown = 0, slate = 0;
+    // ... chunks mapped for the CPU now, and chunks of GPU-only heaps it touched (run, Block::late); of those, the ones it
+    // read zeros from at first, as they could not be mapped in time, and how many of these it sees now.
+    uint64_t sshown = 0, slate = 0, szero = 0, szero_over = 0;
     // ... spanning buffers (heap_buffer_spans: they back nothing themselves), and chunks backed for the other buffers; real
     // buffers over half of their heap that were given memory, and their bytes (run).
     uint64_t sspan = 0, sbuf_chunks = 0, slarge = 0, slarge_bytes = 0;
@@ -734,25 +735,25 @@ bool commit_chunk_locked(Block& blk, size_t c, SparseBinds& binds, bool cpu = fa
 
 // --- The CPU's first touch of a sparse block's chunk ---------------------------------------------------------------
 // The fault handler runs on the faulting thread's small signal stack and may interrupt anything, so it does no work
-// itself: it posts the address to the fault worker (a thread of the runtime's own) and waits for it. If the worker
-// does not answer in kFaultWait (the faulting thread holds a lock the worker needs) or cannot back the chunk, the chunk
-// gets anonymous pages: the CPU goes on, the GPU does not see those bytes until the chunk is backed later (they are
-// copied in then).
-enum : int { kSlotFree = 0, kSlotClaimed, kSlotPosted, kSlotDone, kSlotAbandoned };
-struct FaultSlot {
-    std::atomic<int> state{kSlotFree};
-    uintptr_t addr = 0;
-    std::atomic<bool> ok{false};
-    sem_t done;
-};
-constexpr int kFaultSlots = 128;
-constexpr int kFaultWaitSec = 3;
-FaultSlot g_fault_slots[kFaultSlots];
-sem_t g_fault_sem;
+// itself: it posts the address to the fault worker (a thread of the runtime's own) and waits for it (FaultDesk). If the
+// worker does not answer in kFaultWaitSec (the faulting thread holds a lock the worker needs) or cannot back the chunk, the
+// chunk gets anonymous pages: the CPU goes on, the GPU does not see those bytes until the chunk is backed later (they are
+// copied in then). A chunk that has the GPU's memory already reads as zeros until the worker gets it mapped (Block::late).
+constexpr int kFaultWaitSec = 3, kFaultAgainMs = 1000;
+FaultDesk& g_faults = *new FaultDesk;  // never destroyed: its worker and the handler run to the very end
 std::atomic<bool> g_fault_ready{false};
 std::atomic<pid_t> g_fault_worker_tid{0};
 
-bool sparse_fault_commit(uintptr_t a) {
+// The CPU reads zeros where the GPU has written (g_mtx held).
+void note_zeros_locked(const Block& blk, size_t c, const char* why) {
+    const uint64_t n = ++g_st.szero;
+    if (n > 4 && (n & (n - 1)) != 0) return;
+    MLR_LOGE(kTag, "Sparse heap: the CPU reads zeros from memory the GPU has written: %s (chunk %zu of a %.1f MiB block, case "
+             "%llu of this run, %llu chunks mapped for the CPU)", why, c, static_cast<double>(blk.size) / (1024.0 * 1024.0),
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_st.sshown));
+}
+
+FaultAnswer sparse_fault_commit(uintptr_t a, FaultAsk ask) {
     SparseBinds binds;
     bool ok = false;
     std::lock_guard bl(g_bind_mtx);
@@ -760,20 +761,32 @@ bool sparse_fault_commit(uintptr_t a) {
         std::lock_guard lk(g_mtx);
         const int v = view_find(a);
         Block* blk = v >= 0 ? g_view_block[v] : nullptr;
-        if (!blk || !blk->mapped) return false;
+        if (!blk || !blk->mapped) return FaultAnswer::kGone;
         const uintptr_t base = reinterpret_cast<uintptr_t>(blk->mapped);
-        if (a < base || a >= base + blk->chunks.size() * blk->chunk) return false;  // the alignment slack
-        const size_t c = static_cast<size_t>((a - reinterpret_cast<uintptr_t>(blk->mapped)) / blk->chunk);
-        const bool had = blk->chunks[c] != VK_NULL_HANDLE;
+        if (a < base || a >= base + blk->chunks.size() * blk->chunk) return FaultAnswer::kGone;  // the alignment slack
+        const size_t c = static_cast<size_t>((a - base) / blk->chunk);
+        const bool had = blk->chunks[c] != VK_NULL_HANDLE, unseen = had && !blk->shown[c];
+        // Nobody waits any more: only a view that is missing is made good. A chunk without memory keeps what the CPU is
+        // writing there on its anonymous pages until something is placed over it.
+        if (ask != FaultAsk::kWaiting && !unseen) return FaultAnswer::kGone;
+        if (ask == FaultAsk::kLeft) note_zeros_locked(*blk, c, "no answer in time");
         ok = commit_chunk_locked(*blk, c, binds, /*cpu=*/true);
-        if (!ok) {
-            ++g_st.sfault_fail;
-        } else if (!had) {
-            ++g_st.sfault_chunks;
-        } else if (blk->late) {
+        if (unseen) {
+            if (!ok) {
+                if (ask == FaultAsk::kWaiting) note_zeros_locked(*blk, c, "it could not be mapped, tried again every second");
+                return FaultAnswer::kUnseen;
+            }
             ++g_st.slate;
+            if (blk->anon && blk->anon[c].exchange(0, std::memory_order_acq_rel)) {
+                if (ask == FaultAsk::kWaiting) note_zeros_locked(*blk, c, "no answer in time");  // it left meanwhile
+                ++g_st.szero_over;
+            }
+        } else if (!ok) {
+            ++g_st.sfault_fail;
+        } else {
+            if (!had) ++g_st.sfault_chunks;
+            if (!had || !blk->late) blk->used[c] |= kChunkCpu;  // a look at what the GPU keeps there holds nothing
         }
-        if (ok && !(had && blk->late)) blk->used[c] |= kChunkCpu;  // a look at what the GPU keeps there holds nothing
         if (!binds.empty()) {
             ++g_st.sbind_calls;
             g_st.sbind_ranges += binds.size();
@@ -783,24 +796,12 @@ bool sparse_fault_commit(uintptr_t a) {
         std::lock_guard lk(g_mtx);
         ++g_st.sbind_fail;
     }
-    return ok;
+    return ok ? FaultAnswer::kReady : FaultAnswer::kFailed;
 }
 
 void fault_worker() {
     g_fault_worker_tid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
-    for (;;) {
-        if (sem_wait(&g_fault_sem) != 0) continue;
-        for (FaultSlot& s : g_fault_slots) {
-            if (s.state.load(std::memory_order_acquire) != kSlotPosted) continue;
-            s.ok.store(sparse_fault_commit(s.addr), std::memory_order_relaxed);
-            int exp = kSlotPosted;
-            if (s.state.compare_exchange_strong(exp, kSlotDone, std::memory_order_acq_rel)) {
-                sem_post(&s.done);
-            } else {
-                s.state.store(kSlotFree, std::memory_order_release);  // the faulting thread stopped waiting
-            }
-        }
-    }
+    for (;;) g_faults.work(&sparse_fault_commit, kFaultAgainMs);
 }
 
 // core::g_memory_fault_hook: from the crash handler, on the faulting thread (async-signal context).
@@ -811,44 +812,11 @@ bool on_memory_fault(void* addr) {
     const uintptr_t base = g_views[v].begin.load(std::memory_order_relaxed);
     const VkDeviceSize chunk = g_views[v].chunk.load(std::memory_order_relaxed);
     if (!chunk) return false;
-    FaultSlot* s = nullptr;
     if (g_fault_ready.load(std::memory_order_acquire) &&
         g_fault_worker_tid.load(std::memory_order_acquire) != static_cast<pid_t>(syscall(SYS_gettid))) {
-        for (FaultSlot& f : g_fault_slots) {
-            int exp = kSlotFree;
-            if (f.state.compare_exchange_strong(exp, kSlotClaimed, std::memory_order_acq_rel)) {
-                s = &f;
-                break;
-            }
-        }
-    }
-    if (s) {
-        s->addr = a;
-        s->ok.store(false, std::memory_order_relaxed);
-        s->state.store(kSlotPosted, std::memory_order_release);
-        sem_post(&g_fault_sem);
-        timespec dl{};
-        clock_gettime(CLOCK_REALTIME, &dl);
-        dl.tv_sec += kFaultWaitSec;
-        int r;
-        while ((r = sem_timedwait(&s->done, &dl)) != 0 && errno == EINTR) {
-        }
-        bool answered = r == 0;
-        if (!answered) {
-            int exp = kSlotPosted;
-            if (s->state.compare_exchange_strong(exp, kSlotAbandoned, std::memory_order_acq_rel)) {
-                g_sfault_timeout.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                while (sem_wait(&s->done) != 0) {  // answered just now
-                }
-                answered = true;
-            }
-        }
-        if (answered) {
-            const bool ok = s->ok.load(std::memory_order_relaxed);
-            s->state.store(kSlotFree, std::memory_order_release);
-            if (ok) return true;
-        }
+        const FaultWait w = g_faults.ask(a, kFaultWaitSec * 1000);
+        if (w == FaultWait::kReady) return true;
+        if (w != FaultWait::kNo) g_sfault_timeout.fetch_add(1, std::memory_order_relaxed);
     }
     // The heap may have gone during the wait, and another one may lie there now: then the access runs again.
     if (g_views[v].end.load(std::memory_order_acquire) <= a || g_views[v].begin.load(std::memory_order_relaxed) != base) {
@@ -886,8 +854,6 @@ void start_fault_worker() {
     static bool started = false;
     if (started) return;
     started = true;
-    for (FaultSlot& s : g_fault_slots) sem_init(&s.done, 0, 0);
-    sem_init(&g_fault_sem, 0, 0);
     std::thread(fault_worker).detach();
     g_fault_ready.store(true, std::memory_order_release);
     machlator::core::g_memory_prepare_hook.store(&on_memory_prepare, std::memory_order_release);
@@ -1989,7 +1955,8 @@ void log_stats(double secs) {
     }
     if (s.sblocks || s.splaced || s.sfb_align || s.sfb_end || s.sfb_alloc || s.sfb_other) {
         MLR_LOGI(kTag, "Sparse placement heaps (runtime switch) %.1fs: %llu blocks, %.1f MiB declared, %.1f MiB backed in "
-                 "%llu chunks (%.0f %%; %llu mapped for the CPU, %llu of GPU-only heaps it touched): %llu for placed buffers, %llu for textures (alive %llu, %.1f MiB, run %llu), "
+                 "%llu chunks (%.0f %%; %llu mapped for the CPU, %llu of GPU-only heaps it touched, %llu of them zeros at first, %llu "
+                 "over): %llu for placed buffers, %llu for textures (alive %llu, %.1f MiB, run %llu), "
                  "%llu at the CPU's first touch (%llu could not be "
                  "made; %llu touches on anonymous pages, %llu of them after %d s without an answer; %llu reads into "
                  "them) | sparse buffers alive %llu (run %llu, %llu spanning a heap; %llu real ones over half of their "
@@ -2000,6 +1967,7 @@ void log_stats(double secs) {
                  static_cast<unsigned long long>(s.schunks),
                  s.sdeclared ? 100.0 * static_cast<double>(s.scommitted) / static_cast<double>(s.sdeclared) : 0.0,
                  static_cast<unsigned long long>(s.sshown), static_cast<unsigned long long>(s.slate),
+                 static_cast<unsigned long long>(s.szero), static_cast<unsigned long long>(s.szero_over),
                  static_cast<unsigned long long>(s.sbuf_chunks), static_cast<unsigned long long>(s.stex_chunks),
                  static_cast<unsigned long long>(s.stex), mib(s.stex_bytes),
                  static_cast<unsigned long long>(s.stex_placed), static_cast<unsigned long long>(s.sfault_chunks),

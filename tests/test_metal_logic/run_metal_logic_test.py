@@ -17,6 +17,7 @@ TESTS = {
     "draw_trail": ["tests/test_metal_logic/draw_trail_test.cpp"],
     "lost_pipelines": ["tests/test_metal_logic/lost_pipelines_test.cpp"],
     "event_order": ["tests/test_metal_logic/event_order_test.cpp"],
+    "heap_faults": ["tests/test_metal_logic/heap_faults_test.cpp"],
     "heap_rules": ["tests/test_metal_logic/heap_rules_test.cpp"],
     "icb_batches": ["tests/test_metal_logic/icb_batches_test.cpp"],
     "lost_report": ["tests/test_metal_logic/lost_report_test.cpp"],
