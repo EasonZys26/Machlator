@@ -24,6 +24,8 @@ int* darwin_errno_ptr() { return &t_errno; }
 using machlator::darwin::DarwinTimespec;
 extern "C" int darwin_kqueue();
 extern "C" int darwin_kevent(int, const void*, int, void*, int, const DarwinTimespec*);
+extern "C" int darwin_sysctlbyname(const char*, void*, size_t*, const void*, size_t);
+extern "C" void darwin_set_reported_memory(uint64_t);
 
 namespace {
 
@@ -294,10 +296,25 @@ void test_closed() {
     ::close(other);
 }
 
+// The same file's sysctlbyname: a 64-bit number into the buffer the caller has.
+void test_sysctl_width() {
+    int64_t wide = -1;
+    size_t n = sizeof(wide);
+    CHECK(darwin_sysctlbyname("hw.cachelinesize", &wide, &n, nullptr, 0) == 0 && n == 8 && wide == 64);
+    int32_t narrow[2] = {-1, -1};
+    n = 4;
+    CHECK(darwin_sysctlbyname("hw.cachelinesize", narrow, &n, nullptr, 0) == 0 && n == 4 && narrow[0] == 64 && narrow[1] == -1);
+    darwin_set_reported_memory(8ull << 30);
+    CHECK(darwin_sysctlbyname("hw.memsize", narrow, &n, nullptr, 0) == -1 && machlator::darwin::t_errno == 34);  // ERANGE
+    n = 2;
+    CHECK(darwin_sysctlbyname("hw.cachelinesize", narrow, &n, nullptr, 0) == -1 && machlator::darwin::t_errno == 12);  // ENOMEM
+}
+
 }  // namespace
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    test_sysctl_width();
     test_level();
     test_edges();
     test_wakes();

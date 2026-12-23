@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -192,6 +193,19 @@ int write_sysctl_val(void* oldp, size_t* oldlenp, T val) {
     if (!oldp) {
         *oldlenp = sizeof(T);
         return 0;
+    }
+    if constexpr (std::is_integral_v<T> && sizeof(T) == 8) {
+        // A 64-bit number asked for with an int: the kernel answers an int (sysctl_io_number), ERANGE when it does not fit.
+        // The usual "int line; size_t n = sizeof line; sysctlbyname("hw.cachelinesize", ...)" got ENOMEM up to 0.5.95.
+        if (*oldlenp == sizeof(int32_t)) {
+            const auto v = static_cast<int32_t>(val);
+            if (static_cast<T>(v) != val) {
+                *darwin_errno_ptr() = ERANGE;  // 34 on both
+                return -1;
+            }
+            std::memcpy(oldp, &v, sizeof(v));
+            return 0;
+        }
     }
     if (*oldlenp < sizeof(T)) {
         *oldlenp = sizeof(T);
@@ -502,13 +516,11 @@ extern "C" int darwin_sysctl(
         if (name[1] == kHwPagesize) return write_sysctl_val<int32_t>(oldp, oldlenp, getpagesize());
         if (name[1] == kHwMemsize) return write_sysctl_val<uint64_t>(oldp, oldlenp, get_safe_memsize_bytes());
         // HW_CACHELINE (16), HW_L1ICACHESIZE (17), HW_L1DCACHESIZE (18), HW_L2CACHESIZE (20): the same figures as the
-        // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize, as a 32-bit int when the caller's buffer holds one
-        // (as xnu answers), else 64-bit. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its start (2026-12-18).
+        // names hw.cachelinesize / hw.l1?cachesize / hw.l2cachesize. Assassin's Creed Shadows asks HW_L1DCACHESIZE at its
+        // start (2026-12-18).
         // HW_CPU_FREQ (15) stays unanswered: an Apple silicon Mac has no such value either (ENOENT).
         if (namelen == 2 && (name[1] == 16 || name[1] == 17 || name[1] == 18 || name[1] == 20)) {
-            const int64_t v = name[1] == 16 ? 64 : name[1] == 20 ? 4 * 1024 * 1024 : 64 * 1024;
-            if (oldp && *oldlenp == sizeof(int32_t)) return write_sysctl_val<int32_t>(oldp, oldlenp, static_cast<int32_t>(v));
-            return write_sysctl_val<int64_t>(oldp, oldlenp, v);
+            return write_sysctl_val<int64_t>(oldp, oldlenp, name[1] == 16 ? 64 : name[1] == 20 ? 4 * 1024 * 1024 : 64 * 1024);
         }
     }
     MLR_LOGW(kTag, "Unhandled sysctl MIB [%d, %d] (len=%u)", name[0], name[1], namelen);
