@@ -638,6 +638,9 @@ int64_t ns_until(clockid_t clock, const timespec& deadline) {
 
 int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline) noexcept {
     if (deadline && (deadline->tv_nsec < 0 || deadline->tv_nsec >= 1'000'000'000)) return EINVAL;
+    // The kernel refuses seconds below 0 (EINVAL), which would come back as a wake-up each time: a loop that never sleeps.
+    const timespec past{};
+    if (deadline && deadline->tv_sec < 0) deadline = &past;
     const uint32_t number = number_of(state_.load(std::memory_order_seq_cst));
     if (const int r = pthread_mutex_unlock(m)) return r;
     CondCounters& st = g_cond_counters;

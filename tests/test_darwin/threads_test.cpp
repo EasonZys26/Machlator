@@ -30,6 +30,7 @@ int darwin_pthread_mutex_init(DarwinPthreadMutex*, const DarwinPthreadMutexAttr*
 int darwin_pthread_attr_init(DarwinPthreadAttr*); int darwin_pthread_attr_destroy(DarwinPthreadAttr*); int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr*, int, int); int darwin_pthread_attr_get_qos_class_np(const DarwinPthreadAttr*, int*, int*);
 int darwin_pthread_set_qos_class_self_np(int, int); int darwin_pthread_get_qos_class_np(pthread_t, int*, int*);
 int darwin_mach_semaphore_create(uint32_t, uint32_t*, int, int); int darwin_mach_semaphore_destroy(uint32_t, uint32_t); int darwin_mach_semaphore_signal(uint32_t); int darwin_mach_semaphore_wait(uint32_t);
+int darwin_pthread_cond_init(DarwinPthreadCond*, const DarwinPthreadCondAttr*); int darwin_pthread_cond_destroy(DarwinPthreadCond*); int darwin_pthread_cond_signal(DarwinPthreadCond*); int darwin_pthread_cond_timedwait(DarwinPthreadCond*, DarwinPthreadMutex*, const DarwinTimespec*); int darwin_pthread_cond_timedwait_relative_np(DarwinPthreadCond*, DarwinPthreadMutex*, const DarwinTimespec*);
 uint64_t darwin_mach_absolute_time(); int darwin_host_statistics(uint32_t, int, uint32_t*, uint32_t*);
 }
 static std::atomic<int> g_checks{0}, g_failed{0};
@@ -66,6 +67,19 @@ int main() {
         DarwinPthreadMutex m; darwin_pthread_mutex_init(&m, nullptr); darwin_pthread_mutex_lock(&m);
         CHECK(darwin_pthread_mutex_destroy(&m) == EBUSY); int r = 0; std::thread([&] { r = darwin_pthread_mutex_trylock(&m); }).join(); CHECK(r != 0);
         CHECK(darwin_pthread_mutex_unlock(&m) == 0 && darwin_pthread_mutex_destroy(&m) == 0 && m.sig == 0);
+    }
+    { // times of a timed wait that do not fit: "for ever" as LONG_MAX seconds waits for the signal, a time before 1970 has passed
+        DarwinPthreadMutex m; DarwinPthreadCond c; darwin_pthread_mutex_init(&m, nullptr); darwin_pthread_cond_init(&c, nullptr);
+        for (int64_t secs : {INT64_MAX, INT64_MAX / 1000, int64_t{1} << 40}) {
+            bool go = false; int calls = 0, r = -1; double t = now();
+            std::thread a([&] { darwin_pthread_mutex_lock(&m); DarwinTimespec ts{secs, 0}; while (!go && calls < 1000) { ++calls; r = darwin_pthread_cond_timedwait_relative_np(&c, &m, &ts); } darwin_pthread_mutex_unlock(&m); });
+            usleep(50000); darwin_pthread_mutex_lock(&m); go = true; darwin_pthread_cond_signal(&c); darwin_pthread_mutex_unlock(&m); a.join();
+            CHECK(r == 0 && calls <= 3 && now() - t < 5);
+        }
+        darwin_pthread_mutex_lock(&m); DarwinTimespec old{-5, 0}, least{INT64_MIN, 0}, wrong{0, 1000000000};
+        CHECK(darwin_pthread_cond_timedwait(&c, &m, &old) == 60 && darwin_pthread_cond_timedwait(&c, &m, &least) == 60);
+        CHECK(darwin_pthread_cond_timedwait_relative_np(&c, &m, &least) == 60 && darwin_pthread_cond_timedwait(&c, &m, &wrong) == EINVAL);
+        darwin_pthread_mutex_unlock(&m); darwin_pthread_cond_destroy(&c); darwin_pthread_mutex_destroy(&m);
     }
     { // attributes
         DarwinPthreadAttr a; int q = -1, r = 0; darwin_pthread_attr_init(&a); darwin_pthread_attr_set_qos_class_np(&a, 0x21, 0); darwin_pthread_attr_get_qos_class_np(&a, &q, &r); CHECK(q == 0x21);

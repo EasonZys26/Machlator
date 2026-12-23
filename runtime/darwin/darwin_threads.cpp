@@ -335,7 +335,9 @@ extern "C" int darwin_pthread_cond_timedwait_relative_np(
     DarwinPthreadCond* c,
     DarwinPthreadMutex* m,
     const DarwinTimespec* reltime) {
-    if (!reltime) return darwin_pthread_cond_wait(c, m);
+    // Seconds that stand for "for ever" (LONG_MAX) do not fit behind the clock: the sum would lie in the past.
+    constexpr int64_t kForEverSeconds = 1LL << 40;
+    if (!reltime || reltime->tv_sec >= kForEverSeconds) return darwin_pthread_cond_wait(c, m);
     // A relative wait must not depend on the wall clock (a time sync would stretch or cut it): monotonic deadline.
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
