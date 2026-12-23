@@ -1261,6 +1261,7 @@ std::atomic<bool> g_ubo_cbuffers_dyn_only{false};
 std::atomic<bool> g_ubo_cbuffers_exact{false};
 std::atomic<bool> g_clip_emulated{false};
 std::atomic<bool> g_aligned_word_loads{false};
+std::atomic<bool> g_const_hoist{true};  // set_const_hoist
 std::atomic<bool> g_texel_views{true};
 std::atomic<bool> g_texel_views_complete{true};
 std::atomic<bool> g_texel_writes{true};
@@ -1284,7 +1285,7 @@ std::string disk_cache_variant_suffix() {
     // texel buffer views check the range themselves (texel_read_check, 2026-12-20), 65536 = helper invocations kept
     // through texel reads (helper_texel_reads, Turnip on Adreno 8xx, 2026-12-21), 32768 = the blocks of 16 bound at the
     // buffer's own address (ubo_cbuffers_exact, Mali, 2026-12-22), 131072 = no 64-bit atomics on buffers
-    // (buffer_atomic64, 2026-12-23).
+    // (buffer_atomic64, 2026-12-23), 262144 = constant loads stay where they are used (const_hoist, PanVK, 2026-12-23).
     // No suffix = none of them (Turnip on Adreno 6xx / 7xx).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
@@ -1303,7 +1304,8 @@ std::string disk_cache_variant_suffix() {
                        (texture_buffer_slots() == kMaxTexBufSlots ? 0 : 4096) |
                        (texel_views_complete() && texel_read_check() ? 8192 : 0) |
                        (helper_texel_reads() ? 65536 : 0) |
-                       (buffer_atomic64() ? 0 : 131072);
+                       (buffer_atomic64() ? 0 : 131072) |
+                       (const_hoist() ? 0 : 262144);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed) & kTranslatorAbCacheBits;
@@ -1724,6 +1726,10 @@ bool clip_distance_emulated() { return g_clip_emulated.load(std::memory_order_re
 void set_aligned_word_loads(bool on) { g_aligned_word_loads.store(on, std::memory_order_relaxed); }
 
 bool aligned_word_loads() { return g_aligned_word_loads.load(std::memory_order_relaxed); }
+
+void set_const_hoist(bool on) { g_const_hoist.store(on, std::memory_order_relaxed); }
+
+bool const_hoist() { return g_const_hoist.load(std::memory_order_relaxed); }
 
 void set_translator_ab(uint32_t mask) { g_translator_ab.store(mask, std::memory_order_relaxed); }
 

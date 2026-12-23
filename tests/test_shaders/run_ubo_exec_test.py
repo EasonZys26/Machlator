@@ -2,7 +2,8 @@
 """Runs kernels translated in several ways of reading their buffers and compares the results.
 
 By address, through uniform blocks bound at an address rounded down to 256 (Qualcomm), and through blocks bound at the
-address itself (Mali, set_ubo_cbuffers_exact). A second kernel reads vectors at computed addresses word by word and whole
+address itself (Mali, set_ubo_cbuffers_exact), the first and the last also with the constant loads left where they are
+used ("_placed", set_const_hoist). A second kernel reads vectors at computed addresses word by word and whole
 (kTranslatorAbRowLoads). The modules are written by tests/test_msl/run_msl_test.py, which runs first
 when they are missing. Runs on Mesa's software driver inside WSL (gcc, libvulkan-dev, mesa-vulkan-drivers); says so and
 passes when there is no WSL.
@@ -18,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SPV = ROOT / "work" / "msl_test" / "spv"
-WAYS = ("base", "rounded", "exact")
+WAYS = ("base", "rounded", "exact", "base_placed", "exact_placed")
 ROWS = ("rows_exec_base", "rows_exec_whole")
 
 
@@ -44,7 +45,7 @@ def main() -> int:
     icd = "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)"
     out = {}
     for w in WAYS:
-        r = wsl(f"{icd} {exe} '{posix(SPV)}/ubo_exec_{w}.spv' {w}")
+        r = wsl(f"{icd} {exe} '{posix(SPV)}/ubo_exec_{w}.spv' {w.split('_')[0]}")
         if r.returncode:
             print(f"{w}: failed ({r.returncode})\n{r.stderr}")
             return 1

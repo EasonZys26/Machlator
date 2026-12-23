@@ -624,7 +624,8 @@ void promote_const_buffer_allocas(AirModule& mod, const std::string& fn_name) {
 // Since v37 the pass also orders every uniform constant-load chain of the entry block (hoisted or not, also in
 // single-block shaders) by load level at the top of the entry block; see the comment above kLevelBudgetWords.
 void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
-    if (translator_env_switches() & 1u) return;  // MLR_NO_CONST_HOIST (a disk cache variant of its own)
+    // set_const_hoist(false), or MLR_NO_CONST_HOIST: each a disk cache variant of its own.
+    if (!const_hoist() || (translator_env_switches() & 1u)) return;
     // 64 vec4 of constant file. The a7xx FS / CS constant file holds ~448-512 vec4; fs:7249 used 16 vec4 of push
     // constants + preamble and ~31 vec4 of immediates (log 125910), so the preamble takes all of them.
     constexpr uint32_t kHoistBudgetWords = 256;

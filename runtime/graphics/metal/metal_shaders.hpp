@@ -197,6 +197,15 @@ bool clip_distance_emulated();
 // other drivers keep the old SPIR-V. A cache variant of its own (_q256). Set before the first shader is translated.
 void set_aligned_word_loads(bool on);
 bool aligned_word_loads();
+// Uniform constant loads gathered at the top of the entry block (air_const_hoist.cpp hoist_uniform_constant_loads). On by
+// default: Turnip's preamble takes them only from there. Off for PanVK, which has no preamble: its compiler sinks UBO, SSBO
+// and input loads to their uses but no load by address (Mesa 26.2.4 bifrost_nir.c, nir_opt_sink without
+// nir_move_load_global), so everything gathered stayed in registers from the top of the shader and was spilled. 456
+// shaders of six games, off against on, load/store cycles / spills: Mali-G720 vertex -19 % / -67 %, pixel -19 % / -43 %,
+// compute -9 % / -19 %; Mali-G610 -20 % / -69 %, -17 % / -42 %, -10 % / -19 %. A cache variant of its own (_q262144). Set
+// before the first shader is translated.
+void set_const_hoist(bool on);
+bool const_hoist();
 // Diagnostics only (no effect on the SPIR-V or the cache): the subgroup size translated fragment / compute shaders run
 // at (VkContext::translated_subgroup_size; 64 on every Adreno). Below 64 (ARM Mali: 16) every translated shader
 // with subgroup operations is checked against the translator's 64-lane wave / 32-lane SIMD-group model and logged
