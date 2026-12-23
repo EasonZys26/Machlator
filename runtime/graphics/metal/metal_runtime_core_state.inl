@@ -632,7 +632,8 @@ std::atomic<uint64_t> g_stat_rbuf_views{0}, g_stat_rbuf_no_view{0}, g_stat_rbuf_
 
 // What each bindless texture / sampler slot holds, for 53F4SLOT (cs:53f4e96f7f11 shadow-map fault diagnosis:
 // is the shadow map a dispatch references live, released by the game, or a recycled slot?). Guarded by
-// g_bindless_mtx; sized on first use.
+// g_bindless_mtx; made on first use with calloc: 4 MiB, of which only the pages of slots in use take memory (a vector
+// wrote all of it; most games have a few thousand textures).
 struct SlotDiag {
     uint32_t vk_fmt = 0, mtl_fmt = 0, tex_type = 0;
     uint32_t w = 0, h = 0, layers = 0, mips = 0;
@@ -647,7 +648,7 @@ struct SlotDiag {
     // set by note_slot_live, cleared when the game releases it. Diagnostics only, never dereferenced without state 1.
     const MlrMTLTexture* obj = nullptr;
 };
-std::vector<SlotDiag> g_slot_diag;
+SlotDiag* g_slot_diag = nullptr;
 struct SamplerDiag {
     uint8_t used = 0, cmp_twin = 0;
     uint8_t compare_fn = 0, s_addr = 0, t_addr = 0, r_addr = 0, border = 0;
@@ -656,8 +657,8 @@ struct SamplerDiag {
 std::vector<SamplerDiag> g_sampler_diag;
 SlotDiag* slot_diag_locked(uint64_t gpu_id) {
     if (gpu_id < 0x10000001ULL || gpu_id - 0x10000001ULL >= kMaxBindlessTextures) return nullptr;
-    if (g_slot_diag.empty()) g_slot_diag.resize(kMaxBindlessTextures);
-    return &g_slot_diag[gpu_id - 0x10000001ULL];
+    if (!g_slot_diag) g_slot_diag = static_cast<SlotDiag*>(std::calloc(kMaxBindlessTextures, sizeof(SlotDiag)));
+    return g_slot_diag ? &g_slot_diag[gpu_id - 0x10000001ULL] : nullptr;
 }
 SamplerDiag* sampler_diag_locked(uint64_t gpu_id) {
     if (gpu_id < 0x20000001ULL || gpu_id - 0x20000001ULL >= kMaxBindlessSamplers) return nullptr;

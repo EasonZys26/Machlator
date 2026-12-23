@@ -32,6 +32,7 @@ struct Uploads {
     StagingPool<Buf> pool{kMin, kMaxOne, kMaxKept};
     std::set<int> alive;
     int next = 0, made = 0, reused = 0, destroyed = 0;
+    int64_t now = 0;
 
     Buf get(uint64_t need) {
         Buf b;
@@ -51,7 +52,7 @@ struct Uploads {
     }
     void give(const Buf& b) {
         std::vector<Buf> gone;
-        pool.put(b, gone);
+        pool.put(b, now, gone);
         for (const Buf& g : gone) {
             CHECK(alive.erase(g.id) == 1);  // each one destroyed once
             ++destroyed;
@@ -107,6 +108,25 @@ int main() {
         }
         printf("match: %d buffers made for 3000 uploads\n", u.made - made_before);
         CHECK(u.made - made_before <= 12);
+    }
+    {  // after a loading screen the buffers nobody wants go, the ones in use stay
+        Uploads u;
+        std::vector<Buf> load;
+        for (int i = 0; i < 100; ++i) load.push_back(u.get(200 * K));
+        for (const Buf& b : load) u.give(b);
+        const int made_before = u.made;
+        for (int step = 0; step < 600; ++step) {  // a tenth of a second each: one upload, back at the next step
+            const Buf b = u.get(200 * K);
+            u.now += 100;
+            u.give(b);
+            Buf idle;
+            if (u.pool.take_idle(u.now, 30 * 1000, idle)) {
+                CHECK(step * 100 >= 29 * 1000);
+                CHECK(u.alive.erase(idle.id) == 1);
+                ++u.destroyed;
+            }
+        }
+        CHECK(u.made == made_before && u.pool.kept() == 1 && u.destroyed == 99);
     }
     {  // any mix: never above the limit, nothing destroyed twice, nothing lost
         Uploads u;

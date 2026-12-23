@@ -669,12 +669,12 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     uint32_t trail_id = 0;  // draw trail: its number there (0 = it has no render pass, or the trail is off)
     std::atomic<bool> cube_traced{false};  // cube_trace logged work of this command buffer: its commit is logged too
     // staging_check (diagnostic, metal_runtime_mem_resources.inl): buffer -> texture uploads of this command buffer
-    // whose source bytes are hashed again at commit and once the GPU has finished. Appended while recording (under
+    // whose source bytes are hashed at commit and again once the GPU has finished. Appended while recording (under
     // the recording lock), read by the commit and then by the completion thread only.
     struct StagingCheck {
         const uint8_t* bytes = nullptr;
         uint64_t len = 0;
-        uint64_t hash_encode = 0, hash_commit = 0;
+        uint64_t hash_commit = 0;
         const void* buf = nullptr;  // the MlrMTLBuffer (an address only: it may be gone by completion)
         VkBuffer vk_buf = VK_NULL_HANDLE;
         uint64_t tex_id = 0;

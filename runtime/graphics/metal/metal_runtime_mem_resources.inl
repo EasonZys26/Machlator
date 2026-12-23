@@ -1500,9 +1500,11 @@ inline void note_bind(const char* stage, const void* cb, const void* enc, const 
 // in a row, across commits of the same frame (e.g. 0xb4000074dfdf6a20: level 0 face 5 at 128 KiB, then level 1 face 0).
 // Either the engine's buffer pool handed the same MTLBuffer out again - its contents rewritten while a copy reading it
 // is still pending - or a released buffer's object memory was reused (harmless: the VkBuffer outlives the GPU work,
-// mtl_buffer_dtor). The source bytes of an upload are hashed when the copy is encoded, again at commit and once more
-// when the GPU has finished (before status and completed handlers tell the engine): any change in between is logged
-// with the buffer and the texture it fed. Uploads from mapped buffers only, at most kMaxChecks of them.
+// mtl_buffer_dtor). The source bytes of an upload are hashed at commit and again when the GPU has finished (before
+// status and completed handlers tell the engine): a change in between is logged with the buffer and the texture it fed,
+// and later uploads into that texture are copied when encoded (want_snapshot). Uploads from mapped buffers only, at most
+// kMaxChecks of them. Up to 0.5.88 they were hashed at encoding too, for a log line that decided nothing: no log had
+// ever shown a change between encoding and commit.
 namespace staging_check {
 // 0.1.68 (log 232405): 0 of the level's cube uploads changed; 151 per-frame uploads into two 2D textures (0x10000107
 // 544x544, 0x10000112 136x136) did change while pending on the GPU - open. Smaller budgets since 0.1.70 (CPU time).
@@ -1511,15 +1513,27 @@ constexpr uint32_t kMaxCubeChecks = 2000;  // uploads into cube textures (cube_t
 constexpr uint64_t kMaxBytes = 4ULL << 20;  // larger uploads are not hashed
 constexpr uint32_t kMaxLogs = 300;
 std::atomic<uint32_t> g_checks{0}, g_cube_checks{0}, g_logs{0};
-std::atomic<uint64_t> g_changed_commit{0}, g_changed_gpu{0}, g_checked_gpu{0};
+std::atomic<uint64_t> g_changed_gpu{0}, g_checked_gpu{0};
+// Compared and printed only. Four lanes that do not wait for each other's multiplication; every step is reversible, so a
+// change of one word always changes the result.
 inline uint64_t hash(const uint8_t* p, uint64_t n) {
+    const auto mix = [](uint64_t h, uint64_t w) {
+        h = (h ^ w) * 1099511628211ULL;
+        return h ^ (h >> 29);
+    };
     uint64_t h = 1469598103934665603ULL ^ n;
     uint64_t i = 0;
+    uint64_t lane[4] = {h, h + 1, h + 2, h + 3};
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w[4];
+        std::memcpy(w, p + i, 32);
+        for (int k = 0; k < 4; ++k) lane[k] = mix(lane[k], w[k]);
+    }
+    for (uint64_t l : lane) h = mix(h, l);
     for (; i + 8 <= n; i += 8) {
         uint64_t w;
         std::memcpy(&w, p + i, 8);
-        h = (h ^ w) * 1099511628211ULL;
-        h ^= h >> 29;
+        h = mix(h, w);
     }
     for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
     return h;
@@ -1535,7 +1549,6 @@ inline void note(MlrMTLCommandBuffer* cb, const MlrMTLBuffer* src, uint64_t soff
     MlrMTLCommandBuffer::StagingCheck c;
     c.bytes = static_cast<const uint8_t*>(src->vk_buf.mapped) + soff;
     c.len = len;
-    c.hash_encode = hash(c.bytes, len);
     c.buf = src;
     c.vk_buf = src->vk_buf.buffer;
     c.tex_id = dst->gpu_id;
@@ -1569,7 +1582,7 @@ inline void report(const char* when, const MlrMTLCommandBuffer::StagingCheck& c,
 // texture 0x1000039b, sub-ranges of one pooled MTLBuffer, rewritten in the same frame; keeping the MTLBuffer object alive
 // does not protect a range the engine's own sub-allocator hands out again). From the first such change on, every
 // upload into that texture copies its source bytes at encode time into a buffer of the command buffer's own (the bytes
-// the engine had written when it encoded the copy; between encode and commit no change was ever seen).
+// the engine had written when it encoded the copy; between encode and commit no change was ever seen, up to 0.5.88).
 std::mutex g_snap_mtx;
 std::unordered_set<VkImage> g_snap_images;  // guarded by g_snap_mtx
 std::atomic<uint32_t> g_snap_n{0};
@@ -1598,16 +1611,12 @@ void forget(VkImage img) {
     if (g_snap_images.erase(img) != 0) g_snap_n.fetch_sub(1, std::memory_order_relaxed);
 }
 // At commit (cb_number_locked): bytes written between encoding and commit are legal in Metal (the GPU reads them when
-// it runs), so the commit hash is the reference for the GPU-side check; a change here is logged as information.
+// it runs), so the bytes at commit are the reference for the GPU-side check.
 inline void on_commit(MlrMTLCommandBuffer* cb) {
     const uint64_t present = g_present_count.load(std::memory_order_relaxed);
     for (auto& c : cb->staging_checks) {
         c.present_commit = present;
         c.hash_commit = hash(c.bytes, c.len);
-        if (c.hash_commit != c.hash_encode) {
-            g_changed_commit.fetch_add(1, std::memory_order_relaxed);
-            report("between encode and commit", c, cb->submit_seq, c.hash_encode, c.hash_commit);
-        }
     }
 }
 // Completion thread, after the fence, before status / handlers: a change means the CPU wrote the buffer while the
@@ -1629,11 +1638,10 @@ inline void on_complete(MlrMTLCommandBuffer* cb) {
     const uint64_t n = g_checked_gpu.load(std::memory_order_relaxed);
     uint64_t next = s_next_summary.load(std::memory_order_relaxed);
     if (n >= next && s_next_summary.compare_exchange_strong(next, next * 2)) {
-        MLR_LOGI(kTag, "StagingCheck: %llu uploads checked, %llu changed while pending on the GPU, %llu changed "
-                 "between encode and commit | sources copied at encode: %llu uploads, %llu KiB, into %u textures",
+        MLR_LOGI(kTag, "StagingCheck: %llu uploads checked, %llu changed while pending on the GPU | sources copied at "
+                 "encode: %llu uploads, %llu KiB, into %u textures",
                  static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(g_changed_gpu.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_changed_commit.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_snap.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_snap_bytes.load(std::memory_order_relaxed) >> 10),
                  g_snap_n.load(std::memory_order_relaxed));

@@ -271,11 +271,27 @@ void staging_recycle(vk::VkAllocatedBuffer& b) {
     std::vector<vk::VkAllocatedBuffer> gone;
     {
         std::lock_guard lock(g_staging_mtx);
-        g_staging_free.put(b, gone);
+        g_staging_free.put(b, mono_now_ns(), gone);
     }
     b = {};
     g_stat_staging_gone.fetch_add(gone.size(), std::memory_order_relaxed);
     for (auto& g : gone) g_vk->destroy_buffer(g);
+}
+
+// Frees a staging buffer no upload has wanted for half a minute, one per call and at most ten a second (called by every
+// commit): what a loading screen left is up to kStagingPoolBytes of host memory.
+void staging_free_idle_locked() MLR_REQUIRES(g_init_mtx) {
+    static int64_t s_next = 0;  // under g_init_mtx
+    const int64_t now = mono_now_ns();
+    if (now < s_next) return;
+    s_next = now + 100'000'000;
+    vk::VkAllocatedBuffer b{};
+    {
+        std::lock_guard lock(g_staging_mtx);
+        if (!g_staging_free.take_idle(now, 30'000'000'000, b)) return;
+    }
+    g_stat_staging_gone.fetch_add(1, std::memory_order_relaxed);
+    g_vk->destroy_buffer(b);
 }
 std::vector<InflightInitBatch> g_init_inflight MLR_GUARDED_BY(g_init_mtx);
 std::vector<VkFence> g_free_fences MLR_GUARDED_BY(g_cmd_book_mtx);  // init batches and command buffers
@@ -391,6 +407,7 @@ void reap_init_batches_locked(bool wait_all) MLR_REQUIRES(g_init_mtx) {
     }
     g_init_inflight.resize(write);
     recycle_fences(dev, done_fences);
+    staging_free_idle_locked();
 }
 
 // A new, begun command buffer of the init batch, from its own pool (created on first use). VK_NULL_HANDLE when Vulkan
