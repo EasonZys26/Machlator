@@ -977,6 +977,7 @@ namespace {
 // The part of Metal 4 a program can draw with (off unless asked for): metal_runtime_mtl4.inl
 #include "metal_runtime_mtl4.inl"
 void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
+void offer_metal4_scaler() { mtl4::turn_on_scaler(); }
 void compile_shaders_ahead(bool on) { g_shaders_ahead_on.store(on, std::memory_order_relaxed); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
 void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }

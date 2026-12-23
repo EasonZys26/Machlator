@@ -3087,6 +3087,7 @@ int run_game(const RunnerConfig& cfg) {
         enter_exec_program(exec, cfg, profile, paths, resolver, dyld, engine);
         gfx::metal::share_game_memory(first.gpu_in_game_memory);
         if (first.metal4) gfx::metal::offer_metal4(resolver);
+        if (first.metal4_scaler) gfx::metal::offer_metal4_scaler();
         gfx::metal::compile_shaders_ahead(first.shaders_ahead);
         if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
         gfx::metal::set_library_stand_in(first.library_stand_in);

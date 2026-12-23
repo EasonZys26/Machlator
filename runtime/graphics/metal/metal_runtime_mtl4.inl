@@ -5,8 +5,8 @@
 // and without MTLGPUFamilyMetal4 it stops at its first texture ("has no Metal 4, which the NVN layer needs", log of
 // 2026-12-22 131300). Off for every other program (offer_metal4): a game that finds Metal 4 may choose it over the
 // Metal it runs well with here, and this is not all of it. Not there: MTL4Compiler (the program then builds its
-// pipelines through the MTLDevice), mesh draws, colour attachment maps, depth bounds, vertex amplification, sparse
-// textures, tensors, timestamps (a counter heap exists and holds zeros).
+// pipelines through the MTLDevice; there is one for MetalFX alone, turn_on_scaler), mesh draws, colour attachment maps,
+// depth bounds, vertex amplification, sparse textures, tensors, timestamps (a counter heap exists and holds zeros).
 //
 // Every object works through the runtime's Metal 3 one:
 //  - MTL4CommandBuffer: begin takes a classic command buffer, commit hands it over. It is used again after that.
@@ -718,6 +718,7 @@ void register_descriptors(loader::SymbolResolver& resolver, objc::ObjcClass* nso
     labelled(q);
     Prop<&QueueDesc::feedback_queue>::add(q, "feedbackQueue", "setFeedbackQueue:");
     labelled(reg("MTL4CommandAllocatorDescriptor", nsobj, sizeof(objc::ObjcObject)));
+    labelled(reg("MTL4CompilerDescriptor", nsobj, sizeof(objc::ObjcObject)));
     objc::ObjcClass* t = reg("MTL4ArgumentTableDescriptor", nsobj, sizeof(TableDesc));
     labelled(t);
     Prop<&TableDesc::buffers>::add(t, "maxBufferBindCount", "setMaxBufferBindCount:");
@@ -892,6 +893,37 @@ void turn_on(loader::SymbolResolver& resolver) {
     g_metal4_family.store(true, std::memory_order_release);
     g_on.store(true, std::memory_order_release);
     MLR_LOGI(kTag, "Metal 4: on for this program (the part it draws with, metal_runtime_mtl4.inl)");
+}
+
+// MetalFX's spatial scaler with Metal 4 command buffers (offer_metal4_scaler). A program makes one with
+// newSpatialScalerWithDevice:compiler:, and none without an MTL4Compiler. The object given for it makes no pipeline: the
+// scaler's are the runtime's own.
+void turn_on_scaler() {
+    objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
+    if (!g_on.load(std::memory_order_acquire) || !nsobj || g_fx_metal4_spatial.load(std::memory_order_relaxed)) return;
+    static objc::ObjcClass* const s_compiler = objc::register_class("MlrMTL4ScalerCompiler", nsobj, sizeof(objc::ObjcObject));
+    objc::register_method(s_compiler, "device", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return g_default_device; }));
+    objc::register_method(s_compiler, "label", reinterpret_cast<IMP>(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(g_cls_device, "newCompilerWithDescriptor:error:",
+                          reinterpret_cast<IMP>(+[](void*, SEL, void*, void** err) -> void* {
+                              if (err) *err = nullptr;
+                              return objc::alloc_object(s_compiler, sizeof(objc::ObjcObject));
+                          }));
+    // The classic command buffer behind a Metal 4 one is what the scaler records into; a classic one is taken as before.
+    objc::register_method(g_cls_fx_spatial, "encodeToCommandBuffer:",
+                          reinterpret_cast<IMP>(+[](MlrMTLFXScaler* s, SEL, objc::ObjcObject* to) {
+                              if (!s || !to) return;
+                              auto* cb = to->isa == g_cls_cb ? static_cast<CommandBuffer*>(to)->cb
+                                                             : static_cast<MlrMTLCommandBuffer*>(to);
+                              if (!cb) {
+                                  missing("unbegun", "a MetalFX scaler was given a command buffer that was not begun: left out");
+                                  return;
+                              }
+                              note_other_work(cb);
+                              mtlfx::encode(s, cb);
+                          }));
+    g_fx_metal4_spatial.store(true, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "Metal 4: MetalFX's spatial scaler is offered to this program");
 }
 
 }  // namespace mtl4

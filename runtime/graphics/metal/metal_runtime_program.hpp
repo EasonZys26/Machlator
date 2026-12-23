@@ -11,5 +11,9 @@ void set_pipelines_made_for_draws(bool on);
 // This program makes its shaders long before it draws with them, and its pipelines only at the draw: the driver compiles
 // each shader in the background as soon as it is made (metal_runtime_shaders_ahead.inl).
 void compile_shaders_ahead(bool on);
+// After offer_metal4: MetalFX's spatial scaler works with the program's Metal 4 command buffers, and the device makes the
+// MTL4Compiler such a scaler is asked for with. That compiler is good for nothing else, so the program must not build its
+// pipelines through one (metal_runtime_mtl4.inl). The temporal scaler and the frame interpolator go on saying no.
+void offer_metal4_scaler();
 
 }  // namespace machlator::gfx::metal
