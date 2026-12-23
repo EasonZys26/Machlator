@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <ctime>
 #include <string>
 
 struct statvfs;
@@ -142,6 +143,8 @@ struct DarwinTimespec {
     int64_t tv_sec;
     int64_t tv_nsec;
 };
+// The host's time of a futimens / utimensat argument, "now" and "leave as it is" included.
+timespec ts_from_darwin(const DarwinTimespec& d);
 
 // Darwin arm64 struct stat (64-bit inodes, 144 bytes)
 struct DarwinStat {

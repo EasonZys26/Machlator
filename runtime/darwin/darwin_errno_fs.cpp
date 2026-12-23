@@ -1069,6 +1069,14 @@ void note_host_path_changed(const std::string& host) {
     bundle_changed(host);
 }
 
+// Darwin UTIME_NOW -1, UTIME_OMIT -2; Linux (1 << 30) - 1 and (1 << 30) - 2.
+timespec ts_from_darwin(const DarwinTimespec& d) {
+    timespec t{static_cast<time_t>(d.tv_sec), static_cast<long>(d.tv_nsec)};
+    if (d.tv_nsec == -1) t.tv_nsec = UTIME_NOW;
+    else if (d.tv_nsec == -2) t.tv_nsec = UTIME_OMIT;
+    return t;
+}
+
 int open_game_file(const char* path, int host_flags, int mode) {
     std::string mapped = remap_darwin_path(path);
     if (!(host_flags & O_CREAT) && known_absent_in_bundle(mapped)) {
@@ -1778,12 +1786,17 @@ extern "C" int darwin_rename(const char* oldp, const char* newp) {
     return r;
 }
 
-// openat / unlinkat: `path` below an open folder becomes a full path, then as open / unlink / rmdir. The folder's path is
-// the host's; remap_darwin_path leaves such a path as it is.
+// openat / unlinkat and the other calls that take a folder's descriptor: `path` below an open folder becomes a full path,
+// then as open / unlink / rmdir. The folder's path is the host's; remap_darwin_path leaves such a path as it is.
 namespace {
 bool path_at(int dirfd, const char* path, std::string& full) {
     if (!path) {
         g_darwin_errno = kDarwinEFAULT;
+        return false;
+    }
+    if (!*path) {  // not the folder itself
+        errno = ENOENT;
+        sync_darwin_errno_from_host();
         return false;
     }
     if (path[0] == '/' || dirfd == -2 /* Darwin's AT_FDCWD */) {
@@ -1886,6 +1899,77 @@ extern "C" int darwin_fchmodat(int dirfd, const char* path, mode_t mode, int fla
         target = mapped.c_str();
     }
     const int r = ::fchmodat(host_dirfd, target, mode, host_flags);
+    if (r < 0) sync_darwin_errno_from_host();
+    return r;
+}
+
+// The rest of the calls with a folder's descriptor. Python's os module takes them all from libSystem; its Path.touch()
+// makes the file only when utimensat fails, so the stub that answered 0 left it out (Hogwarts Legacy packed by nxnative,
+// log 2026-12-23 012659).
+extern "C" int darwin_utimensat(int dirfd, const char* path, const DarwinTimespec* ts, int flags) {
+    std::string full;
+    if (!path_at(dirfd, path, full)) return -1;
+    std::string mapped = remap_darwin_path(full.c_str());
+    if (vfs::active()) mapped = vfs::writable_path(mapped);
+    bundle_changed(mapped);
+    timespec h[2];
+    if (ts) {
+        h[0] = ts_from_darwin(ts[0]);
+        h[1] = ts_from_darwin(ts[1]);
+    }
+    const int r = ::utimensat(AT_FDCWD, mapped.c_str(), ts ? h : nullptr, (flags & 0x0020) ? AT_SYMLINK_NOFOLLOW : 0);
+    if (r < 0) sync_darwin_errno_from_host();
+    return r;
+}
+extern "C" int darwin_mkdirat(int dirfd, const char* path, mode_t mode) {
+    std::string full;
+    return path_at(dirfd, path, full) ? darwin_mkdir(full.c_str(), mode) : -1;
+}
+extern "C" int darwin_renameat(int from_fd, const char* from, int to_fd, const char* to) {
+    std::string a, b;
+    return path_at(from_fd, from, a) && path_at(to_fd, to, b) ? darwin_rename(a.c_str(), b.c_str()) : -1;
+}
+// AT_EACCESS (0x10) asks for the effective user, who is the real one here.
+extern "C" int darwin_faccessat(int dirfd, const char* path, int mode, int /*flags*/) {
+    std::string full;
+    return path_at(dirfd, path, full) ? darwin_access(full.c_str(), mode) : -1;
+}
+extern "C" ssize_t darwin_readlinkat(int dirfd, const char* path, char* buf, size_t n) {
+    std::string full;
+    if (!path_at(dirfd, path, full)) return -1;
+    const ssize_t r = ::readlink(remap_darwin_path(full.c_str()).c_str(), buf, n);
+    if (r < 0) sync_darwin_errno_from_host();
+    return r;
+}
+// What the link says stays as the game wrote it.
+extern "C" int darwin_symlinkat(const char* target, int dirfd, const char* path) {
+    std::string full;
+    if (!target) {
+        g_darwin_errno = kDarwinEFAULT;
+        return -1;
+    }
+    if (!path_at(dirfd, path, full)) return -1;
+    const std::string mapped = remap_darwin_path(full.c_str());
+    bundle_changed(mapped, true);
+    const int r = ::symlink(target, mapped.c_str());
+    if (r < 0) sync_darwin_errno_from_host();
+    return r;
+}
+extern "C" int darwin_linkat(int from_fd, const char* from, int to_fd, const char* to, int flags) {
+    std::string a, b;
+    if (!path_at(from_fd, from, a) || !path_at(to_fd, to, b)) return -1;
+    const std::string mapped = remap_darwin_path(b.c_str());
+    bundle_changed(mapped, true);
+    const int r = ::linkat(AT_FDCWD, remap_darwin_path(a.c_str()).c_str(), AT_FDCWD, mapped.c_str(),
+                           (flags & 0x0040) ? AT_SYMLINK_FOLLOW : 0);
+    if (r < 0) sync_darwin_errno_from_host();
+    return r;
+}
+extern "C" int darwin_fchownat(int dirfd, const char* path, uid_t u, gid_t g, int flags) {
+    std::string full;
+    if (!path_at(dirfd, path, full)) return -1;
+    const int r = ::fchownat(AT_FDCWD, remap_darwin_path(full.c_str()).c_str(), u, g,
+                             (flags & 0x0020) ? AT_SYMLINK_NOFOLLOW : 0);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
 }

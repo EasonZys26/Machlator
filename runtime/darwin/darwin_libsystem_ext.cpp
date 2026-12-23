@@ -1383,13 +1383,6 @@ int futimes_impl(int fd, const DarwinTimeval* tv) {
     }
     return ::futimes(fd, tv ? h : nullptr) == 0 ? 0 : fail_host();
 }
-// Darwin UTIME_NOW -1, UTIME_OMIT -2; Linux (1 << 30) - 1 and (1 << 30) - 2.
-timespec ts_from_darwin(const DarwinTimespec& d) {
-    timespec t{static_cast<time_t>(d.tv_sec), static_cast<long>(d.tv_nsec)};
-    if (d.tv_nsec == -1) t.tv_nsec = UTIME_NOW;
-    else if (d.tv_nsec == -2) t.tv_nsec = UTIME_OMIT;
-    return t;
-}
 int futimens_impl(int fd, const DarwinTimespec* ts) {
     timespec h[2];
     if (ts) {
