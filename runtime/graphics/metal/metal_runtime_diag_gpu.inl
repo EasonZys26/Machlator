@@ -47,9 +47,14 @@ std::atomic<uint64_t> g_finished_ok_seq{0};
 struct RecentSubmit {
     uint64_t seq = 0;
     std::string text;
+    submit_note::WorkNote work;
+    bool present = false;
 };
 std::array<RecentSubmit, 64> g_recent_submits;  // guarded by g_trace_mtx
 uint64_t g_recent_submit_seq = 0;
+// The command buffer whose submission the driver refused, set before the report: it is among the recent ones (they are
+// noted before they are submitted), but the GPU never had it. 0 = none, or its first parts did reach the GPU.
+std::atomic<uint64_t> g_refused_seq{0};
 
 void trace_append(std::string& t, std::string_view item) {
     if (t.size() > 6000) return;
@@ -76,10 +81,23 @@ void trace_cb(MlrMTLCommandBuffer* cb, std::string_view item) {
     trace_append(*cb->trace, item);
     cb->trace_busy.store(false, std::memory_order_release);
 }
-// Runs with the address report (GPU breadcrumbs or MACHLATOR_ADDRESS_REPORT=1): the copies of a command buffer join its trace, so that one without shaders does not
-// read as empty after a lost device. `to`: the size of the picture written, 0 for a buffer.
-void trace_copy(MlrMTLCommandBuffer* cb, const char* what, uint64_t w, uint64_t h, uint64_t to_w = 0, uint64_t to_h = 0,
+enum class CopyKind { kBufCopy, kFill, kUpload, kReadback, kTexCopy, kMipmaps };
+// A copy of a command buffer is counted for the report of a lost GPU (`w` x `h` texels; bytes and 1 for a buffer). Runs with
+// the address report (GPU breadcrumbs or MACHLATOR_ADDRESS_REPORT=1) also have each of them in the trace, in its place among
+// the shaders. `to`: the size of the picture written, 0 for a buffer. The caller holds the recording lock.
+void trace_copy(MlrMTLCommandBuffer* cb, CopyKind kind, uint64_t w, uint64_t h, uint64_t to_w = 0, uint64_t to_h = 0,
                 int format = 0) {
+    if (!cb) return;
+    const char* what = "";
+    const auto pw = static_cast<uint32_t>(w), ph = static_cast<uint32_t>(h);
+    switch (kind) {
+        case CopyKind::kBufCopy: what = "bufcopy", cb->work.buffer_copies.buffer(w); break;
+        case CopyKind::kFill: what = "fill", cb->work.fills.buffer(w); break;
+        case CopyKind::kUpload: what = "upload", cb->work.uploads.picture(pw, ph); break;
+        case CopyKind::kReadback: what = "readback", cb->work.readbacks.picture(pw, ph); break;
+        case CopyKind::kTexCopy: what = "texcopy", cb->work.texture_copies.picture(pw, ph); break;
+        case CopyKind::kMipmaps: what = "mipmaps", cb->work.mipmaps.picture(pw, ph); break;
+    }
     if (!g_vk || !g_vk->address_report_requested()) return;
     char b[128];
     if (to_w) {
@@ -335,7 +353,8 @@ void trace_submit(MlrMTLCommandBuffer* cb, uint64_t frame) {
     if (!own.empty()) t = t.empty() ? std::move(own) : t + " " + own;  // a mode switch while it was recorded
     g_recent_submits[g_recent_submit_seq % g_recent_submits.size()] = {
         cb->submit_seq,
-        "#" + std::to_string(cb->submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t)};
+        "#" + std::to_string(cb->submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t),
+        cb->work, cb->pending_present != nullptr};
     SubmittedBreadcrumbs& sb = g_submit_bc[g_recent_submit_seq % g_submit_bc.size()];
     sb.submit_no = g_recent_submit_seq;
     sb.frame = frame;
@@ -1543,25 +1562,41 @@ void log_submit_text(const std::string& s) {
     }
 }
 
+// A command buffer of the report: its shaders, then what it held besides them.
+void log_submit(const RecentSubmit& r) {
+    std::string s = r.text;
+    const std::string work = submit_note::work_text(r.work);
+    if (!work.empty()) s += " | " + work;
+    if (r.present) s += " | shows a frame";
+    if (r.seq != 0 && r.seq == g_refused_seq.load(std::memory_order_relaxed)) s += " | REFUSED by the driver: the GPU never had it";
+    log_submit_text(s);
+}
+
 // The oldest submissions the GPU has not finished (at most `count`): the queue runs in order, so a hang or fault is in
 // the first of them that has shaders. Needs no breadcrumbs.
 void dump_unfinished_submits(size_t count) {
     const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
+    const uint64_t refused = g_refused_seq.load(std::memory_order_relaxed);
     std::lock_guard lock(g_trace_mtx);
     const uint64_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
     size_t shown = 0;
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && shown < count; ++i) {
         const RecentSubmit& r = g_recent_submits[i % g_recent_submits.size()];
-        if (r.seq <= done) continue;
+        if (r.seq <= done || r.seq == refused) continue;
         if (shown++ == 0) {
             MLR_LOGE("MLR_MTL", "Finished up to command buffer #%llu; the oldest unfinished ones (the GPU is in the first "
                      "with shaders%s):", static_cast<unsigned long long>(done),
                      r.seq > done + 1 ? "; older unfinished ones are no longer known" : "");
         }
-        log_submit_text(r.text);
+        log_submit(r);
     }
-    if (shown == 0) MLR_LOGE("MLR_MTL", "No unfinished command buffer known (finished up to #%llu)",
-                             static_cast<unsigned long long>(done));
+    if (shown == 0 && refused != 0) {
+        MLR_LOGE("MLR_MTL", "Every command buffer before the refused #%llu was reported finished (up to #%llu). That does not rule "
+                 "out a GPU fault: the kernel may skip a faulting submission and let the next one in (its count of faults is below)",
+                 static_cast<unsigned long long>(refused), static_cast<unsigned long long>(done));
+    } else if (shown == 0) {
+        MLR_LOGE("MLR_MTL", "No unfinished command buffer known (finished up to #%llu)", static_cast<unsigned long long>(done));
+    }
 }
 
 // The pipelines the breadcrumbs point at, if they were on (until 0.5.25 left out: Resident Evil Village was lost in command
@@ -1571,6 +1606,7 @@ void dump_unfinished_submits(size_t count) {
 std::vector<std::string> lost_pipelines() {
     std::vector<std::string> keys;
     const uint64_t done = g_finished_ok_seq.load(std::memory_order_acquire);
+    const uint64_t refused = g_refused_seq.load(std::memory_order_relaxed);
     std::lock_guard lock(g_trace_mtx);
     for (size_t pos = 0; pos < g_lost_suspect_trace.size();) {  // line by line: the draw's own pipeline before the pass's
         const size_t end = std::min(g_lost_suspect_trace.find('\n', pos), g_lost_suspect_trace.size());
@@ -1581,7 +1617,7 @@ std::vector<std::string> lost_pipelines() {
     int taken = 0;
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq && taken < 2; ++i) {
         const RecentSubmit& r = g_recent_submits[i % g_recent_submits.size()];
-        if (r.seq <= done) continue;
+        if (r.seq <= done || r.seq == refused) continue;
         const size_t before = keys.size();
         pick_lost_pipelines(r.text, kLostDumpMax, keys);
         if (keys.size() != before) ++taken;
@@ -1597,6 +1633,6 @@ void dump_recent_submits() {
     MLR_LOGE("MLR_MTL", "Last %llu submitted command buffers before the failure (oldest first):",
              static_cast<unsigned long long>(n));
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq; ++i) {
-        log_submit_text(g_recent_submits[i % g_recent_submits.size()].text);
+        log_submit(g_recent_submits[i % g_recent_submits.size()]);
     }
 }

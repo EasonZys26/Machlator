@@ -1283,6 +1283,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
+    ++cb->work.passes;
     trail::on_pass(enc, cb);
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).

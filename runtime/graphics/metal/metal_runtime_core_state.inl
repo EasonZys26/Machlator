@@ -184,6 +184,9 @@ inline void set_layout(vk::VkAllocatedImage& img, VkImageLayout l) {
 // Init batch (defined next to the command-buffer lifecycle code); callers hold g_init_mtx (since 2026-11-30; until then
 // g_vk_cmd_mtx exclusively). flush_init_locked is called by commits inside their submission-order section.
 VkCommandBuffer init_cmd_locked() MLR_REQUIRES(g_init_mtx);
+extern submit_note::InitBatchNote g_init_note MLR_GUARDED_BY(g_init_mtx);  // what the open batch holds
+// Zeroes a range of a buffer in the init batch; `bytes`: its size for the report (`size` may be VK_WHOLE_SIZE).
+void init_zero_locked(VkBuffer buf, VkDeviceSize off, VkDeviceSize size, VkDeviceSize bytes) MLR_REQUIRES(g_init_mtx);
 void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx);
 void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home,
                               bool clear = false, VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED)

@@ -22,6 +22,7 @@
 #include "metal_runtime_readback_run.hpp"
 #include "metal_runtime_span_index.hpp"
 #include "metal_runtime_staging_pool.hpp"
+#include "metal_runtime_submit_note.hpp"
 #include "present_fit.hpp"
 #include "metal4_tables.hpp"
 #include "shared_memory_regions.hpp"

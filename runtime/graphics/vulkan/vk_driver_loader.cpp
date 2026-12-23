@@ -15,6 +15,7 @@
 #include "vk_driver_loader.hpp"
 
 #include <android/dlext.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -28,6 +29,7 @@
 #include <string>
 
 #include "../../core/logger.hpp"
+#include "kgsl_state.hpp"
 #include "vk_context.hpp"
 #include "turnip_patch.hpp"
 #include "vk_driver_hook_abi.hpp"
@@ -56,6 +58,7 @@ struct LinkerApi {
 LinkerApi g_api;
 MlrVkHookStatusFn g_hook_status = nullptr;
 MlrVkHookKgslContextsFn g_hook_contexts = nullptr;
+MlrVkHookKgslRefusalsFn g_hook_refusals = nullptr;
 MlrVkHookHeapStatsFn g_hook_heap_stats = nullptr;
 MlrVkHookHeapTrimFn g_hook_heap_trim = nullptr;
 
@@ -250,6 +253,7 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
         return nullptr;
     }
     g_hook_contexts = reinterpret_cast<MlrVkHookKgslContextsFn>(dlsym(hook, "mlr_vkhook_kgsl_contexts"));
+    g_hook_refusals = reinterpret_cast<MlrVkHookKgslRefusalsFn>(dlsym(hook, "mlr_vkhook_kgsl_refusals"));
     g_hook_heap_stats = reinterpret_cast<MlrVkHookHeapStatsFn>(dlsym(hook, "mlr_vkhook_heap_stats"));
     g_hook_heap_trim = reinterpret_cast<MlrVkHookHeapTrimFn>(dlsym(hook, "mlr_vkhook_heap_trim"));
     VkHookParams params{};
@@ -375,6 +379,91 @@ std::vector<uint64_t> log_kgsl_faults() {
     }
     if (lost == 0) MLR_LOGW(kTag, "KGSL fault report: none of the driver's %d contexts is marked lost by the kernel", n);
     return out;
+}
+
+namespace {
+void log_refused_calls() {
+    if (!g_hook_refusals) return;  // the phone's own driver: no hook
+    kgsl::Refusals submits{}, memory{};
+    if (!g_hook_refusals(&submits, &memory)) {
+        MLR_LOGW(kTag, "Kernel errors behind the lost device: not known, this driver's kernel calls are not seen from here");
+        return;
+    }
+    if (submits.count == 0) {
+        MLR_LOGE(kTag, "The kernel refused no submission: the driver gave the device up by itself");
+    } else {
+        MLR_LOGE(kTag, "The kernel refused %llu submission(s) of the driver; the first with errno %d (%s), call 0x%x. Usual "
+                 "meaning: %s", static_cast<unsigned long long>(submits.count), submits.first_error,
+                 strerror(submits.first_error), submits.first_call, kgsl::submit_error_meaning(submits.first_error));
+    }
+    if (memory.count != 0) {
+        MLR_LOGE(kTag, "The kernel refused %llu request(s) for GPU memory; the last with errno %d (%s), call 0x%x",
+                 static_cast<unsigned long long>(memory.count), memory.last_error, strerror(memory.last_error), memory.last_call);
+    }
+}
+}  // namespace
+
+void log_kgsl_state() {
+    if (custom_driver_hal_loaded()) log_refused_calls();
+    std::vector<int> fds;
+    if (DIR* d = opendir("/proc/self/fd")) {
+        while (const dirent* e = readdir(d)) {
+            char target[64];
+            const ssize_t len = readlinkat(dirfd(d), e->d_name, target, sizeof(target) - 1);
+            if (len <= 0) continue;
+            target[len] = 0;
+            if (std::strncmp(target, "/dev/kgsl-", 10) == 0) fds.push_back(std::atoi(e->d_name));
+        }
+        closedir(d);
+    }
+    if (fds.empty()) return;  // not an Adreno
+    int contexts = 0, faulted = 0, error = 0;
+    std::vector<bool> seen(kgsl::kMaxContextId + 1);  // a duplicated descriptor answers for the same contexts
+    for (const int fd : fds) {
+        for (uint32_t id = 1; id <= kgsl::kMaxContextId; ++id) {
+            if (seen[id]) continue;
+            kgsl::ContextFaults f{};
+            kgsl::ContextProperty p{reinterpret_cast<uint64_t>(&f), sizeof(f), kgsl::kContextPropFaults, id};
+            kgsl::DeviceGetProperty q{kgsl::kPropContextProperty, &p, sizeof(p)};
+            if (ioctl(fd, kgsl::kGetProperty, &q) != 0) {
+                if (errno != EINVAL) error = errno;  // EINVAL: no such context of this descriptor
+                continue;
+            }
+            seen[id] = true;
+            ++contexts;
+            uint32_t ts[4] = {};
+            bool known = true;
+            for (const unsigned int type : {kgsl::kStarted, kgsl::kFinished, kgsl::kQueued}) {
+                kgsl::ReadTimestamp r{id, type, 0};
+                known = known && ioctl(fd, kgsl::kReadTimestamp, &r) == 0;
+                ts[type] = r.timestamp;
+            }
+            char progress[128] = "its progress is not known";
+            if (known) {
+                std::snprintf(progress, sizeof(progress), "submissions: %u queued, started up to %u, finished up to %u",
+                              ts[kgsl::kQueued], ts[kgsl::kStarted], ts[kgsl::kFinished]);
+            }
+            if (f.faults == 0) {
+                MLR_LOGI(kTag, "KGSL context %u: no GPU fault counted by the kernel; %s", id, progress);
+                continue;
+            }
+            ++faulted;
+            char where[64] = "";
+            if (known) {
+                std::snprintf(where, sizeof(where), " (%d before the last queued one)",
+                              kgsl::behind(ts[kgsl::kQueued], f.timestamp));
+            }
+            MLR_LOGE(kTag, "KGSL context %u: the kernel counted %d GPU fault(s), the last in submission %u%s; %s", id, f.faults,
+                     f.timestamp, where, progress);
+        }
+    }
+    if (contexts == 0) {
+        MLR_LOGW(kTag, "KGSL: the kernel does not tell the faults of this app's contexts (errno %d)", error);
+    } else if (faulted == 0) {
+        MLR_LOGE(kTag, "KGSL: the kernel counted no GPU fault in any of the %d contexts of this app. Then the submission was most "
+                 "likely refused for another reason: memory, or something in it that the driver or the kernel does not accept",
+                 contexts);
+    }
 }
 
 }  // namespace machlator::gfx::vk

@@ -471,6 +471,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         while (qw > mx && !g_stat_qlock_wait_max_ns.compare_exchange_weak(mx, qw, std::memory_order_relaxed)) {
         }
     }
+    size_t parts_taken = 0;  // chunks of this command buffer the driver has accepted
     if (!owned.prior_cmds.empty()) {
         for (VkCommandBuffer pcmd : owned.prior_cmds) {
             VkSubmitInfo psi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -484,6 +485,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             psi.pCommandBuffers = &pcmd;
             sub_res = vkQueueSubmit(g_vk->graphics_queue(), 1, &psi, VK_NULL_HANDLE);
             if (sub_res != VK_SUCCESS) break;
+            ++parts_taken;
         }
     }
     if (sub_res == VK_SUCCESS) {
@@ -546,7 +548,11 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
             MLR_LOGE(kTag, "Pipelines destroyed this run: %llu%s, the last one %.0f ms ago",
                      static_cast<unsigned long long>(gone.count), gone.kept ? " (kept alive: MACHLATOR_KEEP_PIPELINES)" : "",
                      gone.last_ns ? static_cast<double>(steady_now_ns() - gone.last_ns) * 1e-6 : 0.0);
+            MLR_LOGE(kTag, "Refused: command buffer #%llu, part %zu of %zu", static_cast<unsigned long long>(cb->submit_seq),
+                     parts_taken + 1, owned.prior_cmds.size() + 1);
+            if (parts_taken == 0) g_refused_seq.store(cb->submit_seq, std::memory_order_relaxed);
             dump_recent_submits();
+            dump_init_batches();
             dump_breadcrumbs();
             trail::dump();
             name_barrier_kernels(g_finished_ok_seq.load(std::memory_order_acquire) + 1);

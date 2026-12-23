@@ -1072,7 +1072,7 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
                 // published yet: the init batch's own lock is all it needs (g_vk_cmd_mtx exclusively until 2026-11-30).
                 LegacyExclusive legacy(kExBufferZero);
                 std::lock_guard init_lock(g_init_mtx);
-                vkCmdFillBuffer(init_cmd_locked(), buf->vk_buf.buffer, 0, VK_WHOLE_SIZE, 0);
+                init_zero_locked(buf->vk_buf.buffer, 0, VK_WHOLE_SIZE, len);
                 g_stat_buf_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
             } else if (!came_zeroed(buf->vk_buf, len)) {
                 std::memset(static_cast<uint8_t*>(buf->vk_buf.mapped) + zero_from, 0,
@@ -2114,7 +2114,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 VkBuffer whole = VK_NULL_HANDLE;
                 VkDeviceSize zoff = 0, zsize = 0;
                 if (tex->vk_img.suballoc != 0 && g_vk->suballoc_range(tex->vk_img.suballoc, whole, zoff, zsize)) {
-                    vkCmdFillBuffer(init_cmd_locked(), whole, zoff, zsize, 0);
+                    init_zero_locked(whole, zoff, zsize, zsize);
                     g_stat_tex_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
                     g_stat_tex_gpu_zeroed_bytes.fetch_add(zsize, std::memory_order_relaxed);
                 }

@@ -87,6 +87,9 @@ using IoctlFn = int (*)(int, int, ...);
 IoctlFn g_real_ioctl = nullptr;
 VkHookKgslContext g_kgsl_ctx[kVkHookMaxKgslContexts];
 int g_kgsl_ctx_count = 0;
+// Refused kernel calls (kgsl_state.hpp), for the report of a lost device.
+kgsl::Refusals g_refused_submits{}, g_refused_memory{};
+int g_ioctl_seen = 0;
 
 // ---- Chip id seen by a Turnip build (MACHLATOR_TURNIP_CHIP_ID=0x...) -------------------------------------------------
 // A Turnip without an entry for the phone's GPU refuses it ("device (chip_id = 44030000, ...) is unsupported": BioSensor
@@ -117,7 +120,7 @@ void read_chip_id_override() {
     g_chip_id_override = static_cast<unsigned int>(id);
 }
 
-int driver_ioctl(int fd, int request, void* arg) {
+int driver_ioctl_inner(int fd, int request, void* arg) {
     if (g_chip_id_override && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
         auto* p = static_cast<KgslDeviceGetProperty*>(arg);
         const int r = g_real_ioctl(fd, request, arg);
@@ -152,6 +155,19 @@ int driver_ioctl(int fd, int request, void* arg) {
             __atomic_store_n(&g_kgsl_ctx[i].id, c->drawctxt_id, __ATOMIC_RELEASE);
         }
     }
+    return r;
+}
+
+int driver_ioctl(int fd, int request, void* arg) {
+    const int r = driver_ioctl_inner(fd, request, arg);
+    if (r >= 0) return r;
+    const int err = errno;  // the driver reads it after us
+    const kgsl::Call call = kgsl::call_of(static_cast<unsigned int>(request));
+    if (call != kgsl::Call::kOther && !kgsl::repeated(err)) {
+        kgsl::note_refusal(call == kgsl::Call::kSubmit ? g_refused_submits : g_refused_memory,
+                           static_cast<unsigned int>(request), err);
+    }
+    errno = err;
     return r;
 }
 
@@ -241,6 +257,7 @@ void redirect_driver_ioctl(const DriverImage& im) {
         g_real_ioctl = reinterpret_cast<IoctlFn>(cur);
         if (write_slot(im, slot, reinterpret_cast<void*>(&driver_ioctl))) ++patched;
     });
+    g_ioctl_seen = patched;
     note(patched ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "KGSL fault report: %s",
          patched ? "on (contexts are created with fault info)" : "off (the driver's ioctl import was not found)");
 }
@@ -459,6 +476,13 @@ __attribute__((visibility("default"))) int mlr_vkhook_kgsl_contexts(VkHookKgslCo
         out[got++].fd = g_kgsl_ctx[i].fd;
     }
     return got;
+}
+
+__attribute__((visibility("default"))) int mlr_vkhook_kgsl_refusals(kgsl::Refusals* submits, kgsl::Refusals* memory) {
+    if (!g_ioctl_seen) return 0;
+    if (submits) *submits = kgsl::read_refusals(g_refused_submits);
+    if (memory) *memory = kgsl::read_refusals(g_refused_memory);
+    return 1;
 }
 
 __attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats* out) {

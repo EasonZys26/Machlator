@@ -2219,7 +2219,7 @@ void give_back_zeroed(const Placed& p) MLR_EXCLUDES(g_init_mtx) {
     if (!p.block) return;
     std::lock_guard lk(g_mtx);
     std::lock_guard init_lock(g_init_mtx);
-    vkCmdFillBuffer(init_cmd_locked(), p.block->zero_buf, p.off, p.size, 0);
+    init_zero_locked(p.block->zero_buf, p.off, p.size, p.size);
     ++g_st.zeroed;
     g_st.zeroed_bytes += p.size;
     unplace_locked(p);

@@ -969,6 +969,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     cb->pc_known = 0;
     if (!direct_out) copy_to_output(cmd, s->sg_out.image, s->output, out_w, out_h);
     cenc_finish_dispatch(cmd);
+    trace_cb(cb, "MetalFX");
     // Its own row in the GPU profile ("GPU top"), apart from the other implementations.
     if (bc_wanted(cb)) {
         char d[96];
@@ -1844,6 +1845,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     cb->pc_known = 0;
     if (!direct_out) copy_to_output(cmd, st->out.img.image, s->output, out_w, out_h);
     cenc_finish_dispatch(cmd);
+    trace_cb(cb, "MetalFX");
     if (bc_wanted(cb)) {
         char d[96];
         std::snprintf(d, sizeof(d), "MetalFX temporal upscale FSR 3 (%s%d samples) %ux%u->%ux%u", cubic ? "device filter, " : "",
@@ -2124,6 +2126,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
         copy_to_output(cmd, g_out.image, s->output, out_w, out_h);
     }
     cenc_finish_dispatch(cmd);
+    trace_cb(cb, "MetalFX");
     const uint64_t n = g_encodes++;
     if (n < 4 || (n & 1023) == 0) {
         MLR_LOGI(kTag, "MTLFX encode #%llu temporal Vela FSR 4%s: %ux%u -> %ux%u jitter=(%.3f,%.3f) mvscale=(%.3f,%.3f) "
@@ -2311,6 +2314,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
         cb->compute_desc_bound = false;
         cb->pc_known = 0;
         cenc_finish_dispatch(cmd);
+        trace_cb(cb, "MetalFX");
         if (bc_wanted(cb)) {
             char d[96];
             std::snprintf(d, sizeof(d), "MetalFX temporal upscale FSR 4 Lite%s %ux%u->%ux%u", r.npu ? " (NPU)" : "", cw, ch, out_w,
@@ -2663,6 +2667,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     cb->pc_known = 0;
     if (!direct_out) copy_to_output(cmd, s->hist[rd].image, s->output, out_w, out_h);
     cenc_finish_dispatch(cmd);
+    trace_cb(cb, "MetalFX");
     // Its own unit in the GPU profile ("GPU top"): before, its time went to whatever the game recorded next. The span
     // starts at the game's previous breadcrumb, so with frame generation it includes the depth / motion snapshot.
     if (bc_wanted(cb)) {
@@ -3876,6 +3881,7 @@ const char* interpolate_vectors(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffe
     cb->compute_desc_bound = false;
     cb->pc_known = 0;
     cenc_finish_dispatch(cmd);
+    trace_cb(cb, "MetalFX");
     if (bc_wanted(cb)) {
         char d[96];
         std::snprintf(d, sizeof(d), "MetalFX frame generation, motion vectors %ux%u->%ux%u", sv.cw, sv.ch, ow, oh);
@@ -4073,6 +4079,7 @@ const char* interpolate_reproject(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuf
     cb->compute_desc_bound = false;
     cb->pc_known = 0;
     cenc_finish_dispatch(cmd);
+    trace_cb(cb, "MetalFX");
     if (bc_wanted(cb)) {
         char d[96];
         std::snprintf(d, sizeof(d), "MetalFX frame generation, camera reprojection %ux%u", ow, oh);

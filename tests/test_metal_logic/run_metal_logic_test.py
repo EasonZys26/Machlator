@@ -16,6 +16,7 @@ TESTS = {
     "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "draw_trail": ["tests/test_metal_logic/draw_trail_test.cpp"],
     "lost_pipelines": ["tests/test_metal_logic/lost_pipelines_test.cpp"],
+    "lost_report": ["tests/test_metal_logic/lost_report_test.cpp"],
     "driver_crowd": ["tests/test_metal_logic/driver_crowd_test.cpp"],
     "driver_heap": ["tests/test_metal_logic/driver_heap_test.cpp"],
     "heat_hold": ["tests/test_metal_logic/heat_hold_test.cpp"],

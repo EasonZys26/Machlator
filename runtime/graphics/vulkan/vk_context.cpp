@@ -3125,6 +3125,9 @@ std::vector<VkContext::ExecutableIr> VkContext::pipeline_executable_ir(VkPipelin
 }
 
 std::vector<uint64_t> VkContext::log_device_fault() {
+#ifdef __ANDROID__
+    log_kgsl_state();
+#endif
     std::vector<uint64_t> out;
     if (!has_device_fault_ || device_ == VK_NULL_HANDLE) {
 #ifdef __ANDROID__

@@ -34,4 +34,8 @@ uint64_t custom_driver_heap_trim();
 // the driver's contexts and returns their addresses. Empty result with a log line when there is nothing to report.
 std::vector<uint64_t> log_kgsl_faults();
 
+// After a DEVICE_LOST, with any driver of an Adreno: which of a custom driver's kernel calls were refused and why, and for
+// each of this process's KGSL contexts the GPU faults the kernel counted and how far it had got (kgsl_state.hpp).
+void log_kgsl_state();
+
 }  // namespace machlator::gfx::vk

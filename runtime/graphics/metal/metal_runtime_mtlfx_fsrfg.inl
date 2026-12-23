@@ -1653,6 +1653,7 @@ const char* interpolate(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb, c
     cb->pc_known = 0;
     cb->raster_owner = nullptr;
     cenc_finish_dispatch(cmd);
+    trace_cb(cb, "MetalFX");
     if (bc_wanted(cb)) {
         char d[96];
         std::snprintf(d, sizeof(d), "MetalFX frame generation, FSR 3.1 %ux%u (vectors %ux%u)", w, h, in.prep.cw,

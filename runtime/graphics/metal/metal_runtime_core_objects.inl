@@ -749,6 +749,8 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // freed) by trace_submit, or by cmd_buffer_dtor for a command buffer never committed.
     std::string* trace = nullptr;
     std::atomic<bool> trace_busy{false};
+    // Its render passes and copies, in numbers, for the same report. Guarded by this command buffer's recording lock.
+    submit_note::WorkNote work;
     // Objects kept alive until completion (adopt_cb_transient): the first kKeepInline without a lock (a slot is claimed
     // with keep_n.fetch_add), any further ones in g_cbsync[cb].keep. Released by the completion thread, or by
     // cmd_buffer_dtor for a command buffer never committed.
