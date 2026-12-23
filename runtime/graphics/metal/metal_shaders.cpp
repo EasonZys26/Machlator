@@ -2713,58 +2713,13 @@ void SpirvBuilder::note_result_type(uint16_t opcode, const uint32_t* operands, s
 }
 
 void SpirvBuilder::emit_op(uint16_t opcode, std::span<const uint32_t> operands) {
-    if (keep_helpers_ && opcode >= 87 && opcode <= 98 &&
-        emit_texel_read_kept(opcode, operands.data(), operands.size())) {
-        return;
-    }
     note_result_type(opcode, operands.data(), operands.size());
     push_words(functions_, opcode, operands.data(), operands.size());
 }
 
 void SpirvBuilder::emit_op(uint16_t opcode, std::initializer_list<uint32_t> operands) {
-    if (keep_helpers_ && opcode >= 87 && opcode <= 98 &&
-        emit_texel_read_kept(opcode, operands.begin(), operands.size())) {
-        return;
-    }
     note_result_type(opcode, operands.begin(), operands.size());
     push_words(functions_, opcode, operands.begin(), operands.size());
-}
-
-void SpirvBuilder::keep_helpers_through_texel_reads() {
-    add_capability(61 /* GroupNonUniform */);
-    add_capability(68 /* GroupNonUniformQuad */);
-    keep_helpers_ = true;
-}
-
-// Opcodes 87..98: OpImageSample* (87-94), OpImageFetch (95), OpImageGather (96), OpImageDrefGather (97), OpImageRead
-// (98), all <result type, result id, ...>. The read gets a new id; the caller's id is the read with one component sent
-// through two horizontal quad swaps (keep_helpers_through_texel_reads). False: written as it is.
-bool SpirvBuilder::emit_texel_read_kept(uint16_t opcode, const uint32_t* operands, size_t count) {
-    if (count < 2) return false;
-    const uint32_t rt = operands[0], id = operands[1];
-    uint32_t comp = rt;
-    for (const auto& [key, vec] : t_vecs_) {
-        if (vec == rt) { comp = static_cast<uint32_t>(key >> 8); break; }
-    }
-    if (numeric_type_bits(comp) != 32) return false;  // 16-bit subgroup operations need an extra feature
-    const uint32_t raw = alloc_id();
-    std::vector<uint32_t> w(operands, operands + count);
-    w[1] = raw;
-    note_result_type(opcode, w.data(), w.size());
-    push_words(functions_, opcode, w.data(), w.size());
-    const uint32_t c3 = const_u32(3) /* Subgroup */, horiz = const_u32(0);
-    if (comp == rt) {
-        const uint32_t s1 = alloc_id();
-        emit_op(366 /* OpGroupNonUniformQuadSwap */, {rt, s1, c3, raw, horiz});
-        emit_op(366 /* OpGroupNonUniformQuadSwap */, {rt, id, c3, s1, horiz});
-        return true;
-    }
-    const uint32_t x = alloc_id(), s1 = alloc_id(), s2 = alloc_id();
-    emit_op(81 /* OpCompositeExtract */, {comp, x, raw, 0u});
-    emit_op(366 /* OpGroupNonUniformQuadSwap */, {comp, s1, c3, x, horiz});
-    emit_op(366 /* OpGroupNonUniformQuadSwap */, {comp, s2, c3, s1, horiz});
-    emit_op(82 /* OpCompositeInsert */, {rt, id, s2, raw, 0u});
-    return true;
 }
 
 void SpirvBuilder::insert_function_words(size_t pos, const std::vector<uint32_t>& words) {
