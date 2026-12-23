@@ -65,6 +65,8 @@ typedef uint64_t (*MlrVkHookHeapTrimFn)(void);
 // The kernel calls of the driver that were refused so far. 1 = the hook sees them, 0 = this driver makes them where the hook
 // does not look (Qualcomm's: in another of its libraries).
 typedef int (*MlrVkHookKgslRefusalsFn)(machlator::gfx::vk::kgsl::Refusals* submits, machlator::gfx::vk::kgsl::Refusals* memory);
+// GPU faults the kernel got over and the driver was not told of (kgsl::Survived).
+typedef uint64_t (*MlrVkHookFaultsSurvivedFn)(void);
 // Returns 0 on success, negative on ABI mismatch / bad parameters.
 typedef int (*MlrVkHookInitFn)(const machlator::gfx::vk::VkHookParams* params);
 // Returns the hook's accumulated status text; *hal_loaded = 1 when the custom HAL was loaded.

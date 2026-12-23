@@ -75,6 +75,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", str(R.string.a_few_seconds_after_the_start))),
         str(R.string.crashes) to listOf(
             RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", str(R.string.when_the_graphics_driver_fails_the)),
+            RuntimeSwitch("MACHLATOR_GPU_FAULT_GO_ON", "0", str(R.string.switch_gpu_fault_go_on), onByDefault = true),
             RuntimeSwitch("MACHLATOR_INDIRECT_PLAIN", "1", str(R.string.turnip_draws_whose_size_the_graphics)),
             RuntimeSwitch("MACHLATOR_INDIRECT_COUNT", "1", str(R.string.turnip_the_graphics_chip_leaves_out)),
             RuntimeSwitch("MACHLATOR_SCHEDULED_LATE", "1", str(R.string.a_game_that_shows_its_frame)),

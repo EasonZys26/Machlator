@@ -1,9 +1,11 @@
 // The report of a lost GPU: kgsl_state.hpp (which kernel calls were refused, and what that means) and
 // metal_runtime_submit_note.hpp (what a submission held besides shaders).
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "graphics/metal/metal_runtime_submit_note.hpp"
@@ -25,6 +27,205 @@ static void same(const std::string& got, const std::string& want, const char* wh
 struct GpuCommand {  // struct kgsl_gpu_command, only its size matters here
     uint64_t f[14];
 };
+
+// The kernel's side of one context, as far as a fault is concerned (qualcomm-linux/kgsl): each of its three ways to tell of a
+// fault says so once, a submission is queued before it is refused, and the struct comes back only when the call went well.
+struct FakeKernel {
+    uint32_t id = 7, queued = 100, retired = 100, reset = kgsl::kResetNone;
+    int faults = 0;
+    bool wait_tells = false, submit_tells = false, valid = true, counts_faults = true, reads_queued = true;
+    int interrupted = 0;  // so many calls end with EINTR first
+    int calls = 0;
+
+    void fault() {
+        ++faults;
+        wait_tells = submit_tells = true;
+        reset = 1;
+    }
+    int fail(int e) {
+        errno = e;
+        return -1;
+    }
+    int operator()(int fd, unsigned long request, void* arg) {
+        ++calls;
+        if (fd != 3) return fail(EBADF);
+        if (interrupted > 0) return --interrupted, fail(EINTR);
+        if (request == kgsl::kGetFaultReport) {
+            auto* r = static_cast<kgsl::FaultReport*>(arg);
+            return r->context_id != id || valid ? fail(EINVAL) : 0;
+        }
+        if (request == kgsl::kGetProperty) {
+            auto* p = static_cast<kgsl::DeviceGetProperty*>(arg);
+            if (p->type == kgsl::kPropGpuResetStat) {
+                *static_cast<uint32_t*>(p->value) = std::exchange(reset, kgsl::kResetNone);
+                return 0;
+            }
+            auto* c = static_cast<kgsl::ContextProperty*>(p->value);
+            if (p->type != kgsl::kPropContextProperty || !counts_faults || c->contextid != id || c->type != kgsl::kContextPropFaults ||
+                c->size != sizeof(kgsl::ContextFaults)) {
+                return fail(EINVAL);
+            }
+            *reinterpret_cast<kgsl::ContextFaults*>(static_cast<uintptr_t>(c->data)) = {faults, queued};
+            return 0;
+        }
+        if (request == kgsl::kReadTimestamp) {
+            auto* t = static_cast<kgsl::ReadTimestamp*>(arg);
+            if (!reads_queued || t->context_id != id || t->type != kgsl::kQueued) return fail(EINVAL);
+            t->timestamp = queued;
+            return 0;
+        }
+        if (request == kgsl::kWaitTimestamp) {
+            if (!valid) return fail(EDEADLK);
+            retired = queued;
+            return std::exchange(wait_tells, false) ? fail(EPROTO) : 0;
+        }
+        uint32_t* ts = request == kgsl::kGpuCommand      ? &static_cast<kgsl::GpuCommand*>(arg)->timestamp
+                       : request == kgsl::kGpuAuxCommand ? &static_cast<kgsl::GpuAuxCommand*>(arg)->timestamp
+                                                         : nullptr;
+        if (!ts) return fail(ENOTTY);
+        if (!valid) return fail(EDEADLK);
+        ++queued;
+        if (std::exchange(submit_tells, false)) return fail(EPROTO);
+        *ts = queued;
+        return 0;
+    }
+};
+
+// What the hook does with the driver's calls, and a driver that gives up on what Turnip gives up on.
+struct FakeDriver {
+    FakeKernel k;
+    kgsl::Survived s{};
+    int64_t now = 1'000'000'000;
+    bool go_on = true, lost = false;
+
+    int call(unsigned long request, void* arg) {
+        const int r = kgsl::ask(k, 3, request, arg);
+        if (r == 0 || errno != EPROTO || !go_on) return r;
+        return kgsl::survive_call(k, s, now, 3, request, arg) ? 0 : (errno = EPROTO, -1);
+    }
+    uint32_t submit() {
+        kgsl::GpuCommand c{};
+        c.context_id = k.id;
+        if (call(kgsl::kGpuCommand, &c) != 0) lost = true;
+        return c.timestamp;
+    }
+    uint32_t bind() {
+        kgsl::GpuAuxCommand c{};
+        c.context_id = k.id;
+        if (call(kgsl::kGpuAuxCommand, &c) != 0) lost = true;
+        return c.timestamp;
+    }
+    void wait(uint32_t timestamp) {
+        kgsl::WaitTimestamp w{k.id, timestamp, 1000};
+        if (call(kgsl::kWaitTimestamp, &w) != 0) lost = true;
+    }
+    void check_status() {
+        uint32_t stat = k.id;
+        kgsl::DeviceGetProperty p{kgsl::kPropGpuResetStat, &stat, sizeof(stat)};
+        kgsl::ask(k, 3, kgsl::kGetProperty, &p);
+        if (go_on && kgsl::survive_reset(k, s, now, 3, k.id, stat)) stat = kgsl::kResetNone;
+        if (kgsl::reset_is_ours(stat)) lost = true;
+    }
+};
+
+static void test_survived_calls() {
+    using D = FakeDriver;
+    // Every order in which the three ways can come.
+    const std::vector<std::vector<int>> orders = {{0, 1, 2, 3}, {3, 2, 1, 0}, {1, 3, 0, 2}, {2, 0, 3, 1}};
+    for (const std::vector<int>& order : orders) {
+        D d;
+        for (int fault = 1; fault <= 3; ++fault) {
+            d.k.fault();
+            for (int step : order) {
+                if (step == 0) d.wait(d.k.queued);
+                if (step == 1) d.check_status();
+                if (step == 2) check(d.submit() == d.k.queued, "the driver gets the timestamp the submission has");
+                if (step == 3) check(d.bind() == d.k.queued, "and so does a sparse bind");
+            }
+            d.now += 1'000'000'000;
+            check(!d.lost, "a fault the kernel got over does not end the game");
+            check(d.s.count == static_cast<uint64_t>(fault), "and counts once, however it was told");
+        }
+    }
+    {
+        D d;  // without the protection: what 0.5.90 ended with
+        d.go_on = false;
+        d.k.fault();
+        d.submit();
+        check(d.lost, "switched off, the driver hears of it");
+    }
+    {
+        D d;
+        d.k.fault();
+        d.k.valid = false;
+        d.wait(100);
+        check(d.lost && d.s.count == 0, "a context the kernel gave up stays lost");
+        d.lost = false;
+        d.submit();
+        check(d.lost && d.s.count == 0, "also at the next submission");
+    }
+    {
+        D d;  // EPROTO, but the context became invalid just then
+        d.k.fault();
+        kgsl::GpuCommand c{};
+        c.context_id = d.k.id;
+        check(d.k(3, kgsl::kGpuCommand, &c) != 0 && errno == EPROTO, "refused");
+        d.k.valid = false;
+        check(!kgsl::survive_call(d.k, d.s, d.now, 3, kgsl::kGpuCommand, &c), "not survived");
+    }
+    {
+        D d;
+        d.k.reads_queued = false;
+        d.k.fault();
+        d.submit();
+        check(d.lost && d.s.count == 0, "without the timestamp the driver must not go on: it would wait for the wrong one");
+    }
+    {
+        D d;  // a kernel that does not count: every telling is taken for a fault of its own
+        d.k.counts_faults = false;
+        for (int i = 0; i < 2; ++i) {
+            d.k.fault();
+            d.wait(d.k.queued);
+            d.submit();
+            d.check_status();
+        }
+        check(!d.lost && d.s.count == 6, "still survived, only the limit comes sooner");
+    }
+    {
+        D d;
+        d.k.fault();
+        d.k.interrupted = 2;
+        d.wait(d.k.queued);
+        d.k.fault();
+        kgsl::GpuCommand c{};
+        c.context_id = d.k.id;
+        check(d.k(3, kgsl::kGpuCommand, &c) != 0, "refused");
+        d.k.interrupted = 3;
+        check(kgsl::survive_call(d.k, d.s, d.now, 3, kgsl::kGpuCommand, &c) && c.timestamp == d.k.queued,
+              "interrupted questions are asked again");
+    }
+    {
+        D d;  // not without end
+        int n = 0;
+        while (!d.lost && n < 100) {
+            d.k.fault();
+            d.submit();
+            d.now += 100'000'000;
+            ++n;
+        }
+        check(n == kgsl::Survived::kBurst + 1, "the ninth fault within 10 s is the driver's");
+    }
+    {
+        FakeKernel k;
+        kgsl::Survived s{};
+        k.fault();
+        kgsl::ReadTimestamp other{k.id, kgsl::kQueued, 0};
+        const int before = k.calls;
+        check(!kgsl::survive_call(k, s, 1, 3, kgsl::kReadTimestamp, &other) && k.calls == before, "another call is left alone");
+        check(!kgsl::survive_call(k, s, 1, 3, kgsl::kGpuCommand, nullptr) && k.calls == before, "and one without an argument");
+        check(kgsl::call_context(_IOWR(0x09, 0x4A, uint64_t[9]), &other).id == 0, "a struct of another size is not read");
+    }
+}
 
 int main() {
     using kgsl::Call;
@@ -62,6 +263,30 @@ int main() {
         const kgsl::Refusals m = kgsl::read_refusals(many);
         check(m.count == 4000 && m.first_error == ENOMEM && m.last_call == 0x4A, "from several threads at once");
     }
+    // Faults the kernel got over: kept from the driver, but not without end.
+    check(!kgsl::reset_is_ours(0) && kgsl::reset_is_ours(1) && !kgsl::reset_is_ours(2) && kgsl::reset_is_ours(3),
+          "guilty and unknown resets are this context's, innocent ones are not");
+    {
+        constexpr int64_t kSec = 1'000'000'000;
+        kgsl::Survived f{};
+        int64_t t = 5 * kSec;
+        for (int i = 0; i < kgsl::Survived::kBurst; ++i, t += kSec) check(kgsl::survive_fault(f, t), "a burst goes unheard");
+        check(!kgsl::survive_fault(f, t) && f.count == kgsl::Survived::kBurst, "the next one within 10 s does not");
+        check(kgsl::survive_fault(f, 15 * kSec), "10 s after the first of them another one may");
+        check(!kgsl::survive_fault(f, 15 * kSec + 1), "but only one: the second of them is 9 s old");
+        for (int i = 0; i < 100; ++i) check(kgsl::survive_fault(f, (100 + 2 * i) * kSec), "one in 2 s goes on for ever");
+        kgsl::Survived many{};
+        std::atomic<int> taken{0};
+        std::vector<std::thread> ts;
+        for (int t2 = 0; t2 < 4; ++t2) {
+            ts.emplace_back([&] {
+                for (int i = 0; i < 1000; ++i) taken += kgsl::survive_fault(many, kSec) ? 1 : 0;
+            });
+        }
+        for (std::thread& x : ts) x.join();
+        check(taken == kgsl::Survived::kBurst && many.count == kgsl::Survived::kBurst, "counted once from any thread");
+    }
+    test_survived_calls();
     check(kgsl::behind(1240, 1234) == 6 && kgsl::behind(3, 0xFFFFFFFEu) == 5, "distance of timestamps, also over the wrap");
 
     // ---- what a command buffer held

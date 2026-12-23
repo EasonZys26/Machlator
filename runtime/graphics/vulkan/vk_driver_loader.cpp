@@ -59,6 +59,7 @@ LinkerApi g_api;
 MlrVkHookStatusFn g_hook_status = nullptr;
 MlrVkHookKgslContextsFn g_hook_contexts = nullptr;
 MlrVkHookKgslRefusalsFn g_hook_refusals = nullptr;
+MlrVkHookFaultsSurvivedFn g_hook_faults_survived = nullptr;
 MlrVkHookHeapStatsFn g_hook_heap_stats = nullptr;
 MlrVkHookHeapTrimFn g_hook_heap_trim = nullptr;
 
@@ -254,6 +255,7 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
     }
     g_hook_contexts = reinterpret_cast<MlrVkHookKgslContextsFn>(dlsym(hook, "mlr_vkhook_kgsl_contexts"));
     g_hook_refusals = reinterpret_cast<MlrVkHookKgslRefusalsFn>(dlsym(hook, "mlr_vkhook_kgsl_refusals"));
+    g_hook_faults_survived = reinterpret_cast<MlrVkHookFaultsSurvivedFn>(dlsym(hook, "mlr_vkhook_faults_survived"));
     g_hook_heap_stats = reinterpret_cast<MlrVkHookHeapStatsFn>(dlsym(hook, "mlr_vkhook_heap_stats"));
     g_hook_heap_trim = reinterpret_cast<MlrVkHookHeapTrimFn>(dlsym(hook, "mlr_vkhook_heap_trim"));
     VkHookParams params{};
@@ -309,6 +311,8 @@ bool custom_driver_heap_stats(DriverHeapStats* out) {
     *out = {s.live_bytes, s.peak_bytes, s.reach_bytes, s.thread_heaps};
     return true;
 }
+
+uint64_t custom_driver_faults_survived() { return g_hook_faults_survived ? g_hook_faults_survived() : 0; }
 
 uint64_t custom_driver_heap_trim() { return g_hook_heap_trim ? g_hook_heap_trim() : 0; }
 
@@ -404,7 +408,13 @@ void log_refused_calls() {
 }  // namespace
 
 void log_kgsl_state() {
-    if (custom_driver_hal_loaded()) log_refused_calls();
+    if (custom_driver_hal_loaded()) {
+        log_refused_calls();
+        if (const uint64_t n = custom_driver_faults_survived()) {
+            MLR_LOGE(kTag, "GPU faults before this one that the kernel got over and the game went on after: %llu",
+                     static_cast<unsigned long long>(n));
+        }
+    }
     std::vector<int> fds;
     if (DIR* d = opendir("/proc/self/fd")) {
         while (const dirent* e = readdir(d)) {

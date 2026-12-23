@@ -1136,9 +1136,15 @@ std::atomic<bool> g_bc_hang_dumped{false};
 // dispatch). Under g_trace_mtx. lost_pipelines() takes them first.
 std::string g_lost_suspect_trace;
 
+// More than any game draws at once: such indirect arguments were not written yet or were written over (Assassin's Creed
+// Shadows, 2026-12-23: 6 indices x 2807801962 instances of grass kept the GPU busy for ever).
+constexpr bool absurd_draw(uint32_t elements, uint32_t instances) {
+    return static_cast<uint64_t>(elements) * instances > 4'000'000'000ull;
+}
+
 // Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
-// and the buffers that draw and the next one were given.
-void dump_pass_draws(uint32_t pass_seq) {
+// and the buffers that draw and the next one were given. True = that draw's indirect arguments are garbage (absurd_draw).
+bool dump_pass_draws(uint32_t pass_seq) {
     if (g_draw_bc_record_only && g_draw_bc_info) {
         // Mali: no GPU marker, so no "first unfinished draw"; list how many draws the pass had and its distinct draw
         // descriptions (pipelines), so name_draws_holding's results can be matched to this pass.
@@ -1154,13 +1160,13 @@ void dump_pass_draws(uint32_t pass_seq) {
             seen.push_back(key);
             MLR_LOGE("MLR_MTL", "    draw %zu (#%u): %s", k + 1, draws[k], in.desc.c_str());
         }
-        return;
+        return false;
     }
-    if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return;
+    if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return false;
     const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
     if (draws.empty()) {
         MLR_LOGE("MLR_MTL", "  per-draw breadcrumbs: none recorded for #%u", pass_seq);
-        return;
+        return false;
     }
     const auto* slots = static_cast<const uint32_t*>(g_draw_bc_buf.mapped);
     const uint32_t issued = g_draw_bc_seq.load(std::memory_order_relaxed);
@@ -1179,7 +1185,7 @@ void dump_pass_draws(uint32_t pass_seq) {
     if (first_open == draws.size()) {
         MLR_LOGE("MLR_MTL", "  every draw of the pass finished: the fault is in the end of the pass (attachment store, "
                  "layout change) or in work overlapping it");
-        return;
+        return false;
     }
     // The unfinished draw's shaders go to the dump folder (a pass with several pipelines is never blamed as a whole, so
     // dump_blamed_shader did not run for it and the report had only their tags).
@@ -1196,6 +1202,7 @@ void dump_pass_draws(uint32_t pass_seq) {
         }
     }
     std::lock_guard dlock(g_draw_bc_mtx);
+    bool garbage = false;
     const size_t from = first_open > 3 ? first_open - 3 : 0;
     const size_t to = std::min(draws.size(), first_open + 4);
     for (size_t k = from; k < to; ++k) {
@@ -1228,6 +1235,10 @@ void dump_pass_draws(uint32_t pass_seq) {
                          "first instance %u", static_cast<unsigned long long>(in.indirect), label.c_str(), a[0], a[1], a[2],
                          a[3]);
             }
+            if (k == first_open && absurd_draw(a[0], a[1])) {
+                garbage = true;
+                MLR_LOGE("MLR_MTL", "      no game draws that much: the arguments are garbage, not the shader's fault");
+            }
         }
         if (k < first_open || k > first_open + 1) continue;  // buffers: the first unfinished draw and the one after it
         if (in.ib_type_bytes) {
@@ -1239,6 +1250,7 @@ void dump_pass_draws(uint32_t pass_seq) {
                      describe_draw_buffer(b.base, b.addr).c_str());
         }
     }
+    return garbage;
 }
 
 // DEVICE_LOST, after the fault-pointer scan (scan_buffers_for_fault_pointers): `hit` is the GPU address of a qword in
@@ -1320,7 +1332,13 @@ bool dump_unit_resources(uint32_t s) {
     return bad;
 }
 
-void dump_breadcrumbs(bool from_hang_watchdog = false) {
+// Why the breadcrumbs are read: the device is lost; the GPU has been in one command buffer for 5 s; it faulted, the kernel
+// skipped the rest of that submission and the game goes on (nothing is blamed or remembered for a later report then).
+enum class BcDump { kLost, kStuck, kWentOn };
+uint64_t g_bc_reported_upto = 0;  // submissions whose fault the game went on after: not the next report's (g_trace_mtx)
+
+void dump_breadcrumbs(BcDump why = BcDump::kLost) {
+    const bool from_hang_watchdog = why == BcDump::kStuck;
     if (!g_breadcrumb_buf.mapped) return;
     if (!g_bc_forensic) {
         // Since the 2026-12-08 clean-up nothing turns them on by itself after a crash (0.2.22 and older left a marker
@@ -1344,7 +1362,7 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     uint64_t complete_cbs = 0, untouched_cbs = 0, partial_cbs = 0;
     for (uint64_t i = total - n; i < total; ++i) {
         const SubmittedBreadcrumbs& sb = g_submit_bc[i % g_submit_bc.size()];
-        if (sb.seqs.empty()) continue;
+        if (sb.seqs.empty() || sb.submit_no <= g_bc_reported_upto) continue;
         size_t done = 0, first_open = sb.seqs.size();
         for (size_t k = 0; k < sb.seqs.size(); ++k) {
             if (landed(sb.seqs[k])) {
@@ -1366,7 +1384,8 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
         }
     }
     MLR_LOGE("MLR_MTL", "GPU breadcrumbs%s (%u recorded): of the last %llu submitted command buffers with breadcrumbs, "
-             "%llu completed, %llu partially, %llu not started", from_hang_watchdog ? " [GPU stuck for 5 s]" : "", issued,
+             "%llu completed, %llu partially, %llu not started",
+             from_hang_watchdog ? " [GPU stuck for 5 s]" : why == BcDump::kWentOn ? " [fault, the game goes on]" : "", issued,
              static_cast<unsigned long long>(n), static_cast<unsigned long long>(complete_cbs),
              static_cast<unsigned long long>(partial_cbs), static_cast<unsigned long long>(untouched_cbs));
     // Nothing in the window started: the stuck work was submitted before it (the queue executes in order), so
@@ -1390,14 +1409,16 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
                  g_bc_desc[s % kBcSlots].c_str(), ia ? (" " + describe_indirect_args(ia)).c_str() : "");
     }
     // While the GPU hung the watchdog has already picked the right one; a later dump sees newer, unstarted work.
+    const std::string suspect_before = g_lost_suspect_trace;
     std::string hang_suspect;
     if (!from_hang_watchdog && g_bc_hang_dumped.load()) hang_suspect = g_lost_suspect_trace;
     g_lost_suspect_trace = window_untouched ? std::string() : g_bc_desc[seqs[sus_idx] % kBcSlots];
+    bool garbage_draw = false;
     if (g_bc_desc[seqs[sus_idx] % kBcSlots].rfind("render pass", 0) == 0) {
-        dump_pass_draws(seqs[sus_idx]);
+        garbage_draw = dump_pass_draws(seqs[sus_idx]);
     } else if (g_draw_bc_on && sus_idx + 1 < seqs.size() &&
                g_bc_desc[seqs[sus_idx + 1] % kBcSlots].rfind("render pass", 0) == 0) {
-        dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
+        garbage_draw = dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
     }
     if (window_untouched) g_lost_suspect_trace.clear();
     if (!hang_suspect.empty()) g_lost_suspect_trace = std::move(hang_suspect);
@@ -1469,6 +1490,11 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     }
     MLR_LOGE("MLR_MTL", "  resources of the suspect #%u:", seqs[sus_idx]);
     const bool sus_data_bad = dump_unit_resources(seqs[sus_idx]);
+    if (why == BcDump::kWentOn) {
+        g_lost_suspect_trace = suspect_before;
+        g_bc_reported_upto = sus_sb->submit_no;
+        return;
+    }
 
     if (window_untouched) {
         MLR_LOGE("MLR_MTL", "  none of these %llu command buffers started: the stuck work is older than the breadcrumb "
@@ -1540,7 +1566,8 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     //    driver dropped the rest of the command buffer): kgsl's ~2 s hangcheck cannot have been spent on it; the time
     //    went into the slow steps listed above;
     //  * a texture buffer it was given lies outside live memory: the data is wrong (a write into freed memory stalls
-    //    the GPU on fault), not the shader -- a stub would hide the bug.
+    //    the GPU on fault), not the shader -- a stub would hide the bug;
+    //  * the unfinished draw's indirect arguments are garbage.
     constexpr int64_t kMinStuckNs = 1'000'000'000;
     if (stuck_ns >= 0 && stuck_ns < kMinStuckNs) {
         MLR_LOGW(kTag, "Shader %s NOT blamed: the GPU was on it for only %.0f ms (a hang of the shader itself keeps "
@@ -1551,6 +1578,10 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
     if (data_bad) {
         MLR_LOGW(kTag, "Shader %s NOT blamed: a texture buffer it was given lies outside live memory (see above): "
                  "suspected use after free / stale texture-buffer table entry", tag.c_str());
+        return;
+    }
+    if (garbage_draw) {
+        MLR_LOGW(kTag, "Shader %s NOT blamed: its indirect draw had garbage for arguments (see above)", tag.c_str());
         return;
     }
     const uint32_t strikes = record_gpu_fault_shader(tag, "breadcrumb #" + std::to_string(seqs[pick]) + ": " + d);
@@ -1634,6 +1665,28 @@ std::vector<std::string> lost_pipelines() {
     }
     return keys;
 }
+
+// Completion thread, after command buffer `seq`: has the GPU faulted, the kernel got over it and the driver not been told?
+// The work of the first three such faults is named (with GPU breadcrumbs), later ones are only counted. Android only: the
+// Linux host has no hook under its driver.
+#if defined(__ANDROID__)
+void look_for_survived_faults(uint64_t seq) {
+    static uint64_t s_seen = 0;
+    const uint64_t n = vk::custom_driver_faults_survived();
+    if (n == s_seen) return;
+    s_seen = n;
+    if (n > 3 && (n & (n - 1)) != 0) return;
+    MLR_LOGE("MLR_MTL", "GPU fault %llu of this run, seen when command buffer #%llu was done: the kernel skipped what was left of "
+             "the submission that faulted and went on, and so does the game. A picture may be wrong for a moment. "
+             "MACHLATOR_GPU_FAULT_GO_ON=0 ends the run at the first one instead, to get its address",
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(seq));
+    if (n > 3) return;
+    if (g_vk) g_vk->log_recent_binds(seq - 1);
+    dump_breadcrumbs(BcDump::kWentOn);
+}
+#else
+void look_for_survived_faults(uint64_t) {}
+#endif
 
 void dump_recent_submits() {
     dump_unfinished_submits(6);

@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "driver_heap.hpp"
@@ -82,6 +83,7 @@ struct KgslDrawctxtCreate {
 };
 constexpr unsigned int kIoctlDrawctxtCreate = _IOWR(0x09, 0x13, KgslDrawctxtCreate);
 constexpr unsigned int kKgslContextFaultInfo = 0x40000000u;
+constexpr unsigned int kKgslContextInvalidateOnFault = 0x10000000u;
 
 using IoctlFn = int (*)(int, int, ...);
 IoctlFn g_real_ioctl = nullptr;
@@ -120,7 +122,51 @@ void read_chip_id_override() {
     g_chip_id_override = static_cast<unsigned int>(id);
 }
 
+// ---- A GPU fault the kernel got over (kgsl_state.hpp) -------------------------------------------------------------------
+// MACHLATOR_GPU_FAULT_GO_ON=0: every fault ends the run as before, and the context is made to end with its first one, so
+// that the kernel hands out its fault report with the address.
+bool g_fault_go_on = true;
+kgsl::Survived g_survived{};
+
+void read_fault_go_on() {
+    const char* v = getenv("MACHLATOR_GPU_FAULT_GO_ON");
+    g_fault_go_on = !(v && strcmp(v, "0") == 0);
+}
+
+int64_t now_ns() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1'000'000'000LL + now.tv_nsec;
+}
+int kernel(int fd, unsigned long request, void* arg) { return g_real_ioctl(fd, static_cast<int>(request), arg); }
+
+// Made by the driver through this hook, so with fault info.
+bool context_is_ours(unsigned int id) {
+    int n = __atomic_load_n(&g_kgsl_ctx_count, __ATOMIC_ACQUIRE);
+    if (n > kVkHookMaxKgslContexts) n = kVkHookMaxKgslContexts;
+    for (int i = 0; i < n; ++i) {
+        if (__atomic_load_n(&g_kgsl_ctx[i].id, __ATOMIC_ACQUIRE) == id) return true;
+    }
+    return false;
+}
+
+int reset_status(int fd, int request, KgslDeviceGetProperty* p) {
+    auto* stat = static_cast<uint32_t*>(p->value);
+    const uint32_t id = *stat;
+    const int r = g_real_ioctl(fd, request, p);
+    if (r == 0 && context_is_ours(id) && kgsl::survive_reset(kernel, g_survived, now_ns(), fd, id, *stat)) {
+        *stat = kgsl::kResetNone;
+    }
+    return r;
+}
+
 int driver_ioctl_inner(int fd, int request, void* arg) {
+    if (g_fault_go_on && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
+        auto* p = static_cast<KgslDeviceGetProperty*>(arg);
+        if (p->type == kgsl::kPropGpuResetStat && p->value && p->sizebytes == sizeof(uint32_t)) {
+            return reset_status(fd, request, p);
+        }
+    }
     if (g_chip_id_override && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
         auto* p = static_cast<KgslDeviceGetProperty*>(arg);
         const int r = g_real_ioctl(fd, request, arg);
@@ -139,7 +185,7 @@ int driver_ioctl_inner(int fd, int request, void* arg) {
     if (static_cast<unsigned int>(request) != kIoctlDrawctxtCreate || !arg) return g_real_ioctl(fd, request, arg);
     auto* c = static_cast<KgslDrawctxtCreate*>(arg);
     const unsigned int want = c->flags;
-    c->flags = want | kKgslContextFaultInfo;
+    c->flags = want | kKgslContextFaultInfo | (g_fault_go_on ? 0u : kKgslContextInvalidateOnFault);
     int r = g_real_ioctl(fd, request, arg);
     const bool with_info = r == 0;
     if (r != 0 && errno != EINTR && errno != EAGAIN) {  // an older kernel without the flag: the driver's own request
@@ -162,6 +208,13 @@ int driver_ioctl(int fd, int request, void* arg) {
     const int r = driver_ioctl_inner(fd, request, arg);
     if (r >= 0) return r;
     const int err = errno;  // the driver reads it after us
+    if (err == EPROTO && g_fault_go_on) {
+        const auto req = static_cast<unsigned long>(static_cast<unsigned int>(request));
+        if (context_is_ours(kgsl::call_context(req, arg).id) &&
+            kgsl::survive_call(kernel, g_survived, now_ns(), fd, req, arg)) {
+            return 0;
+        }
+    }
     const kgsl::Call call = kgsl::call_of(static_cast<unsigned int>(request));
     if (call != kgsl::Call::kOther && !kgsl::repeated(err)) {
         kgsl::note_refusal(call == kgsl::Call::kSubmit ? g_refused_submits : g_refused_memory,
@@ -406,6 +459,7 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
         return h;
     }
     read_chip_id_override();
+    read_fault_go_on();
     redirect_driver_ioctl(im);
     if (g_params.driver_heap) redirect_driver_heap(im);
     return h;
@@ -483,6 +537,10 @@ __attribute__((visibility("default"))) int mlr_vkhook_kgsl_refusals(kgsl::Refusa
     if (submits) *submits = kgsl::read_refusals(g_refused_submits);
     if (memory) *memory = kgsl::read_refusals(g_refused_memory);
     return 1;
+}
+
+__attribute__((visibility("default"))) uint64_t mlr_vkhook_faults_survived(void) {
+    return __atomic_load_n(&g_survived.count, __ATOMIC_ACQUIRE);
 }
 
 __attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats* out) {

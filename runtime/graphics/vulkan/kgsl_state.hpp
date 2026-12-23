@@ -118,4 +118,145 @@ static_assert(sizeof(ContextProperty) == 24 && sizeof(ContextFaults) == 8 && siz
 // How many submissions lie between two of a context's timestamps (they wrap round).
 constexpr int32_t behind(uint32_t newer, uint32_t older) { return static_cast<int32_t>(newer - older); }
 
+// ---- A GPU fault the kernel got over ---------------------------------------------------------------------------------
+// After a fault the kernel skips that submission and runs the next one, unless the context asked to end with its first
+// fault (KGSL_CONTEXT_INVALIDATE_ON_FAULT) or faults too often; then it is invalid and takes no more submissions. Turnip
+// asks for the reset status after every wait (kgsl_device_check_status) and calls the device lost after any fault of its
+// own, also one the kernel got over: Assassin's Creed Shadows ended twice although the kernel had taken 47 and 10 more
+// submissions of that context by then (2026-12-23).
+// The kernel tells of one such fault in three ways, each once: by the reset status, by EPROTO from the next wait (which did
+// end: what it waited for is done) and by EPROTO from the next submission (which was taken: it is in the context's queue,
+// only its timestamp is not handed back). Turnip gives the device up on any of them. 0.5.90 kept the first from it alone,
+// and the game ended with the same fault. (Read in Qualcomm's kernel driver, github.com/qualcomm-linux/kgsl.)
+
+constexpr unsigned int kPropGpuResetStat = 0x9;  // in: the context's id, out: enum kgsl_ctx_reset_stat, then cleared
+constexpr uint32_t kResetNone = 0, kResetInnocent = 2;
+constexpr bool reset_is_ours(uint32_t stat) { return stat != kResetNone && stat != kResetInnocent; }
+
+struct FaultReport {  // struct kgsl_fault_report
+    uint64_t faultlist;
+    uint32_t faultnents, faultsize, context_id, padding;
+};
+// Without a list only the question whether there is one: EINVAL while the context is valid.
+constexpr unsigned long kGetFaultReport = _IOWR(kIoctlType, 0x5E, FaultReport);
+static_assert(sizeof(FaultReport) == 24);
+
+// Faults kept from the driver. Not without end: a game that faults in every picture is a slide show, not a game.
+struct Survived {
+    static constexpr int kBurst = 8;  // as many within kWindowNs, the next one is the driver's to see
+    static constexpr int64_t kWindowNs = 10'000'000'000;
+    uint64_t count;
+    int64_t at[kBurst];    // ns, by count
+    uint64_t key[kBurst];  // which fault it was (fault_key), 0: not known
+    bool busy;
+};
+// Any thread. True = the driver is not told. A fault with a key counts once, however often the kernel tells of it.
+inline bool survive_fault(Survived& s, int64_t now_ns, uint64_t key = 0) {
+    while (__atomic_test_and_set(&s.busy, __ATOMIC_ACQUIRE)) {
+    }
+    bool ok = false;
+    for (int i = 0; key && i < Survived::kBurst; ++i) ok = ok || s.key[i] == key;
+    if (!ok) {
+        const uint64_t i = s.count % Survived::kBurst;
+        ok = s.count < Survived::kBurst || now_ns - s.at[i] >= Survived::kWindowNs;
+        if (ok) {
+            s.at[i] = now_ns;
+            s.key[i] = key;
+            __atomic_store_n(&s.count, s.count + 1, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_clear(&s.busy, __ATOMIC_RELEASE);
+    return ok;
+}
+
+struct WaitTimestamp {  // struct kgsl_device_waittimestamp_ctxtid
+    unsigned int context_id, timestamp, timeout;
+};
+struct GpuCommand {  // struct kgsl_gpu_command
+    uint64_t flags, cmdlist;
+    uint32_t cmdsize, numcmds;
+    uint64_t objlist;
+    uint32_t objsize, numobjs;
+    uint64_t synclist;
+    uint32_t syncsize, numsyncs, context_id, timestamp;
+};
+struct GpuAuxCommand {  // struct kgsl_gpu_aux_command: here a sparse bind
+    uint64_t flags, cmdlist;
+    uint32_t cmdsize, numcmds;
+    uint64_t synclist;
+    uint32_t syncsize, numsyncs, context_id, timestamp;
+};
+static_assert(sizeof(WaitTimestamp) == 12 && sizeof(GpuCommand) == 64 && sizeof(GpuAuxCommand) == 48);
+constexpr unsigned long kWaitTimestamp = _IOW(kIoctlType, 0x7, WaitTimestamp);
+constexpr unsigned long kGpuCommand = _IOWR(kIoctlType, 0x4A, GpuCommand);
+constexpr unsigned long kGpuAuxCommand = _IOWR(kIoctlType, 0x57, GpuAuxCommand);
+
+// The context a wait or a submission is for (0: another call, or a kernel whose struct has another size), and where the
+// driver expects a submission's timestamp.
+struct CallContext {
+    uint32_t id;
+    uint32_t* timestamp;
+};
+inline CallContext call_context(unsigned long request, void* arg) {
+    if (!arg) return {0, nullptr};
+    switch (static_cast<uint32_t>(request)) {
+        case static_cast<uint32_t>(kWaitTimestamp): return {static_cast<WaitTimestamp*>(arg)->context_id, nullptr};
+        case static_cast<uint32_t>(kGpuCommand): {
+            auto* c = static_cast<GpuCommand*>(arg);
+            return {c->context_id, &c->timestamp};
+        }
+        case static_cast<uint32_t>(kGpuAuxCommand): {
+            auto* c = static_cast<GpuAuxCommand*>(arg);
+            return {c->context_id, &c->timestamp};
+        }
+        default: return {0, nullptr};
+    }
+}
+
+// `kernel`: int (int fd, unsigned long request, void* arg), as ioctl.
+template <class Kernel>
+int ask(Kernel&& kernel, int fd, unsigned long request, void* arg) {
+    int r;
+    do {
+        r = kernel(fd, request, arg);
+    } while (r != 0 && repeated(errno));
+    return r;
+}
+
+// The kernel still runs the context. Not known (a kernel without the report): no. Only for contexts made with fault info.
+template <class Kernel>
+bool context_valid(Kernel&& kernel, int fd, uint32_t id) {
+    FaultReport rep{0, 0, 0, id, 0};
+    return ask(kernel, fd, kGetFaultReport, &rep) != 0 && errno == EINVAL;
+}
+
+// The context's last fault: its id and how many it has had. 0: the kernel does not say.
+template <class Kernel>
+uint64_t fault_key(Kernel&& kernel, int fd, uint32_t id) {
+    ContextFaults f{};
+    ContextProperty p{reinterpret_cast<uintptr_t>(&f), sizeof(f), kContextPropFaults, id};
+    DeviceGetProperty q{kPropContextProperty, &p, sizeof(p)};
+    if (ask(kernel, fd, kGetProperty, &q) != 0 || f.faults <= 0) return 0;
+    return static_cast<uint64_t>(id) << 32 | static_cast<uint32_t>(f.faults);
+}
+
+// The reset status `stat` of context `id`, as the kernel just gave it (and cleared it): true = the driver gets kResetNone.
+template <class Kernel>
+bool survive_reset(Kernel&& kernel, Survived& s, int64_t now_ns, int fd, uint32_t id, uint32_t stat) {
+    return reset_is_ours(stat) && context_valid(kernel, fd, id) && survive_fault(s, now_ns, fault_key(kernel, fd, id));
+}
+
+// A wait or a submission of a context made by the driver ended with EPROTO: true = it is to end with 0, and `arg` is as after
+// a call that went well.
+template <class Kernel>
+bool survive_call(Kernel&& kernel, Survived& s, int64_t now_ns, int fd, unsigned long request, void* arg) {
+    const CallContext c = call_context(request, arg);
+    if (!c.id || !context_valid(kernel, fd, c.id)) return false;
+    ReadTimestamp queued{c.id, kQueued, 0};  // the driver submits to one context from one thread at a time: it is this one's
+    if (c.timestamp && ask(kernel, fd, kReadTimestamp, &queued) != 0) return false;
+    if (!survive_fault(s, now_ns, fault_key(kernel, fd, c.id))) return false;
+    if (c.timestamp) *c.timestamp = queued.timestamp;
+    return true;
+}
+
 }  // namespace machlator::gfx::vk::kgsl
