@@ -107,6 +107,10 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     out.argv = plan.argv;
     out.gpu_in_game_memory = true;
     out.metal4 = true;
+    // Its libraries are loaded when the game makes a program, its pipelines made at the first draw.
+    const char* const ahead = std::getenv("MACHLATOR_SHADERS_AHEAD");
+    out.shaders_ahead = !(ahead && ahead[0] == '0');
+    if (!out.shaders_ahead) MLR_LOGW(kTag, "MACHLATOR_SHADERS_AHEAD=0: a shader is compiled at the first draw that needs it");
     // A console's kernel tells its group with the program, not in the shader. Every one dispatched in the runs of two games
     // had 32x1x1 (2026-12-22); another size is learnt from the dispatches, and costs one background build.
     out.thread_group[0] = 32;

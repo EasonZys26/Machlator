@@ -151,6 +151,7 @@
     <string name="beta">Beta</string>
     <string name="blending_off_a_draw_whose_alpha">Mistura desligada: um desenho com alfa 0 ainda aparece.</string>
     <string name="switch_movie_network">Jogos empacotados pelo nxnative: os vídeos passam pela rede neural que retoca cada imagem, como no console. Lento em um celular (30 ms por imagem ou mais); sem ela o vídeo decodificado é mostrado como está.</string>
+    <string name="switch_shaders_ahead">Jogos empacotados pelo nxnative: um shader é compilado assim que o jogo o carrega, antes de desenhar com ele. \"0\" = só no primeiro desenho, e a imagem espera por ele.</string>
     <string name="blue">Azul</string>
     <string name="bottom_menu">Menu inferior</string>
     <string name="bottom_menu_note">O fixo ocupa toda a borda da tela. Com o celular deitado, o menu fica à esquerda.</string>

@@ -8,6 +8,7 @@
 #include "indexed_draw_split.hpp"
 #include "metal_runtime_msl_entries.hpp"
 #include "metal_runtime_msl_known.hpp"
+#include "metal_runtime_shaders_ahead.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
@@ -976,6 +977,7 @@ namespace {
 // The part of Metal 4 a program can draw with (off unless asked for): metal_runtime_mtl4.inl
 #include "metal_runtime_mtl4.inl"
 void offer_metal4(loader::SymbolResolver& resolver) { mtl4::turn_on(resolver); }
+void compile_shaders_ahead(bool on) { g_shaders_ahead_on.store(on, std::memory_order_relaxed); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
 void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }
 

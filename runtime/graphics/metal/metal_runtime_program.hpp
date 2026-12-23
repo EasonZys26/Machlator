@@ -8,5 +8,8 @@ namespace machlator::gfx::metal {
 // frame waits for the call: once there are frames, newRenderPipelineState returns at once (PsoCreateWait). Before the program
 // starts.
 void set_pipelines_made_for_draws(bool on);
+// This program makes its shaders long before it draws with them, and its pipelines only at the draw: the driver compiles
+// each shader in the background as soon as it is made (metal_runtime_shaders_ahead.inl).
+void compile_shaders_ahead(bool on);
 
 }  // namespace machlator::gfx::metal

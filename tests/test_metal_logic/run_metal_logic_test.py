@@ -34,6 +34,7 @@ TESTS = {
     "pso_wait": ["tests/test_metal_logic/pso_wait_test.cpp"],
     "readback_run": ["tests/test_metal_logic/readback_run_test.cpp"],
     "scene_rule": ["tests/test_metal_logic/scene_rule_test.cpp"],
+    "shaders_ahead": ["tests/test_metal_logic/shaders_ahead_test.cpp"],
     "shared_memory_regions": ["tests/test_metal_logic/shared_memory_regions_test.cpp"],
     "span_index": ["tests/test_metal_logic/span_index_test.cpp"],
     "spirv_undef": ["tests/test_metal_logic/spirv_undef_test.cpp"],

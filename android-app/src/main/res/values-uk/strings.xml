@@ -151,6 +151,7 @@
     <string name="beta">Бета</string>
     <string name="blending_off_a_draw_whose_alpha">Змішування вимкнено: малювання з альфою 0 однаково видно.</string>
     <string name="switch_movie_network">Ігри, запаковані nxnative: ролики проходять через нейромережу, яка підправляє кожен кадр, як на приставці. На телефоні повільно (від 30 мс на кадр); без неї показується сам декодований ролик.</string>
+    <string name="switch_shaders_ahead">Ігри, запаковані nxnative: шейдер компілюється, щойно гра його завантажила, до першого малювання з ним. «0» = лише під час першого малювання, і картинка на нього чекає.</string>
     <string name="blue">Блакитний</string>
     <string name="bottom_menu">Нижнє меню</string>
     <string name="bottom_menu_note">Закріплене займає весь край екрана. В альбомному положенні меню ліворуч.</string>

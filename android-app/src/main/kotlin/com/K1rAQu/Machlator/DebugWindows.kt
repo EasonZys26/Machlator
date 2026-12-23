@@ -49,9 +49,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_BINDLESS_FALLBACK", "magenta", str(R.string.textures_the_game_samples_but_never)),
             RuntimeSwitch("MACHLATOR_SWAP_CLEAR", "1", str(R.string.the_screen_s_pass_is_cleared)),
             RuntimeSwitch("MACHLATOR_NO_DEPTH", "1", str(R.string.depth_test_off_for_the_screen)),
-            RuntimeSwitch("MACHLATOR_NO_BLEND", "1", str(R.string.blending_off_a_draw_whose_alpha))),
             RuntimeSwitch("MACHLATOR_NO_BLEND", "1", str(R.string.blending_off_a_draw_whose_alpha)),
             RuntimeSwitch("MACHLATOR_MOVIE_NETWORK", "1", str(R.string.switch_movie_network)),
+            RuntimeSwitch("MACHLATOR_SHADERS_AHEAD", "0", str(R.string.switch_shaders_ahead), onByDefault = true)),
         str(R.string.memory) to listOf(
             RuntimeSwitch(RuntimeVars.DRIVER_HEAP, "0", str(R.string.on_by_default_our_fast_allocator), onByDefault = true),
             RuntimeSwitch("MACHLATOR_ENGINE_OBJECTS", "0", str(R.string.on_by_default_unreal_engine_4), onByDefault = true),

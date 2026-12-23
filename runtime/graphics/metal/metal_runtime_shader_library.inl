@@ -355,6 +355,7 @@ std::vector<uint32_t> build_null_vs_spirv() {
 bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out);  // PSO library, below
 extern std::atomic<uint64_t> g_stat_fn_known;  // metal_runtime_shader_pipeline_desc.inl
 void drop_fn_sources(MlrMTLFunction* fn);
+void shader_made(MlrMTLFunction* fn);  // metal_runtime_shaders_ahead.inl
 namespace particles { void recognise(MlrMTLFunction* fn, const MetallibFunction& f); }
 // Whether pipelines can be compiled from the function: it has a VkShaderModule, or one can be made from the SPIR-V
 // disk cache for each compile (MlrMTLFunction::module_on_disk).
