@@ -1154,7 +1154,18 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.sig - prev.sig));
     log_device_thermal_state();
     log_swap_depth_state(secs);
-    stage0::log_window(secs, df);
+    bool census = false;
+    {
+        // What the GPU memory is made of (log_memory_census, on stage0's thread): once a minute (every 6th window), every
+        // window when the game's heaps are placed (the low-memory mode: a world load can end the run within a minute) or its
+        // images have grown by half a GiB since the last one.
+        static uint32_t s_census_tick = 0;
+        static uint64_t s_census_bytes = 0;
+        const uint64_t images = g_img_bytes_by_kind[1].load(std::memory_order_relaxed) + g_img_bytes_by_kind[2].load(std::memory_order_relaxed);
+        census = s_census_tick++ % 6 == 0 || heapmem::g_on.load(std::memory_order_relaxed) || images > s_census_bytes + (512ULL << 20);
+        if (census) s_census_bytes = images;
+    }
+    stage0::log_window(secs, df, census);
     heapmem::log_stats(secs);
     texmem::log_stats(secs);
     alloc_log::log_window(secs, df);
@@ -1340,18 +1351,6 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     // Host objects by class and autorelease pool activity (audit 3, A1): a class whose live count grows by its
     // creation rate is leaking.
     objc::log_object_stats(secs, df);
-    {
-        // What the GPU memory is made of (log_memory_census): once a minute (every 6th window), every window when the
-        // game's heaps are placed (the low-memory mode: a world load can end the run within a minute) or its images have
-        // grown by half a GiB since the last one.
-        static uint32_t s_census_tick = 0;
-        static uint64_t s_census_bytes = 0;
-        const uint64_t images = g_img_bytes_by_kind[1].load(std::memory_order_relaxed) + g_img_bytes_by_kind[2].load(std::memory_order_relaxed);
-        if (s_census_tick++ % 6 == 0 || heapmem::g_on.load(std::memory_order_relaxed) || images > s_census_bytes + (512ULL << 20)) {
-            s_census_bytes = images;
-            log_memory_census();
-        }
-    }
     {
         // Process memory from /proc/self/status (kB) next to what the runtime dropped or avoided: shader sources
         // released after module creation (A2) and the TLV thunk's slow-path entries (A3; the fast path is uncounted).

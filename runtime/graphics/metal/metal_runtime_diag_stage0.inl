@@ -19,6 +19,7 @@
 //    is the "Heap memory" line (heapmem).
 // Logged every ~10 s next to "Frame pacing" (stage0::log_window).
 void log_cpu_threads_window(double secs, uint64_t frames);  // metal_runtime_diag_perf_log.inl
+void log_memory_census();                                   // metal_runtime_mem_resources.inl
 
 namespace stage0 {
 
@@ -479,12 +480,16 @@ bool read_task_state(const KeptFile& f, char& state, int& cpu) {
     return true;
 }
 
-// The window lines that walk /proc for every thread of the process: made by the sampling thread below (up to 0.5.82 by
-// the presenting one, inside its present). One window at a time; a window that comes while one is still being made is
-// joined to the next.
+// The window lines that walk /proc for every thread of the process, and the memory census: made by the sampling thread
+// below (up to 0.5.82, the census up to 0.5.95, by the presenting one, inside its present). One window at a time; a window
+// that comes while one is still being made is joined to the next.
+// The census sorts and sums every image and buffer the game holds: 10 ms of the presenting thread once a minute, 30 ms and
+// more in games with thousands of textures (phone logs of 0.5.15 - 0.5.77), which is a frame shown late.
 struct Window {
     double secs = 0.0;
     uint64_t frames = 0;
+    bool census = false;
+    bool asked() const { return secs != 0.0 || census; }
 };
 std::mutex g_win_mtx;
 auto& g_win_cv = *new std::condition_variable;  // never destroyed: the sampler may wait on it while the process ends
@@ -522,10 +527,11 @@ void sampler_main() {
             // The windows come with frames, every 10 s. None for longer (a load, the app in the background): the samples
             // stop until the next one. Not with performance diagnostics: a long load is what they are switched on for.
             const bool away = !g_perf_diag && next - last_window > std::chrono::seconds(20);
-            if (away) g_win_cv.wait(lk, [] { return g_win.secs != 0.0; });
-            while (g_win.secs == 0.0 && g_win_cv.wait_until(lk, next) != std::cv_status::timeout) {}
+            if (away) g_win_cv.wait(lk, [] { return g_win.asked(); });
+            while (!g_win.asked() && g_win_cv.wait_until(lk, next) != std::cv_status::timeout) {}
             w = std::exchange(g_win, Window{});
         }
+        if (w.census) log_memory_census();
         if (w.secs > 0.0) {
             last_window = std::chrono::steady_clock::now();
             log_cpu_threads_window(w.secs, w.frames);
@@ -754,13 +760,14 @@ void log_sched(double secs) {
     for (const Delta* d : others) g_smp_tids.push_back(d->tid);
 }
 
-void log_window(double secs, uint64_t frames) {
+void log_window(double secs, uint64_t frames, bool census) {
     {
         static const bool s_started = (std::thread(sampler_main).detach(), true);
         (void)s_started;
         std::lock_guard lk(g_win_mtx);
         g_win.secs += secs;
         g_win.frames += frames;
+        g_win.census |= census;
     }
     g_win_cv.notify_one();
     log_gaps(secs, frames);
