@@ -1508,6 +1508,21 @@ bool make(Img& m, uint32_t w, uint32_t h, VkFormat fmt, const char* what, uint32
     return true;
 }
 
+// `out` is made only for a frame that needs it: the game's output cannot be written by a shader, or a network works on the
+// result (want_nn). No game seen so far does the first, and at 1920x1080 the image takes 16 MiB.
+bool ensure_out(MlrMTLFXScaler* s, State* st) {
+    if (st->out_array != VK_NULL_HANDLE) return true;
+    if (s->fsr3_retry_ns != 0 && mono_now_ns() < s->fsr3_retry_ns) return false;
+    s->fsr3_retry_ns = 0;
+    if (st->out.img.image == VK_NULL_HANDLE &&
+        !make(st->out, st->uw, st->uh, VK_FORMAT_R16G16B16A16_SFLOAT, "output")) {
+        s->fsr3_retry_ns = mono_now_ns() + kRetryNs;
+        return false;
+    }
+    st->out_array = create_2d_array_view(st->out.img.image, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+    return st->out_array != VK_NULL_HANDLE;
+}
+
 // The scaler's state for images of rw x rh (render) and uw x uh (upscale); a new one when the sizes changed.
 State* ensure_state(MlrMTLFXScaler* s, uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh) {
     if (s->fsr3 && s->fsr3->rw == rw && s->fsr3->rh == rh && s->fsr3->uw == uw && s->fsr3->uh == uh) return s->fsr3;
@@ -1547,8 +1562,7 @@ State* ensure_state(MlrMTLFXScaler* s, uint32_t rw, uint32_t rh, uint32_t uw, ui
          make(st->recon_depth, rw, rh, VK_FORMAT_R32_UINT, "reconstructed previous depth") &&
          make(st->no_mask, 1, 1, VK_FORMAT_R8_UNORM, "default reactivity") &&
          make(st->def_exposure, 1, 1, VK_FORMAT_R32G32_SFLOAT, "default exposure") &&
-         make(st->frame_info, 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, "frame info") &&
-         make(st->out, uw, uh, VK_FORMAT_R16G16B16A16_SFLOAT, "output");
+         make(st->frame_info, 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, "frame info");
     for (uint32_t m = 0; m < 6 && ok; ++m) {
         st->spd_mip[m] = create_2d_array_view(st->spd.img.image, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
                                               std::min(m, spd_mips - 1), 0, VK_IMAGE_VIEW_TYPE_2D);
@@ -1559,7 +1573,6 @@ State* ensure_state(MlrMTLFXScaler* s, uint32_t rw, uint32_t rh, uint32_t uw, ui
         out = create_2d_array_view(m.img.image, fmt, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
         ok = out != VK_NULL_HANDLE;
     };
-    array_of(st->out, VK_FORMAT_R16G16B16A16_SFLOAT, st->out_array);
     array_of(st->no_mask, VK_FORMAT_R8_UNORM, st->no_mask_array);
     array_of(st->def_exposure, VK_FORMAT_R32G32_SFLOAT, st->def_exposure_array);
     array_of(st->frame_info, VK_FORMAT_R32G32B32A32_SFLOAT, st->frame_info_array);
@@ -1628,7 +1641,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     const auto round16 = [](uint64_t v) { return static_cast<uint32_t>(std::max<uint64_t>(64, (v + 15) & ~uint64_t{15})); };
     State* st = ensure_state(s, round16(std::max<uint64_t>(s->color->width, cw)),
                              round16(std::max<uint64_t>(s->color->height, ch)), round16(out_w), round16(out_h));
-    if (!st) return false;
+    if (!st || (!direct_out && !ensure_out(s, st))) return false;
     const bool reset = s->reset || !st->history || !st->cleared;
     const bool standard_depth = !s->depth_reversed;
     const bool auto_exposure = s->desc.auto_exposure;
@@ -1815,8 +1828,10 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
                         &st->upscaled[0], &st->upscaled[1], &st->intermediate, &st->shading, &st->new_locks, &st->spd,
                         &st->far_mip1, &st->spd_atomic, &st->reactive_masks, &st->dil_depth, &st->dil_mv,
                         &st->recon_depth, &st->no_mask, &st->def_exposure, &st->frame_info, &st->out};
+    // `out` may be missing (ensure_out) and may come later than the others.
+    const bool new_out = st->out.img.image != VK_NULL_HANDLE && st->out.img.current_layout != VK_IMAGE_LAYOUT_GENERAL;
     for (Img* m : all) {
-        if (m->img.current_layout == VK_IMAGE_LAYOUT_GENERAL) continue;
+        if (m->img.image == VK_NULL_HANDLE || m->img.current_layout == VK_IMAGE_LAYOUT_GENERAL) continue;
         cmd_transition_image(cmd, m->img.image, VK_IMAGE_ASPECT_COLOR_BIT, m->img.mip_levels, 1, VK_IMAGE_LAYOUT_UNDEFINED,
                              VK_IMAGE_LAYOUT_GENERAL);
         m->img.current_layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1837,8 +1852,12 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
         // AMD clears accumulation and luma on its first frame; the rest of its images start undefined on Vulkan, which
         // may hold NaN that a zero weight does not cancel, so they are cleared too. The 1x1 defaults are 0 (AMD's
         // init data: no reactivity, exposure 0 = 1).
-        for (Img* m : all) clear(*m, 0.0f, 0.0f);
+        for (Img* m : all) {
+            if (m->img.image != VK_NULL_HANDLE) clear(*m, 0.0f, 0.0f);
+        }
         st->cleared = true;
+    } else if (new_out) {
+        clear(st->out, 0.0f, 0.0f);
     }
     if (reset) {
         clear(st->accum[rd], 0.0f, 0.0f);
