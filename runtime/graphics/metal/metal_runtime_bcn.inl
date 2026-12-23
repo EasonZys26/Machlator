@@ -197,7 +197,7 @@ VkPipeline pipeline() {
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
     cpci.layout = g_shared_pipeline_layout;
-    const VkResult r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &g_pipe);
+    const VkResult r = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), 1, &cpci, nullptr, &g_pipe);
     vkDestroyShaderModule(dev, mod, nullptr);
     if (r != VK_SUCCESS) {
         g_pipe = VK_NULL_HANDLE;

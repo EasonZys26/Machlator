@@ -261,7 +261,7 @@ const PassObjs* pass_objs(uint32_t fs, VkFormat fmt, bool final_pass, bool clear
     gpci.pDynamicState = &ds;
     gpci.layout = g_layout;
     gpci.renderPass = po.rp;
-    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &po.pipe) != VK_SUCCESS) {
+    if (vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &po.pipe) != VK_SUCCESS) {
         vkDestroyRenderPass(dev, po.rp, nullptr);
         return nullptr;
     }

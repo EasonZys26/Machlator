@@ -306,7 +306,7 @@ bool make_hud(Target& t) {
         gp.pDynamicState = &ds;
         gp.layout = t.hud_layout;
         gp.renderPass = t.hud_pass;
-        if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &t.hud_pipe) != VK_SUCCESS) {
+        if (vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gp, nullptr, &t.hud_pipe) != VK_SUCCESS) {
             t.hud_pipe = VK_NULL_HANDLE;
             ok = false;
         }
@@ -518,7 +518,7 @@ bool make_nv12_target(Target& t, uint32_t fps) {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, cs, "main", nullptr};
     cp.layout = t.nv12_layout;
-    const bool ok = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, nullptr, &t.nv12_pipe) == VK_SUCCESS;
+    const bool ok = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), 1, &cp, nullptr, &t.nv12_pipe) == VK_SUCCESS;
     vkDestroyShaderModule(dev, cs, nullptr);
     if (!ok) {
         t.nv12_pipe = VK_NULL_HANDLE;
