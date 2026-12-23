@@ -204,6 +204,18 @@ bool cb_uses_swapchain_locked(MlrMTLCommandBuffer* cb, const MlrMTLTexture* tex)
     }
     return true;
 }
+// Under the exclusive recording lock, by what writes the drawable `tex` (a swapchain image): the first command buffer that
+// does must wait for vkAcquireNextImageKHR, even when the drawable is presented by another one.
+void cb_waits_for_drawable_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
+    if (tex->pending_acquire_sem == VK_NULL_HANDLE) return;
+    if (cb->acquire_sem == VK_NULL_HANDLE) {
+        cb->acquire_sem = tex->pending_acquire_sem;
+        tex->pending_acquire_sem = VK_NULL_HANDLE;
+    } else if (cb->acquire_sem != tex->pending_acquire_sem) {
+        MLR_LOGW(kTag, "cmdbuf %p already waits on another acquire semaphore; drawable image %u "
+                 "acquire wait deferred", static_cast<void*>(cb), tex->swapchain_index);
+    }
+}
 // The command buffer is being committed, or goes without a commit: surface_lost() waits for it no longer.
 void cb_swapchain_use_ends(MlrMTLCommandBuffer* cb) {
     if (std::exchange(cb->swap_direct_open, false)) g_swap_direct_open.fetch_sub(1, std::memory_order_relaxed);
