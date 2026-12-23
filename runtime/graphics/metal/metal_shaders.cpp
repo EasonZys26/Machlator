@@ -1354,8 +1354,17 @@ bool disk_cache_load(const std::string& path, const MetallibFunction& fn, const 
     std::string with_words = path;
     if (elsewhere && ok) {
         with_words = path.substr(0, path.find_last_of('/') + 1) + reason;
-        ok = read_cached_spirv(with_words, words) && words.size() == h.spirv_words &&
-             words_hash(words) == h.spirv_hash;
+        if (read_cached_spirv(with_words, words)) {
+            ok = words.size() == h.spirv_words && words_hash(words) == h.spirv_hash;
+        } else {
+            // That file goes too, and is not named again: disk_cache_store looks at its size only, and this function would be
+            // translated anew at every start.
+            ok = false;
+            std::remove(with_words.c_str());
+            std::lock_guard lock(g_words_at_mtx);
+            const auto it = g_words_at.find(h.spirv_hash);
+            if (it != g_words_at.end() && disk_cache_name(it->second.stage, it->second.key) == reason) g_words_at.erase(it);
+        }
         // "<stage>_<16 hex digits of the key>..."
         key = ok ? std::strtoull(reason.c_str() + reason.find('_') + 1, nullptr, 16) : 0;
         reason.clear();

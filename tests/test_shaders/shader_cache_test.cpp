@@ -125,12 +125,25 @@ int main(int argc, char** argv) {
         io.put('\x55');
     }
     const Made healed = make(f[2]);
-    check(healed.ok && healed.words == one.words, "damaged words: translated again");
-    const Made first = make(f[0]);
     back.clear();
-    check(first.ok && first.words == one.words && read_cached_spirv(entry(0), back) && back == one.words, "and written again by their own function");
-    check(make(f[1]).words == one.words && make(f[2]).words == one.words, "the others read them");
-    fs::remove(entry(0));
+    check(healed.ok && healed.words == one.words && healed.info.cache_path == entry(2) && read_cached_spirv(entry(2), back) &&
+          back == one.words, "damaged words: translated again, into a file of its own");
+    get_shader_disk_cache_stats(hits, stores);
+    const Made kept = make(f[2]);
+    get_shader_disk_cache_stats(hits2, stores2);
+    check(kept.ok && kept.words == one.words && hits2 == hits + 1 && stores2 == stores, "and found there from then on");
+    bool all_read = true;
+    for (int i : {0, 1, 0, 1, 2}) {
+        const Made m = make(f[static_cast<size_t>(i)]);
+        back.clear();
+        all_read = all_read && m.ok && m.words == one.words && read_cached_spirv(m.info.cache_path, back) && back == one.words;
+    }
+    check(all_read, "the others get them as well");
+    get_shader_disk_cache_stats(hits, stores);
+    for (int i : {0, 1, 2}) make(f[static_cast<size_t>(i)]);
+    get_shader_disk_cache_stats(hits2, stores2);
+    check(hits2 == hits + 3 && stores2 == stores, "and nothing is translated any more");
+    fs::remove(make(f[1]).info.cache_path);
     const Made alone = make(f[1]);
     check(alone.ok && alone.words == one.words && size_of(alone.info.cache_path) > one.words.size() * 4, "words that are gone: the function gets them itself");
 
