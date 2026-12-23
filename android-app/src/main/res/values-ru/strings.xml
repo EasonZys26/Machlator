@@ -675,6 +675,15 @@
     <string name="gog_did_not_renew_the_sign">"GOG не продлил вход: "</string>
     <string name="gog_has_no_mac_build_of">У GOG нет сборки этой игры под Mac, которую можно поставить по файлам (только пакет-установщик или ничего).</string>
     <string name="good">Хорошее</string>
+    <string name="gpu_advice_noconform">Включите для игры флаг Turnip «noconform».</string>
+    <string name="gpu_advice_other_build">Попробуйте другую сборку драйвера.</string>
+    <string name="gpu_advice_panvk">Может помочь драйвер PanVK: установите его и выберите для игры.</string>
+    <string name="gpu_advice_too_old">Этот GPU слишком старый для игр.</string>
+    <string name="gpu_advice_turnip">Установите драйвер Turnip и выберите его для игры.</string>
+    <string name="gpu_problem_no_bindless">В этом графическом драйвере нет функций, без которых игры не работают: картинка может остаться чёрной.</string>
+    <string name="gpu_problem_no_device">Графический драйвер не запустился.</string>
+    <string name="gpu_problem_no_int64">В этом графическом драйвере нет 64-битных целых чисел в шейдерах: картинка может остаться чёрной.</string>
+    <string name="gpu_problem_old_vulkan">Этот графический драйвер старше Vulkan 1.3: картинка будет неправильной.</string>
     <string name="gpu_breadcrumbs">GPU breadcrumbs</string>
     <string name="gpu_diagnostics">Диагностика GPU</string>
     <string name="gpu_fault_list_reset_all_shaders">Список сбоев GPU сброшен: все шейдеры работают по-настоящему со следующего запуска.</string>

@@ -645,6 +645,15 @@
     <string name="gog_did_not_renew_the_sign">"GOG não renovou o login: "</string>
     <string name="gog_has_no_mac_build_of">GOG não possui uma versão Mac deste jogo que possa ser instalada arquivo por arquivo (apenas um pacote de instalação ou nenhum).</string>
     <string name="good">Bom</string>
+    <string name="gpu_advice_noconform">Ative a opção \"noconform\" do Turnip para o jogo.</string>
+    <string name="gpu_advice_other_build">Tente outra versão do driver.</string>
+    <string name="gpu_advice_panvk">Um driver PanVK pode ajudar: instale-o e escolha-o para o jogo.</string>
+    <string name="gpu_advice_too_old">Esta GPU é antiga demais para os jogos.</string>
+    <string name="gpu_advice_turnip">Instale um driver Turnip e escolha-o para o jogo.</string>
+    <string name="gpu_problem_no_bindless">Faltam a este driver gráfico funções indispensáveis para os jogos: a imagem pode ficar preta.</string>
+    <string name="gpu_problem_no_device">O driver gráfico não iniciou.</string>
+    <string name="gpu_problem_no_int64">Este driver gráfico não tem inteiros de 64 bits nos shaders: a imagem pode ficar preta.</string>
+    <string name="gpu_problem_old_vulkan">Este driver gráfico é anterior ao Vulkan 1.3: a imagem ficará incorreta.</string>
     <string name="gpu_breadcrumbs">Marcas de GPU</string>
     <string name="gpu_diagnostics">Diagnóstico de GPU</string>
     <string name="gpu_fault_list_reset_all_shaders">Lista de falhas da GPU redefinida: todos os shaders voltam a rodar de verdade a partir da próxima inicialização.</string>

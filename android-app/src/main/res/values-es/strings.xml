@@ -645,6 +645,15 @@
     <string name="gog_did_not_renew_the_sign">"GOG no renovó el inicio de sesión: "</string>
     <string name="gog_has_no_mac_build_of">GOG no tiene una versión para Mac de este juego que pueda instalarse archivo por archivo (solo un paquete de instalación o ninguno).</string>
     <string name="good">Bueno</string>
+    <string name="gpu_advice_noconform">Activa la opción \"noconform\" de Turnip para el juego.</string>
+    <string name="gpu_advice_other_build">Prueba otra versión del controlador.</string>
+    <string name="gpu_advice_panvk">Un controlador PanVK puede ayudar: instálalo y elígelo para el juego.</string>
+    <string name="gpu_advice_too_old">Esta GPU es demasiado antigua para los juegos.</string>
+    <string name="gpu_advice_turnip">Instala un controlador Turnip y elígelo para el juego.</string>
+    <string name="gpu_problem_no_bindless">A este controlador gráfico le faltan funciones imprescindibles para los juegos: la imagen puede quedarse en negro.</string>
+    <string name="gpu_problem_no_device">El controlador gráfico no se inició.</string>
+    <string name="gpu_problem_no_int64">Este controlador gráfico no tiene enteros de 64 bits en los shaders: la imagen puede quedarse en negro.</string>
+    <string name="gpu_problem_old_vulkan">Este controlador gráfico es anterior a Vulkan 1.3: la imagen será incorrecta.</string>
     <string name="gpu_breadcrumbs">Marcas de GPU</string>
     <string name="gpu_diagnostics">Diagnóstico de GPU</string>
     <string name="gpu_fault_list_reset_all_shaders">Lista de fallos de la GPU restablecida: todos los sombreadores vuelven a ejecutarse de verdad desde el próximo inicio.</string>

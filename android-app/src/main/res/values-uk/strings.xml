@@ -664,6 +664,15 @@
     <string name="gog_did_not_renew_the_sign">"GOG не продовжив вхід: "</string>
     <string name="gog_has_no_mac_build_of">У GOG немає збірки цієї гри під Mac, яку можна поставити по файлах (лише пакет-встановлювач або нічого).</string>
     <string name="good">Добра</string>
+    <string name="gpu_advice_noconform">Увімкніть для гри прапорець Turnip «noconform».</string>
+    <string name="gpu_advice_other_build">Спробуйте іншу збірку драйвера.</string>
+    <string name="gpu_advice_panvk">Може допомогти драйвер PanVK: встановіть його й виберіть для гри.</string>
+    <string name="gpu_advice_too_old">Цей GPU застарий для ігор.</string>
+    <string name="gpu_advice_turnip">Встановіть драйвер Turnip і виберіть його для гри.</string>
+    <string name="gpu_problem_no_bindless">У цьому графічному драйвері немає функцій, без яких ігри не працюють: картинка може залишитися чорною.</string>
+    <string name="gpu_problem_no_device">Графічний драйвер не запустився.</string>
+    <string name="gpu_problem_no_int64">У цьому графічному драйвері немає 64-бітних цілих чисел у шейдерах: картинка може залишитися чорною.</string>
+    <string name="gpu_problem_old_vulkan">Цей графічний драйвер старіший за Vulkan 1.3: картинка буде неправильною.</string>
     <string name="gpu_diagnostics">Діагностика GPU</string>
     <string name="gpu_fault_list_reset_all_shaders">Список збоїв GPU скинуто: усі шейдери працюють по-справжньому з наступного запуску.</string>
     <string name="gpu_filter_for_fsr_3_1">Фільтр відеоядра для FSR 3.1</string>
