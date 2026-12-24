@@ -12,6 +12,9 @@
     <string name="a_game_from_a_pc_is">A game from a PC is meant for Wi-Fi or Ethernet. Over mobile data the PC is usually out of reach, and the game\'s files would go through your data plan.</string>
     <string name="a_game_installed_from_a_disk">A game installed from a disk image (.dmg) gets a folder of its own here: &lt;folder&gt;/&lt;Name&gt;/&lt;Name&gt;.app. The standard folder is %1$s. Another folder can also be chosen for one installation, in its dialog. Games already in the library stay where they are.</string>
     <string name="a_game_is_already_running_return">A game is already running. Return to it from its notification and close it first.</string>
+    <string name="a_game_is_still_open">A game is still open</string>
+    <string name="closing_it_here_loses">If its picture is gone, it is stuck. Closing it here ends it at once: progress that is not saved is lost.</string>
+    <string name="close_the_game">Close the game</string>
     <string name="a_game_is_running_close_it">A game is running. Close it first.</string>
     <string name="a_game_protected_by_steam_s">A game protected by Steam\'s DRM wrapper will download but not start; the wrapper is not removed.</string>
     <string name="a_game_that_shows_its_frame">A game that shows its frame right after handing it to the graphics chip waits for the chip\'s earlier work again, as before 0.5.17. Only to compare (Unity games, Lies of P).</string>
@@ -155,6 +158,8 @@
     <string name="blending_off_a_draw_whose_alpha">Blending off: a draw whose alpha is 0 still shows.</string>
     <string name="switch_movie_network">Games packed by nxnative: movies go through the neural network that touches up every picture, as on the console. Slow on a phone (30 ms a picture and more); without it the decoded movie is shown as it is.</string>
     <string name="switch_shaders_ahead">Games packed by nxnative: a shader is compiled as soon as the game has loaded it, before anything is drawn with it. \"0\" = only at the first draw, and the picture waits for it.</string>
+    <string name="switch_shaders_steady">Games packed by nxnative: shaders compiled ahead go one or two at a time and stay off the fastest cores, so the phone heats up less. \"0\" = up to four at once on any core.</string>
+    <string name="switch_limit_at_present">Games packed by nxnative: the frame rate limit is held where the picture is shown, for even frames. \"0\" = held where the game asks for the next picture, as before.</string>
     <string name="switch_factory_objects">Games packed by nxnative: files, texts and shader descriptions the runtime has read for the game are freed after use. \"0\" = they stay in memory until the game ends.</string>
     <string name="switch_mesh_shaders">On by default: what a game draws with mesh shaders (grass, leaves, ground in some games) is drawn, if the graphics driver offers VK_EXT_mesh_shader. \"0\" = those draws are left out, as up to 0.5.94.</string>
     <string name="switch_metal4_scaler">Games packed by nxnative whose settings ask for MetalFX: the picture is enlarged by MetalFX. \"0\" = the game does not find it and enlarges the picture its own way.</string>
@@ -164,6 +169,8 @@
     <string name="switch_join_passes">Speed test: when a game goes on drawing into the same picture in a new step, the graphics chip stays in the same pass instead of writing the picture to memory and reading it back. Path of Exile 2 does this about ten times per frame. Compare the FPS in the same place with it and without it, and look at the edges of smoke, fog and water.</string>
     <string name="switch_pass_overlap">Speed test for Arm\'s Mali: the graphics chip works on the shapes of a render pass while it is still filling in the pixels of the pass before, where nothing the shapes need can come from there. Compare the FPS in the same place with it and without it, and look for shapes that flicker or are missing. Has no effect on other graphics chips.</string>
     <string name="switch_row_loads">A speed test. Shaders read bone matrices and instance data a whole row at a time, not number by number. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
+    <string name="switch_volumes_direct">A speed test. Light in smoke and glass is drawn straight into its volume, without copying it back and forth. Compare the FPS and the picture in the same place with it and without it: if the world turns dark, turn it off.</string>
+    <string name="switch_zone_blocks">The game\'s large memory blocks are taken from Android one by one, as before. Turn it on only if a game started to crash after an update: without it a long game can run out of them.</string>
     <string name="switch_mali_const_hoist">A speed test for Mali with the phone\'s own driver. Shaders read their constants where they are used, not all at the start; with PanVK it is always so. Compare the FPS in the same place with it and without it. The first start with it builds the shaders anew.</string>
     <string name="blue">Blue</string>
     <string name="bottom_menu">Bottom menu</string>

@@ -62,6 +62,7 @@
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
 #include "../darwin/libcxx_bridge.hpp"
+#include "../darwin/freed_memory.hpp"
 #include "../darwin/thread_placement.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../frameworks/darwin_compat_shims.hpp"
@@ -296,6 +297,7 @@ void start_heap_check() {
     const bool ok = core::heap_guard::start(
         &emit_crash_line, [](uintptr_t a, const char* prefix) { describe_addr(a & g_va_mask, prefix); });
     if (ok) {
+        darwin::zone_blocks_off();
         MLR_LOGW(kTag, "Heap check on (MACHLATOR_HEAP_GUARD=1): blocks of up to %zu bytes of the runtime and the game are "
                  "watched, a damaged one is reported as [HEAP CHECK #n]. Slower, more memory",
                  core::heap_guard::kMostBytes);
@@ -3111,6 +3113,7 @@ int run_game(const RunnerConfig& cfg) {
         if (const uint32_t* g = first.thread_group; g[0]) gfx::metal::set_usual_thread_group(g[0], g[1], g[2]);
         gfx::metal::set_library_stand_in(first.library_stand_in);
         gfx::metal::set_pipelines_made_for_draws(first.pipelines_for_draws);
+        gfx::metal::present_from_own_thread(first.own_present_thread);
     }
     if (const char* v = std::getenv("MACHLATOR_COLD_MEMORY"); v && std::strcmp(v, "1") == 0) {
         // Pages the GPU reads where the program has them must stay where they are.

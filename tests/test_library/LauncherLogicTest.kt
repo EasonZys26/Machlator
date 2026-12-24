@@ -20,6 +20,7 @@ import com.K1rAQu.Machlator.LibraryOrder
 import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.NpuPacks
 import com.K1rAQu.Machlator.PadGeometry
+import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 import com.K1rAQu.Machlator.RuntimeVars
@@ -766,7 +767,23 @@ private fun driverCachesTests() {
     root.deleteRecursively()
 }
 
+/** A game's process on its way out, from what /proc says (GameClosing). */
+private fun processEndTests() {
+    fun stat(state: String, flags: Long, name: String = "Machlator:game") = "21473 ($name) $state 1628 1628 0 0 -1 $flags 52 0 0 0 1 2 0 0 20 0 97"
+    fun status(shared: String, own: String = "0000000000000000") = "Name:\tMachlator:game\nState:\tS (sleeping)\nSigPnd:\t$own\nShdPnd:\t$shared\nSigBlk:\t0000000000000100\n"
+    val none = status("0000000000000000")
+    eq("process end: a running game", ProcessEnd.leaving(stat("S", 0x40404140), none), false)
+    eq("process end: PF_EXITING", ProcessEnd.leaving(stat("D", 0x40404144), none), true)
+    eq("process end: a zombie", ProcessEnd.leaving(stat("Z", 0x40404140), none), true)
+    eq("process end: SIGKILL waits", ProcessEnd.leaving(stat("D", 0x40404140), status("0000000000000100")), true)
+    eq("process end: SIGKILL waits for its first thread", ProcessEnd.leaving(stat("D", 0x40404140), status("0000000000000000", "0000000000000100")), true)
+    eq("process end: another signal waits", ProcessEnd.leaving(stat("S", 0x40404140), status("0000000000004000")), false)
+    eq("process end: brackets in the name", ProcessEnd.leaving(stat("S", 0x40404140, "a) Z (b"), none), false)
+    eq("process end: nothing to read", ProcessEnd.leaving("", ""), false)
+}
+
 fun main() {
+    processEndTests()
     gameOptionsTests()
     driverCachesTests()
     npuFilesTests()

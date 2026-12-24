@@ -229,8 +229,9 @@ int compat_pthread_kill(pthread_t t, int sig) {
     if (hs < 0) return darwin::kDarwinEINVAL;
     t = darwin::guest_to_host(t);
     if (!t) return darwin::kDarwinESRCH;
-    if (sig != 0) {
-        MLR_LOGW(kTag, "pthread_kill(Darwin signal %d -> %d) from %s", sig, hs,
+    static std::atomic<int> logged{0};  // a garbage collector stops its threads this way, again and again
+    if (sig != 0 && logged.load(std::memory_order_relaxed) < 8 && logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW(kTag, "pthread_kill(Darwin signal %d -> %d) from %s (first 8 logged)", sig, hs,
                  caller_text(__builtin_return_address(0)).c_str());
     }
     return darwin::linux_errno_to_darwin(::pthread_kill(t, hs));
@@ -1307,17 +1308,26 @@ struct DarwinMallocZone {
     void (*free_definite_size)(DarwinMallocZone*, void*, size_t);
     size_t (*pressure_relief)(DarwinMallocZone*, size_t);
 };
-size_t zone_size(DarwinMallocZone*, const void* p) { return p ? malloc_usable_size(const_cast<void*>(p)) : 0; }
-void* zone_malloc(DarwinMallocZone*, size_t n) { return std::malloc(n); }
-void* zone_calloc(DarwinMallocZone*, size_t a, size_t b) { return std::calloc(a, b); }
-void* zone_valloc(DarwinMallocZone*, size_t n) {
+// A zone the program made itself: its large blocks do not come from malloc (freed_memory.hpp says why).
+const char kOwnZone = 0;
+bool own_zone(const DarwinMallocZone* z) { return z && z->reserved1 == &kOwnZone; }
+size_t zone_size(DarwinMallocZone*, const void* p) { return darwin::block_size(p); }
+void* zone_malloc(DarwinMallocZone* z, size_t n) { return own_zone(z) ? darwin::zone_block_malloc(n) : std::malloc(n); }
+void* zone_calloc(DarwinMallocZone* z, size_t a, size_t b) {
+    return own_zone(z) ? darwin::zone_block_calloc(a, b) : std::calloc(a, b);
+}
+void* zone_valloc(DarwinMallocZone* z, size_t n) {
+    if (own_zone(z)) return darwin::zone_block_memalign(static_cast<size_t>(getpagesize()), n);
     void* p = nullptr;
     return posix_memalign(&p, static_cast<size_t>(getpagesize()), n) == 0 ? p : nullptr;
 }
 void zone_free(DarwinMallocZone*, void* p) { darwin::free_keeping_readable(p); }
-void* zone_realloc(DarwinMallocZone*, void* p, size_t n) { return darwin::realloc_keeping_readable(p, n); }
+void* zone_realloc(DarwinMallocZone* z, void* p, size_t n) {
+    return own_zone(z) ? darwin::zone_block_realloc(p, n) : darwin::realloc_keeping_readable(p, n);
+}
 void zone_destroy(DarwinMallocZone*) {}
-void* zone_memalign(DarwinMallocZone*, size_t align, size_t n) {
+void* zone_memalign(DarwinMallocZone* z, size_t align, size_t n) {
+    if (own_zone(z)) return darwin::zone_block_memalign(align, n);
     void* p = nullptr;
     return posix_memalign(&p, std::max<size_t>(align, sizeof(void*)), n) == 0 ? p : nullptr;
 }
@@ -1339,7 +1349,11 @@ DarwinMallocZone* new_zone(const char* name) {
     z->pressure_relief = &zone_pressure_relief;
     return z;
 }
-DarwinMallocZone* compat_malloc_create_zone(size_t, unsigned) { return new_zone("MachlatorZone"); }
+DarwinMallocZone* compat_malloc_create_zone(size_t, unsigned) {
+    DarwinMallocZone* const z = new_zone("MachlatorZone");
+    z->reserved1 = const_cast<char*>(&kOwnZone);
+    return z;
+}
 // malloc_default_zone(): one record for the process heap, as on macOS (zone name "DefaultMallocZone"). Control
 // imports it (0.1.73: unresolved).
 DarwinMallocZone* compat_malloc_default_zone() {
@@ -1347,7 +1361,7 @@ DarwinMallocZone* compat_malloc_default_zone() {
     return zone;
 }
 void compat_malloc_destroy_zone(DarwinMallocZone*) {}  // the record stays: memory from it may still be freed
-size_t compat_malloc_size(const void* p) { return p ? malloc_usable_size(const_cast<void*>(p)) : 0; }
+size_t compat_malloc_size(const void* p) { return darwin::block_size(p); }
 int compat_malloc_zone_check(DarwinMallocZone*) { return 1; }
 
 int compat_notify_register_dispatch(const char* name, int* token, void*, void*) {
@@ -4676,7 +4690,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                           "_NSMetadataUbiquitousItemIsUploadingKey", "_NSMetadataUbiquitousItemPercentUploadedKey"}) {
         reg_str_named("Foundation", s);
     }
-    for (const char* s : {"_CHHapticDynamicParameterIDHapticIntensityControl", "_CHHapticEventParameterIDHapticIntensity",
+    for (const char* s : {"_CHHapticDynamicParameterIDHapticIntensityControl",
+                          "_CHHapticDynamicParameterIDHapticSharpnessControl", "_CHHapticEventParameterIDHapticIntensity",
                           "_CHHapticEventTypeHapticContinuous"}) {
         reg_str_named("CoreHaptics", s);
     }

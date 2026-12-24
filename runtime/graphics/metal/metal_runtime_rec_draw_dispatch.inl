@@ -1221,7 +1221,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             vis_end_active_locked(enc);  // inside the pass that began it
             pass_join::end_or_leave_open_locked(enc);
             const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->vis_buf;
-            for (uint32_t i = 0; i < enc->shadow3d_n; ++i) shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d[i]);
+            shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d, enc->shadow3d_n);
             enc->shadow3d_n = 0;
             for (uint32_t i = 0; i < enc->resolve_n; ++i) msaa_resolve::store(enc->cmd_buf, enc->resolves[i]);
             enc->resolve_n = 0;

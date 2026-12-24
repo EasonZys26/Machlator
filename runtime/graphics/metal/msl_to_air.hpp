@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,6 +48,10 @@ struct MslEntryPoint {
     std::string name;
     ShaderStage stage = ShaderStage::Unknown;
 };
+
+// The functions below run on a thread of their own with a deep stack, one for each call. Several calls made within f share
+// the one f runs on: making it and giving its pages back takes as long as compiling a small function. f must not throw.
+void on_compile_stack(const std::function<void()>& f);
 
 // Entry points (vertex / fragment / kernel functions) of a source, in source order.
 bool list_msl_entry_points(const std::string& source, const MslOptions& opts, std::vector<MslEntryPoint>& out,

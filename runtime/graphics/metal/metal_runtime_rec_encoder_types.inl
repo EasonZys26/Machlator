@@ -312,7 +312,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     bool pass_recoloured = false;  // its colours are cleared in every frame (PassHistory::recoloured)
     // Batches of indexed draws from the game's own tables (metal_runtime_icb_batches.hpp): the tables, the game's encoding
     // draws while no batch has needed them (null: none, or recorded), and the buffers the last batch's indices, arguments
-    // and counter lay in, as of g_buf_range_gen == icb_at_gen.
+    // and counter lay in, as of g_buf_cover_gen == icb_at_gen.
     BatchTables icb_tables{};
     bool icb_checked = false;  // shaders/icb_check.vert has run over the group's draws
     icb::PutOffEncoding* icb_work = nullptr;

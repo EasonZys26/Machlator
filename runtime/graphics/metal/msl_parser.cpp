@@ -3,17 +3,19 @@
 #include "msl_parser.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace machlator::gfx::metal::msl {
 
-bool is_builtin_type_name(const std::string& n) {
-    static const std::set<std::string> kNames = [] {
+bool is_builtin_type_name(std::string_view n) {
+    static const auto kNames = [] {
         std::set<std::string> s{"void",        "sampler",      "texture1d",  "texture2d",     "texture3d",
                                 "texturecube", "texture2d_ms", "depth2d",    "depth2d_array", "depthcube",
                                 "texture2d_array", "texturecube_array", "depthcube_array", "texture_buffer",
@@ -49,9 +51,19 @@ bool is_builtin_type_name(const std::string& n) {
             s.insert(p);
         }
         s.insert("vec");  // metal::vec<T, N>
-        return s;
+        // By hash, a quarter full at most: asked about nearly every word of a source.
+        std::array<std::string, 512> table;
+        for (const std::string& x : s) {
+            size_t i = Names::hash(x) % table.size();
+            while (!table[i].empty()) i = (i + 1) % table.size();
+            table[i] = x;
+        }
+        return table;
     }();
-    return kNames.count(n) != 0;
+    for (size_t i = Names::hash(n) % kNames.size(); !kNames[i].empty(); i = (i + 1) % kNames.size()) {
+        if (kNames[i] == n) return true;
+    }
+    return false;
 }
 
 namespace {
@@ -61,18 +73,18 @@ struct ParseError {
     std::string msg;
 };
 
-bool is_qualifier(const std::string& s) {
+bool is_qualifier(std::string_view s) {
     return s == "const" || s == "constexpr" || s == "static" || s == "constant" || s == "device" || s == "thread" ||
            s == "threadgroup" || s == "object_data" || s == "volatile" || s == "inline";
 }
 
 // What a function of the pipeline is called: `vertex T f(...)` or, the only spelling of the last two, `[[mesh]] T f(...)`.
-bool is_stage(const std::string& s) {
+bool is_stage(std::string_view s) {
     return s == "vertex" || s == "fragment" || s == "kernel" || s == "mesh" || s == "object";
 }
 
 // Ray tracing (<metal_raytracing>) is not translated from source: these names say so instead of "unknown type".
-bool is_raytracing_name(const std::string& n) {
+bool is_raytracing_name(std::string_view n) {
     return n == "raytracing" || n == "acceleration_structure" || n == "instance_acceleration_structure" ||
            n == "primitive_acceleration_structure" || n == "intersection_query" || n == "intersector" ||
            n == "intersection_function_table" || n == "visible_function_table";
@@ -80,7 +92,33 @@ bool is_raytracing_name(const std::string& n) {
 
 class Parser {
 public:
-    Parser(const std::vector<Token>& t, Program& p) : toks_(lower_metal_array_decls(lower_angle_texture_envs(lower_angle_trait_templates(expand_typedefs(lower_c_names(strip_gnu_attributes(t))))))), prog_(p) {}
+    Parser(std::vector<Token>&& t, Program& p) : toks_(std::move(t)), prog_(p) {
+        // The rewritings below go over all tokens: only those whose words the source has.
+        bool gnu = false, c_names = false, typedefs = false, angle = false, arrays = false;
+        for (size_t i = 0; i < toks_.size(); ++i) {
+            if (toks_[i].kind != Token::Ident) continue;
+            const std::string_view w = toks_[i].text;
+            switch (w[0]) {
+                case '_': gnu = gnu || w == "__attribute__"; break;
+                case 'A': angle = angle || w.substr(0, 6) == "ANGLE_"; break;
+                case 'a': arrays = arrays || w == "array"; break;
+                case 'm': c_names = c_names || w.substr(0, 7) == "matrix_"; break;
+                case 's': c_names = c_names || w == "signed" || w.substr(0, 5) == "simd_"; break;
+                case 't': typedefs = typedefs || w == "typedef"; break;
+                case 'u':
+                    c_names = c_names || w == "unsigned";
+                    typedefs = typedefs || (w == "using" && i + 2 < toks_.size() && toks_[i + 2].text == "=");
+                    break;
+                case 'v': c_names = c_names || w.substr(0, 7) == "vector_"; break;
+                default: break;
+            }
+        }
+        if (gnu) toks_ = strip_gnu_attributes(toks_);
+        if (c_names || typedefs) toks_ = lower_c_names(toks_);
+        if (typedefs) toks_ = expand_typedefs(toks_);
+        if (angle) toks_ = lower_angle_texture_envs(lower_angle_trait_templates(toks_));
+        if (arrays) toks_ = lower_metal_array_decls(toks_);
+    }
 
     // ANGLE's Metal back end (libGLESv2.dylib of SDL / cocos2d-x games) passes every GLSL sampler around as an
     // ANGLE_TextureEnv<T> { thread T *texture; thread metal::sampler *sampler; }, gathered in a struct
@@ -97,9 +135,8 @@ public:
         for (const auto& t : in) angle = angle || (t.kind == Token::Ident && t.text == "ANGLE_TextureEnv");
         if (!angle) return in;
         const size_t n = in.size();
-        auto txt = [&](size_t i) -> const std::string& {
-            static const std::string none;
-            return i < n && in[i].kind != Token::End ? in[i].text : none;
+        auto txt = [&](size_t i) -> std::string_view {
+            return i < n && in[i].kind != Token::End ? in[i].text : std::string_view();
         };
         auto match_close = [&](size_t open, const char* o, const char* c) {  // index of the matching closer
             int depth = 0;
@@ -123,12 +160,12 @@ public:
             for (size_t k = a; k <= b && k < n; ++k) drop[k] = true;
         };
         struct Env {
-            std::string name;
-            std::vector<Token> type;  // the texture type
-            std::string tex, smp;     // the entry point's texture and sampler arguments
+            std::string_view name;
+            std::vector<Token> type;    // the texture type
+            std::string_view tex, smp;  // the entry point's texture and sampler arguments
         };
         std::vector<Env> envs;
-        std::set<std::string> vars;  // variables / parameters of type ANGLE_TextureEnvs
+        std::set<std::string_view> vars;  // variables / parameters of type ANGLE_TextureEnvs
         for (size_t i = 0; i < n; ++i) {
             if (txt(i) == "struct" && txt(i + 1) == "ANGLE_TextureEnv" && txt(i + 2) == "{") {
                 const size_t e = match_close(i + 2, "{", "}");
@@ -174,7 +211,7 @@ public:
             }
             return out;
         }
-        auto env_of = [&](const std::string& name) -> Env* {
+        auto env_of = [&](std::string_view name) -> Env* {
             for (auto& e : envs) {
                 if (e.name == name) return &e;
             }
@@ -191,7 +228,7 @@ public:
             (txt(i + 4) == "texture" ? e->tex : e->smp) = txt(i + 8);
             drop_range(i, txt(i + 10) == ";" ? i + 10 : i + 9);
         }
-        auto tok = [](const Token& at, Token::Kind k, const std::string& text) {
+        auto tok = [](const Token& at, Token::Kind k, std::string_view text) {
             Token t = at;
             t.kind = k;
             t.text = text;
@@ -212,7 +249,7 @@ public:
                 }
                 // a parameter: the texture and sampler of every environment (an address space before it is
                 // repeated before each of them)
-                std::string space;
+                std::string_view space;
                 if (!out.empty() && out.back().kind == Token::Ident &&
                     (out.back().text == "thread" || out.back().text == "constant" || out.back().text == "device")) {
                     space = out.back().text;
@@ -223,7 +260,7 @@ public:
                     for (int which = 0; which < 2; ++which) {
                         if (!first) out.push_back(tok(t, Token::Punct, ","));
                         first = false;
-                        out.push_back(tok(t, Token::Ident, space.empty() ? "thread" : space));
+                        out.push_back(tok(t, Token::Ident, space.empty() ? std::string_view("thread") : space));
                         if (which == 0) {
                             for (const auto& x : e.type) out.push_back(x);
                         } else {
@@ -251,7 +288,7 @@ public:
                 if (txt(i + 1) != ".") {  // passed on as an argument
                     bool first = true;
                     for (const auto& e : envs) {
-                        for (const std::string* a : {&e.tex, &e.smp}) {
+                        for (const std::string_view* a : {&e.tex, &e.smp}) {
                             if (!first) out.push_back(tok(t, Token::Punct, ","));
                             first = false;
                             out.push_back(tok(t, Token::Ident, *a));
@@ -307,22 +344,22 @@ public:
         for (size_t i = 0; i < in.size(); ++i) {
             Token t = in[i];
             if (t.kind == Token::Ident && (t.text == "unsigned" || t.text == "signed")) {
-                std::string base = "int";
-                for (const char* b : {"int", "char", "short", "long"}) {
-                    if (!is_id(i + 1, b)) continue;
+                std::string_view base = "uint";
+                for (const char* b : {"uint", "uchar", "ushort", "ulong"}) {
+                    if (!is_id(i + 1, b + 1)) continue;
                     base = b;
                     ++i;
                     break;
                 }
-                t.text = t.text == "unsigned" ? "u" + base : base;
+                t.text = t.text == "unsigned" ? base : base.substr(1);
                 out.push_back(std::move(t));
                 continue;
             }
             if (t.kind == Token::Ident) {
                 for (const char* prefix : {"vector_", "matrix_", "simd_"}) {
                     if (t.text.rfind(prefix, 0) != 0) continue;
-                    const std::string rest = t.text.substr(std::strlen(prefix));
-                    if (is_builtin_type_name(rest) && rest.find_first_of("234") != std::string::npos) t.text = rest;
+                    const std::string_view rest = t.text.substr(std::strlen(prefix));
+                    if (is_builtin_type_name(rest) && rest.find_first_of("234") != std::string_view::npos) t.text = rest;
                     break;
                 }
             }
@@ -364,7 +401,7 @@ public:
     // Pointer, array and function types stay as they are (and are refused later).
     static std::vector<Token> expand_typedefs(const std::vector<Token>& in) {
         const auto punct = [&](size_t i, const char* p) { return i < in.size() && in[i].kind == Token::Punct && in[i].text == p; };
-        std::map<std::string, std::vector<Token>> names;
+        std::map<std::string_view, std::vector<Token>> names;
         std::vector<Token> out;
         out.reserve(in.size());
         int depth = 0;
@@ -431,7 +468,7 @@ public:
             int depth = 0;
             for (size_t j = k; j < in.size(); ++j) {
                 if (in[j].kind != Token::Punct) continue;
-                const std::string& t = in[j].text;
+                const std::string_view t = in[j].text;
                 if (t == "<") ++depth;
                 else if (t == ">") { if (--depth == 0) return j + 1; }
                 else if (t == ">>") { depth -= 2; if (depth <= 0) return j + 1; }
@@ -454,7 +491,7 @@ public:
                 in[i + 1].text.size() > 5 && in[i + 1].text.compare(in[i + 1].text.size() - 5, 5, "_impl") == 0)
                 any = true;
         if (!any) return in;
-        std::set<std::string> traits;
+        std::set<std::string_view> traits;
         std::vector<Token> out;
         out.reserve(in.size());
         int depth = 0;
@@ -497,7 +534,7 @@ public:
                         if (P(b, "{") && I(b + 1, "return") && b + 2 < in.size() &&
                             in[b + 2].kind == Token::Ident && traits.count(in[b + 2].text) && P(b + 3, "<")) {
                             const size_t e = angle_end(b + 3);
-                            const std::string impl = in[b + 2].text;
+                            const std::string_view impl = in[b + 2].text;
                             if (e && P(e, "::") && I(e + 1, "exec") && impl.size() > 11 &&
                                 impl.compare(impl.size() - 5, 5, "_impl") == 0) {
                                 for (size_t k = i; k < h; ++k) out.push_back(in[k]);
@@ -550,7 +587,7 @@ public:
                 size_t comma = 0, close = 0;
                 for (size_t j = a + 2; j < in.size(); ++j) {
                     if (in[j].kind != Token::Punct) continue;
-                    const std::string& t = in[j].text;
+                    const std::string_view t = in[j].text;
                     if (t == "<" || t == "(") ++depth;
                     else if (t == ")") --depth;
                     else if (t == ">" && depth > 0) --depth;
@@ -682,7 +719,7 @@ public:
             }
             if (is_ident("typedef") || is_ident("template") || is_ident("namespace") || is_ident("enum") ||
                 is_ident("class") || is_ident("union")) {
-                throw ParseError{cur().loc, "'" + cur().text + "' declarations are not supported"};
+                throw ParseError{cur().loc, "'" + std::string(cur().text) + "' declarations are not supported"};
             }
             parse_global();
         }
@@ -698,9 +735,9 @@ private:
         explicit Nested(Parser& parser) : p(parser) { p.check_nesting(++p.nesting_); }
         ~Nested() { --p.nesting_; }
     };
-    std::set<std::string> struct_names_;
-    std::set<std::string> template_fns_;  // function templates so far: `f<T>(x)` names their parameters
-    std::set<std::string> namespaces_;  // the source's own namespaces (their prefix is dropped)
+    std::set<std::string, std::less<>> struct_names_;
+    std::set<std::string, std::less<>> template_fns_;  // function templates so far: `f<T>(x)` names their parameters
+    std::set<std::string, std::less<>> namespaces_;  // the source's own namespaces (their prefix is dropped)
     int namespace_depth_ = 0;
 
     // `ns::` of one of the source's namespaces at the cursor: skipped.
@@ -713,7 +750,7 @@ private:
 
     const Token& cur() const { return toks_[pos_]; }
     const Token& peek(size_t k) const { return toks_[std::min(pos_ + k, toks_.size() - 1)]; }
-    bool peek_is(size_t k, const char* p) const {
+    bool peek_is(size_t k, std::string_view p) const {
         const Token& t = peek(k);
         return t.kind == Token::Punct && t.text == p;
     }
@@ -721,9 +758,9 @@ private:
     void next() {
         if (!at_end()) ++pos_;
     }
-    bool is(const char* p) const { return cur().kind == Token::Punct && cur().text == p; }
-    bool is_ident(const char* s) const { return cur().kind == Token::Ident && cur().text == s; }
-    bool accept(const char* p) {
+    bool is(std::string_view p) const { return cur().kind == Token::Punct && cur().text == p; }
+    bool is_ident(std::string_view s) const { return cur().kind == Token::Ident && cur().text == s; }
+    bool accept(std::string_view p) {
         if (is(p)) {
             next();
             return true;
@@ -734,7 +771,7 @@ private:
     void check_nesting(unsigned n) const { if (n > kMaxNesting) error("nested too deeply"); }
     void expect(const char* p) {
         if (!accept(p)) {
-            error(std::string("expected '") + p + "', found '" + (at_end() ? std::string("end of file") : cur().text) +
+            error(std::string("expected '") + p + "', found '" + std::string(at_end() ? "end of file" : cur().text) +
                   "'");
         }
     }
@@ -743,15 +780,22 @@ private:
         next();
     }
     std::string ident() {
-        if (cur().kind != Token::Ident) error("expected an identifier, found '" + cur().text + "'");
-        std::string s = cur().text;
+        if (cur().kind != Token::Ident) error("expected an identifier, found '" + std::string(cur().text) + "'");
+        std::string s(cur().text);
         next();
         return s;
     }
 
+    Name name() {
+        if (cur().kind != Token::Ident) error("expected an identifier, found '" + std::string(cur().text) + "'");
+        const Name n = prog_.names(cur().text);
+        next();
+        return n;
+    }
+
     // The struct at the cursor (`struct S { ... }`) declares a constructor `S(`.
     bool has_constructor() const {
-        const std::string& name = peek(1).text;
+        const std::string_view name = peek(1).text;
         int depth = 0;
         for (size_t k = pos_ + 2; k + 1 < toks_.size(); ++k) {
             const Token& t = toks_[k];
@@ -773,7 +817,7 @@ private:
         toks_.insert(toks_.begin() + static_cast<std::ptrdiff_t>(pos_) + 1, std::move(second));
     }
 
-    bool is_type_name(const std::string& n) const { return is_builtin_type_name(n) || struct_names_.count(n) != 0; }
+    bool is_type_name(std::string_view n) const { return is_builtin_type_name(n) || struct_names_.count(n) != 0; }
 
     // `mesh` k tokens on: the type template of a mesh function's output, which is also a likely name of a variable.
     bool names_mesh(size_t k) const { return peek(k).text == "mesh" && struct_names_.count("mesh") == 0; }
@@ -796,7 +840,7 @@ private:
         t.loc = cur().loc;
         for (;;) {
             if (cur().kind != Token::Ident || !is_qualifier(cur().text)) break;
-            const std::string q = cur().text;
+            const std::string_view q = cur().text;
             next();
             if (q == "const") {
                 t.is_const = true;
@@ -813,7 +857,7 @@ private:
             }
         }
         if (is_ident("struct")) next();  // `struct Foo x` (C style)
-        if (is_ident("unsigned") || is_ident("signed")) error("'" + cur().text + "' types are not supported");
+        if (is_ident("unsigned") || is_ident("signed")) error("'" + std::string(cur().text) + "' types are not supported");
         if (is_ident("metal") && peek_is(1, "::")) {  // metal::float4
             next();
             next();
@@ -912,7 +956,7 @@ private:
         while (cur().kind == Token::Ident && is_qualifier(cur().text)) next();
         if (is("{") && peek(1).text == "return" && peek(2).kind == Token::Ident && peek_is(3, "[") &&
             peek(4).kind == Token::Ident && peek(4).text == pos && peek_is(5, "]") && peek_is(6, ";") && peek_is(7, "}")) {
-            std::string member = peek(2).text;
+            std::string member(peek(2).text);
             for (int k = 0; k < 8; ++k) next();
             return member;
         }
@@ -1014,7 +1058,7 @@ private:
         if (word || stage != lead.end()) {
             FunctionDecl f;
             f.loc = cur().loc;
-            f.qualifier = word ? cur().text : stage->name;
+            f.qualifier = word ? std::string(cur().text) : stage->name;
             if (stage != lead.end()) lead.erase(stage);
             f.attrs = std::move(lead);
             if (word) next();
@@ -1046,7 +1090,7 @@ private:
                 return;
             }
         }
-        auto st = std::make_unique<Stmt>();
+        const StmtP st(prog_.arena.make<Stmt>());
         st->kind = Stmt::Decl;
         st->loc = t.loc;
         st->type = t;
@@ -1112,7 +1156,7 @@ private:
                 add_name(n);
                 continue;
             }
-            if (is_ident(w.name.c_str()) && peek_is(1, "(")) {
+            if (is_ident(w.name) && peek_is(1, "(")) {
                 // The constructor: exactly `S(TY t) : member(t) {}`.
                 ctor_loc = cur().loc;
                 next();
@@ -1254,14 +1298,12 @@ private:
     }
 
     ExprP init_list() {
-        auto e = std::make_unique<Expr>();
-        e->kind = Expr::InitList;
-        e->loc = cur().loc;
+        auto e = make(Expr::InitList, cur().loc);
         expect("{");
         while (!is("}")) {
-            std::string designator;
+            Name designator;
             if (is(".") && peek(1).kind == Token::Ident && peek_is(2, "=")) {  // `.member = value`
-                designator = peek(1).text;
+                designator = prog_.names(peek(1).text);
                 next();
                 next();
                 next();
@@ -1275,7 +1317,7 @@ private:
     }
 
     StmtP block() {
-        auto s = std::make_unique<Stmt>();
+        const StmtP s(prog_.arena.make<Stmt>());
         s->kind = Stmt::Block;
         s->loc = cur().loc;
         expect("{");
@@ -1288,7 +1330,7 @@ private:
 
     StmtP statement() {
         const Nested level(*this);
-        auto s = std::make_unique<Stmt>();
+        const StmtP s(prog_.arena.make<Stmt>());
         s->loc = cur().loc;
         if (is("{")) return block();
         if (accept(";")) {
@@ -1296,7 +1338,7 @@ private:
             return s;
         }
         if (cur().kind == Token::Ident) {
-            const std::string& k = cur().text;
+            const std::string_view k = cur().text;
             if (k == "if") {
                 next();
                 s->kind = Stmt::If;
@@ -1336,14 +1378,14 @@ private:
                 expect("(");
                 if (!accept(";")) {
                     if (is_decl_start()) {
-                        auto d = std::make_unique<Stmt>();
+                        const StmtP d(prog_.arena.make<Stmt>());
                         d->kind = Stmt::Decl;
                         d->loc = cur().loc;
                         d->type = parse_type();
                         parse_declarators(*d);
                         s->init = std::move(d);
                     } else {
-                        auto d = std::make_unique<Stmt>();
+                        const StmtP d(prog_.arena.make<Stmt>());
                         d->kind = Stmt::ExprS;
                         d->loc = cur().loc;
                         d->expr = expression();
@@ -1393,7 +1435,7 @@ private:
                 expect(";");
                 return s;
             }
-            if (k == "goto" || k == "asm") error("'" + k + "' is not supported");
+            if (k == "goto" || k == "asm") error("'" + std::string(k) + "' is not supported");
             if (is_decl_start()) {
                 s->kind = Stmt::Decl;
                 s->type = parse_type();
@@ -1409,8 +1451,9 @@ private:
     }
 
     // ---- expressions ----
+    const TypeRef* type_node() { return prog_.arena.make<TypeRef>(parse_type()); }
     ExprP make(Expr::Kind k, SrcLoc loc) {
-        auto e = std::make_unique<Expr>();
+        ExprP e(prog_.arena.make<Expr>(prog_.arena));
         e->kind = k;
         e->loc = loc;
         return e;
@@ -1431,18 +1474,13 @@ private:
     ExprP assignment() {
         const Nested level(*this);
         ExprP lhs = ternary();
-        static const char* const kOps[] = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="};
-        for (const char* op : kOps) {
-            if (is(op)) {
-                auto e = make(Expr::Assign, cur().loc);
-                e->name = op;
-                next();
-                e->kids.push_back(std::move(lhs));
-                e->kids.push_back(is("{") ? init_list() : assignment());
-                return e;
-            }
-        }
-        return lhs;
+        if (const Token& o = cur(); o.kind != Token::Punct || o.text.back() != '=' || precedence(o) >= 0) return lhs;
+        auto e = make(Expr::Assign, cur().loc);
+        e->name = prog_.names(cur().text);
+        next();
+        e->kids.push_back(lhs);
+        e->kids.push_back(is("{") ? init_list() : assignment());
+        return e;
     }
 
     ExprP ternary() {
@@ -1461,18 +1499,28 @@ private:
 
     static int precedence(const Token& t) {
         if (t.kind != Token::Punct) return -1;
-        const std::string& s = t.text;
-        if (s == "*" || s == "/" || s == "%") return 13;
-        if (s == "+" || s == "-") return 12;
-        if (s == "<<" || s == ">>") return 11;
-        if (s == "<" || s == ">" || s == "<=" || s == ">=") return 10;
-        if (s == "==" || s == "!=") return 9;
-        if (s == "&") return 8;
-        if (s == "^") return 7;
-        if (s == "|") return 6;
-        if (s == "&&") return 5;
-        if (s == "||") return 4;
-        return -1;
+        const char c = t.text[0];
+        if (t.text.size() == 1) {
+            switch (c) {
+                case '*':
+                case '/':
+                case '%': return 13;
+                case '+':
+                case '-': return 12;
+                case '<':
+                case '>': return 10;
+                case '&': return 8;
+                case '^': return 7;
+                case '|': return 6;
+                default: return -1;
+            }
+        }
+        if (t.text.size() != 2) return -1;
+        const char d = t.text[1];
+        if (c == '<' || c == '>') return d == c ? 11 : 10;  // << >>, <= >=
+        if (d == '=') return c == '=' || c == '!' ? 9 : -1;
+        if (d != c) return -1;
+        return c == '&' ? 5 : c == '|' ? 4 : -1;
     }
 
     ExprP binary(int min_prec) {
@@ -1482,7 +1530,7 @@ private:
             if (p < min_prec) return lhs;
             check_nesting(chain);
             auto e = make(Expr::Binary, cur().loc);
-            e->name = cur().text;
+            e->name = prog_.names(cur().text);
             next();
             ExprP rhs = binary(p + 1);
             e->kids.push_back(std::move(lhs));
@@ -1507,11 +1555,11 @@ private:
         const Nested level(*this);
         // "*" / "&": dereference and address-of (the compiler accepts them where it knows the shape: HLSLcc's VRR
         // decoder `rasterization_rate_map_decoder m(*(constant rasterization_rate_map_data*)(&buf.vrrData))`).
-        static const char* const kOps[] = {"-", "+", "!", "~", "++", "--", "*", "&"};
-        for (const char* op : kOps) {
-            if (is(op)) {
-                auto e = make(Expr::Unary, cur().loc);
-                e->name = op;
+        if (const Token& o = cur(); o.kind == Token::Punct) {
+            const std::string_view op = o.text;
+            if (op == "++" || op == "--" || (op.size() == 1 && std::strchr("-+!~*&", op[0]))) {
+                auto e = make(Expr::Unary, o.loc);
+                e->name = prog_.names(op);
                 next();
                 e->kids.push_back(unary());
                 return e;
@@ -1520,7 +1568,7 @@ private:
         if (is_cast_start()) {
             auto e = make(Expr::Cast, cur().loc);
             next();
-            e->cast_type = parse_type();
+            e->type = type_node();
             expect(")");
             e->kids.push_back(is("{") ? init_list() : unary());  // `(T){ ... }`: compound literal
             return e;
@@ -1561,21 +1609,21 @@ private:
             } else if (is(".")) {
                 auto c = make(Expr::Member, cur().loc);
                 next();
-                c->name = ident();
+                c->name = name();
                 c->kids.push_back(std::move(e));
                 e = std::move(c);
             } else if (is("->")) {  // p->m is (*p).m
                 auto d = make(Expr::Unary, cur().loc);
-                d->name = "*";
+                d->name = prog_.names("*");
                 d->kids.push_back(std::move(e));
                 auto c = make(Expr::Member, cur().loc);
                 next();
-                c->name = ident();
+                c->name = name();
                 c->kids.push_back(std::move(d));
                 e = std::move(c);
             } else if (is("++") || is("--")) {
                 auto c = make(Expr::Postfix, cur().loc);
-                c->name = cur().text;
+                c->name = prog_.names(cur().text);
                 next();
                 c->kids.push_back(std::move(e));
                 e = std::move(c);
@@ -1620,10 +1668,10 @@ private:
                 // reinterpret_cast<T *>(p): another view of a pointer (the compiler takes pointer types only: HLSLcc
                 // writes `reinterpret_cast<device atomic_uint *>(&buf[i].value[k])` for an Interlocked* call).
                 auto e = make(Expr::Cast, t.loc);
-                e->name = t.text;
+                e->name = prog_.names(t.text);
                 next();
                 expect("<");
-                e->cast_type = parse_type();
+                e->type = type_node();
                 expect(">");
                 expect("(");
                 e->kids.push_back(expression());
@@ -1633,68 +1681,69 @@ private:
             if (t.text == "vec" && peek_is(1, "<")) {
                 // vec<uint, N>(x): a constructor of a vector type spelt as a template; the callee keeps the type.
                 auto e = make(Expr::Ident, t.loc);
-                e->name = "vec";
-                e->cast_type = parse_type();
+                e->name = prog_.names("vec");
+                e->type = type_node();
                 return e;
             }
             if (peek_is(1, "<") && (template_fns_.count(t.text) || t.text == "make_filled_simdgroup_matrix")) {  // f<S, uint>(...): the callee keeps the arguments
                 auto e = make(Expr::Ident, t.loc);
-                e->name = t.text;
-                const bool fresh = struct_names_.insert(e->name).second;
-                e->cast_type = parse_type();
-                if (fresh) struct_names_.erase(e->name);
+                e->name = prog_.names(t.text);
+                const bool fresh = struct_names_.insert(e->name.str()).second;
+                e->type = type_node();
+                if (fresh) struct_names_.erase(e->name.str());
                 return e;
             }
             // `S{...}`, `S<float, 2>{...}`, `S<float, 2>({...})`: a temporary of a struct, written like `(S){...}`.
             if ((struct_names_.count(t.text) && (peek_is(1, "{") || peek_is(1, "<"))) ||
                 (is_builtin_type_name(t.text) && peek_is(1, "{"))) {
                 auto e = make(Expr::Cast, t.loc);
-                e->cast_type = parse_type();
+                e->type = type_node();
                 const bool paren = accept("(");
-                if (!is("{")) error("expected the { ... } of a " + e->cast_type.name);
+                if (!is("{")) error("expected the { ... } of a " + e->type->name);
                 e->kids.push_back(init_list());
                 if (paren) expect(")");
                 return e;
             }
             if (t.text == "sizeof" || t.text == "this" || t.text == "new" || t.text == "delete") {
-                error("'" + t.text + "' is not supported");
+                error("'" + std::string(t.text) + "' is not supported");
             }
             if (namespaces_.count(t.text) && peek_is(1, "::")) {  // aspyr::helper(...) -> helper(...)
                 skip_own_namespace_prefix();
                 return primary();
             }
             if (t.text == "raytracing" && peek_is(1, "::")) {
-                error("ray tracing is not supported in Metal source ('raytracing::" + peek(2).text + "')");
+                error("ray tracing is not supported in Metal source ('raytracing::" + std::string(peek(2).text) + "')");
             }
             auto e = make(Expr::Ident, t.loc);
-            e->name = t.text;
+            e->name = prog_.names(t.text);
             next();
             if (e->name == "metal" && is("::")) {  // metal::fma -> fma
                 next();
-                e->name = ident();
+                e->name = name();
             }
             if (is("::")) {
                 e->kind = Expr::Scoped;
-                while (accept("::")) e->name += "::" + ident();
+                std::string scoped = e->name;
+                while (accept("::")) scoped += "::" + ident();
                 // precise::clamp(...) / fast::sin(...): the function itself (this compiler has one version of each).
-                for (const char* ns : {"precise::", "fast::"}) {
-                    const std::string p = ns;
-                    if (is("(") && e->name.rfind(p, 0) == 0 && e->name.find("::", p.size()) == std::string::npos) {
+                for (const std::string_view p : {"precise::", "fast::"}) {
+                    if (is("(") && scoped.rfind(p, 0) == 0 && scoped.find("::", p.size()) == std::string::npos) {
                         e->kind = Expr::Ident;
-                        e->name = e->name.substr(p.size());
+                        scoped.erase(0, p.size());
                         break;
                     }
                 }
+                e->name = prog_.names(scoped);
             }
             return e;
         }
-        error("unexpected '" + (t.kind == Token::End ? std::string("end of file") : t.text) + "'");
+        error("unexpected '" + std::string(t.kind == Token::End ? "end of file" : t.text) + "'");
     }
 };
 
 }  // namespace
 
-bool parse_program(const std::vector<Token>& toks, Program& out, std::string& err) {
+bool parse_program(std::vector<Token> toks, Program& out, std::string& err) {
     err.clear();
     out = Program{};
     if (toks.empty()) {
@@ -1703,37 +1752,31 @@ bool parse_program(const std::vector<Token>& toks, Program& out, std::string& er
     }
     // metal_stdlib's fixed-width typedefs (Unity 6: `constant uint32_t rp_output_remap_mask [[function_constant(1)]]`)
     // are spelt as the types they name, wherever they appear (declarations, casts, constructors).
-    static const std::pair<const char*, const char*> kTypedefs[] = {
+    static const std::pair<std::string_view, std::string_view> kTypedefs[] = {
         {"uint8_t", "uchar"},  {"int8_t", "char"},  {"uint16_t", "ushort"}, {"int16_t", "short"},
         {"uint32_t", "uint"},  {"int32_t", "int"},  {"uint64_t", "ulong"},  {"int64_t", "long"},
         {"size_t", "ulong"},   {"ptrdiff_t", "long"}};
-    std::vector<Token> canon;
-    const std::vector<Token>* use = &toks;
     // simd_vote, what simd_ballot() returns, is an object around a 64-bit mask that is only made, passed on and cast to its
     // simd_vote::vote_t (SPIRV-Cross's spvSubgroupBallot): both are spelt ulong. Its member functions are not known.
-    if (std::any_of(toks.begin(), toks.end(), [](const Token& t) { return t.kind == Token::Ident && t.text == "simd_vote"; })) {
-        for (size_t i = 0; i < toks.size(); ++i) {
-            canon.push_back(toks[i]);
-            if (toks[i].kind != Token::Ident || toks[i].text != "simd_vote") continue;
-            canon.back().text = "ulong";
+    size_t kept = 0;
+    for (size_t i = 0; i < toks.size(); ++i, ++kept) {
+        if (kept != i) toks[kept] = toks[i];
+        Token& t = toks[kept];
+        if (t.kind != Token::Ident) continue;
+        if (t.text.size() > 5 && t.text.ends_with("_t")) {
+            for (const auto& [from, to] : kTypedefs) {
+                if (t.text != from) continue;
+                t.text = to;
+                break;
+            }
+        } else if (t.text == "simd_vote") {
+            t.text = "ulong";
             if (i + 2 < toks.size() && toks[i + 1].text == "::" && toks[i + 2].text == "vote_t") i += 2;
         }
-        use = &canon;
     }
-    for (size_t i = 0; i < use->size(); ++i) {
-        if ((*use)[i].kind != Token::Ident) continue;
-        for (const auto& [from, to] : kTypedefs) {
-            if ((*use)[i].text != from) continue;
-            if (use == &toks) {
-                canon = toks;
-                use = &canon;
-            }
-            canon[i].text = to;
-            break;
-        }
-    }
+    toks.resize(kept);
     try {
-        Parser p(*use, out);
+        Parser p(std::move(toks), out);
         p.run();
     } catch (const ParseError& e) {
         err = std::to_string(e.loc.line) + ":" + std::to_string(e.loc.col) + ": " + e.msg;

@@ -6,7 +6,7 @@ of an update (AppRelease.kt), the order of the library (LibraryOrder.kt), the fi
 Compiles the Android-free sources with tests/test_library/LauncherLogicTest.kt and runs them on this machine's JVM.
 No game files are read: the script samples are in the test. Run after any change of LaunchScript.kt, StoreInstalls.kt,
 LibraryIds.kt, RunningGameNotice.kt, AppRelease.kt, NpuFiles.kt, NpuPacks.kt, RuntimeVars.kt, GameOptions.kt,
-CarouselMath.kt or PadGeometry.kt.
+CarouselMath.kt, PadGeometry.kt or ProcessEnd.kt.
 
 Usage: python tests/test_library/run_launcher_logic_test.py
 Outputs go to work/test_launcher_logic/ (ignored by git).
@@ -28,7 +28,7 @@ WORK = ROOT / "work" / "test_launcher_logic"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 SOURCES = [KT / "LaunchScript.kt", KT / "StoreInstalls.kt", KT / "LibraryIds.kt", KT / "RunningGameNotice.kt", KT / "AppRelease.kt",
            KT / "NpuFiles.kt", KT / "NpuPacks.kt", KT / "RuntimeVars.kt", KT / "GameProfiles.kt", KT / "RecordNames.kt", KT / "RecordedHudPlace.kt", KT / "LibraryOrder.kt",
-           KT / "GameOptions.kt", KT / "DriverCaches.kt", KT / "CarouselMath.kt", KT / "PadGeometry.kt",
+           KT / "GameOptions.kt", KT / "DriverCaches.kt", KT / "CarouselMath.kt", KT / "PadGeometry.kt", KT / "ProcessEnd.kt",
            Path(__file__).resolve().parent / "LauncherLogicTest.kt"]
 
 

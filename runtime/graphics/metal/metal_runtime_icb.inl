@@ -22,7 +22,7 @@
 // with the encoder's pipeline, buffers and state, as the inherit flags ask. Vulkan has no index address per draw: an
 // indexed command is drawn from the index buffer the CPU bound for its index size (first index = its offset there).
 // The unpack shader keeps the address of a command outside that buffer in the header; the next execution reads it,
-// looks up the MTLBuffer holding it (g_buf_ranges; in a placement heap the whole-heap buffer) and binds that one, so
+// looks up the MTLBuffer holding it (g_buf_cover; in a placement heap the whole-heap buffer) and binds that one, so
 // the first execution after a new index buffer draws nothing of the commands that use it.
 //
 // Ordering: the writes of the game's shaders reach the unpack through a barrier vertex -> vertex, its results reach
@@ -74,7 +74,7 @@ struct Icb : objc::ObjcObject {
     VkDeviceSize rec_off = 0, draw_off = 0, i16_off = 0, i32_off = 0, count_off = 0;
     std::mutex mtx;               // slot_addr, slot, slot_gen, prim
     uint64_t slot_addr[2] = {0, 0};  // an address inside the index buffer bound for 16- / 32-bit indices (0 = none)
-    Slot slot[2];                    // what holds them, as of g_buf_range_gen == slot_gen
+    Slot slot[2];                    // what holds them, as of g_buf_cover_gen == slot_gen
     uint64_t slot_gen = 0;
     uint64_t prim = UINT64_MAX;      // MTLPrimitiveType of the first command seen (UINT64_MAX = none yet)
     ~Icb();
@@ -217,9 +217,9 @@ void tool_used(MlrMTLCommandBuffer* rec) {
 bool buffer_at(uint64_t addr, Slot& s) {
     if (addr == 0) return false;
     std::lock_guard lock(g_buf_range_mtx);
-    const auto it = mtl4::range_holding(g_buf_ranges, addr, UINT64_MAX);
-    if (it == g_buf_ranges.end() || !it->second.vkb || it->second.vkb->buffer == VK_NULL_HANDLE) return false;
-    s = {it->second.vkb->buffer, it->first, it->second.size};
+    const auto f = g_buf_cover.find(addr);
+    if (!f.buffer || f.buffer->vk_buf.buffer == VK_NULL_HANDLE) return false;
+    s = {f.buffer->vk_buf.buffer, f.base, f.size};
     return true;
 }
 
@@ -267,10 +267,10 @@ bool vertex_function_is(const MlrMTLRenderCommandEncoder* enc, const char* name)
 BatchTable table_at(uint64_t addr) {
     if (addr == 0) return {};
     std::lock_guard lock(g_buf_range_mtx);
-    const auto it = mtl4::range_holding(g_buf_ranges, addr, UINT64_MAX);
-    if (it == g_buf_ranges.end() || !it->second.vkb || !it->second.vkb->mapped) return {};
-    const uint64_t at = addr - it->first;
-    return {static_cast<const uint8_t*>(it->second.vkb->mapped) + at, it->second.size - at};
+    const auto f = g_buf_cover.find(addr);
+    if (!f.buffer || !f.buffer->vk_buf.mapped) return {};
+    const uint64_t at = addr - f.base;
+    return {static_cast<const uint8_t*>(f.buffer->vk_buf.mapped) + at, f.size - at};
 }
 
 // Where empty draws may stop the GPU (skip_empty_indirect), a batch is drawn from the tables only after icb_check.vert has
@@ -375,7 +375,7 @@ bool draw_batch(MlrMTLRenderCommandEncoder* enc, Icb* icb, uint64_t range) {
     if (head.max_draws > kMostBatchDraws || (skip_empty_indirect() && !enc->icb_checked)) return false;
     const bool counted = head.counter != 0;
     if (counted ? !g_vk->has_draw_indirect_count() : head.max_draws > 1 && !g_vk->has_multi_draw_indirect()) return false;
-    const uint64_t gen = g_buf_range_gen.load(std::memory_order_acquire);
+    const uint64_t gen = g_buf_cover_gen.load(std::memory_order_acquire);
     if (enc->icb_at_gen != gen) {
         for (BufferAt& at : enc->icb_at) at = {};
         enc->icb_at_gen = gen;
@@ -438,7 +438,7 @@ bool draw_batch(MlrMTLRenderCommandEncoder* enc, Icb* icb, uint64_t range) {
 void index_slots(Icb* icb, Slot (&slots)[2]) {
     auto* h = static_cast<volatile Header*>(icb->buf.mapped);
     std::lock_guard lock(icb->mtx);
-    const uint64_t gen = g_buf_range_gen.load(std::memory_order_acquire);
+    const uint64_t gen = g_buf_cover_gen.load(std::memory_order_acquire);
     if (icb->slot_gen != gen) {
         for (int t = 0; t < 2; ++t) {
             if (!buffer_at(icb->slot_addr[t], icb->slot[t])) {

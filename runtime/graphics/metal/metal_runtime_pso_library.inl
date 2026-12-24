@@ -2236,9 +2236,9 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
 // the compile governor (compile_governor.hpp): all threads work while the CPU is cool, fewer with rests in between as
 // it warms up, one at a time with long rests when hot. Until 2026-12-08: up to 6 unbound threads at full speed from
 // start to end (the CPU reached 105 C on a cold cache). The calling thread only waits: the workers' binding and nice
-// must not stay on it. After skip_startup_compiling() the jobs in work are finished and no others begun.
-template <typename Fn>
-void parallel_for(size_t n, Fn&& fn) {
+// must not stay on it. After skip_startup_compiling(), or once stop() says so, the jobs in work are finished and no others begun.
+template <typename Fn, typename Stop>
+void parallel_for(size_t n, Fn&& fn, Stop&& stop) {
     if (n == 0) return;
     const size_t workers = std::min<size_t>(n, compile_gov::pool_threads());
     std::atomic<size_t> next{0};
@@ -2247,9 +2247,9 @@ void parallel_for(size_t n, Fn&& fn) {
         std::snprintf(name, sizeof(name), "mlr-warm-%zu", w);
         pthread_setname_np(pthread_self(), name);
         darwin::apply_compile_thread_policy(CompileCores::kBulk, name, 5);
-        for (size_t i = next.fetch_add(1); i < n && !g_skip_compiling; i = next.fetch_add(1)) {
+        for (size_t i = next.fetch_add(1); i < n && !g_skip_compiling && !stop(); i = next.fetch_add(1)) {
             compile_gov::Slot slot;
-            if (g_skip_compiling) break;  // asked for while this thread waited for its slot
+            if (g_skip_compiling || stop()) break;  // asked for while this thread waited for its slot
             fn(i);
         }
     };
@@ -2257,6 +2257,10 @@ void parallel_for(size_t n, Fn&& fn) {
     pool.reserve(workers);
     for (size_t w = 0; w < workers; ++w) pool.emplace_back(body, w);
     for (auto& t : pool) t.join();
+}
+template <typename Fn>
+void parallel_for(size_t n, Fn&& fn) {
+    parallel_for(n, std::forward<Fn>(fn), [] { return false; });
 }
 
 // Work the game cannot leave out of a frame while its pipeline is built (draw_waits_because), as far as a recorded state
@@ -2527,6 +2531,8 @@ std::vector<WarmState> build_warm_states(const std::vector<WarmState>& todo, boo
     return left;
 }
 
+#include "metal_runtime_shaders_again.inl"
+
 PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shader_files, StartupBuild how, bool game_follows) {
     PipelineWarmupResult res;
     const std::string dir = g_debug_opts.pso_library_dir;
@@ -2586,6 +2592,7 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
     }
     if (todo.empty()) {
         MLR_LOGI(kTag, "PSO warm-up: all %u recorded pipelines are already in the pipeline cache", res.recorded);
+        translate_recent_shaders(game_follows);
         if (how != StartupBuild::kLeast) particles::prepare(shader_files, game_follows);
         return res;
     }
@@ -2602,6 +2609,7 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
 
     WarmCounts count;
     std::vector<WarmState> left_states = build_warm_states(todo, true, count);
+    translate_recent_shaders(game_follows);
     if (how != StartupBuild::kLeast) particles::prepare(shader_files, game_follows);
     const std::vector<WarmState> later = in_recorded_order(how == StartupBuild::kAll ? build_warm_states(rest, false, count) : rest);
     left_states.insert(left_states.end(), later.begin(), later.end());

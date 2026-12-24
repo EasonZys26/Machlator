@@ -1,6 +1,7 @@
 // When the frames of the runtime's own frame generation (FSR 3.1 / LSFG at present) go to the display: how far apart the
-// presents of one game frame lie, and when each of them may go out. No Vulkan and no clock here, so tests/test_metal_logic
-// runs it on a PC against a model of game, GPU and display; metal_runtime_submit_commit.inl uses it.
+// presents of one game frame lie, and when each of them may go out; and a frame rate limit held at the present (PresentGrid,
+// HeldPresents). No Vulkan and no clock here, so tests/test_metal_logic runs it on a PC against a model of game, GPU and
+// display; metal_runtime_submit_commit.inl uses it.
 #pragma once
 
 #include <algorithm>
@@ -9,6 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
+#include <vector>
+
+#include "../../frameworks/vsync_pacer.hpp"
 
 namespace machlator::gfx::metal {
 
@@ -118,6 +123,65 @@ public:
 
 private:
     int64_t delay_ = 0;
+};
+
+// A frame rate limit held where the pictures go out, not where the next one is asked for: when a picture finished at `ready`
+// may be presented. The limiter's grid (vsync::limit_slot): the next ones make a late picture's delay up, one frame's worth
+// at most.
+class PresentGrid {
+public:
+    int64_t slot(int64_t ready, int64_t period) {  // period 0: not held
+        if (period <= 0) {
+            last_ = 0;
+            return ready;
+        }
+        // The panel's period is an estimate that moves by some ns: not a new limit.
+        if (last_ == 0 || std::llabs(period - period_) * 50 > period || ready - last_ > 4 * period) {
+            period_ = period;
+            return last_ = ready;
+        }
+        last_ = frameworks::vsync::limit_slot(last_, period, ready, period);
+        return std::max(last_, ready);
+    }
+
+private:
+    int64_t last_ = 0, period_ = 0;
+};
+
+// The pictures committed and not presented yet while the limit is held at the present, by the submission that shows them.
+// The game hears that a picture was shown (its drawables' presented handlers) once both the GPU and the present are done with
+// it, whichever comes last: completed() keeps a drawable for shown(), or says that its turn is now. The caller locks.
+class HeldPresents {
+public:
+    void expect(uint64_t seq) { waiting_.push_back({seq, {}}); }
+    size_t waiting() const { return waiting_.size(); }
+    // The GPU finished submission `seq`. True: `drawable` is kept until its picture was presented.
+    bool completed(uint64_t seq, void* drawable) {
+        for (Entry& e : waiting_) {
+            if (e.seq != seq) continue;
+            e.drawables.push_back(drawable);
+            return true;
+        }
+        return false;
+    }
+    // The picture of submission `seq` was presented, or never will be. Returns the drawables kept for it.
+    std::vector<void*> shown(uint64_t seq) {
+        std::vector<void*> kept;
+        for (size_t i = 0; i < waiting_.size(); ++i) {
+            if (waiting_[i].seq != seq) continue;
+            kept = std::move(waiting_[i].drawables);
+            waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(i));
+            break;
+        }
+        return kept;
+    }
+
+private:
+    struct Entry {
+        uint64_t seq;
+        std::vector<void*> drawables;
+    };
+    std::vector<Entry> waiting_;  // two or three at most
 };
 
 }  // namespace machlator::gfx::metal

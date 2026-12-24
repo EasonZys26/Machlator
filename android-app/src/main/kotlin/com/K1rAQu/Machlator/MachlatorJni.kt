@@ -563,6 +563,9 @@ object MachlatorJni {
     /** The hottest CPU sensor in degrees C (every 2 s): background compiles slow down by it. */
     @JvmStatic
     external fun nativeSetCpuTemp(celsius: Float)
+    /** The phone's watts (every 2 s) for the log's "Device state" lines; kind: PowerKind's place in its list. */
+    @JvmStatic
+    external fun nativeNotePower(kind: Int, watts: Float)
 
     // Low latency without frame generation (the next frame starts only as early as the GPU can begin it). Before or
     // while the game runs.

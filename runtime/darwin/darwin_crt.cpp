@@ -13,7 +13,9 @@
 #include <fcntl.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <mutex>
 #include <unordered_set>
@@ -132,6 +134,18 @@ void run_process_end_hook() {
 }
 
 void guest_exit(int code) {
+    // A handler may wait for a thread that never answers: the picture stands still, and the launcher takes the process for
+    // a running game for ever. A Mac's player would force it to quit; here the process ends by itself.
+    static std::atomic<bool> watched{false}, handled{false};
+    if (!watched.exchange(true)) {
+        std::thread([code] {
+            std::this_thread::sleep_for(std::chrono::seconds(20));
+            if (handled.load()) return;  // what follows them (the saves on their way to Steam Cloud) takes its own time
+            MLR_LOGW("MLR_CRT", "exit(%d): its handlers did not come back within 20 s, the process ends without them", code);
+            machlator::flush_log();
+            ::_exit(code);
+        }).detach();
+    }
     // One handler at a time, without the lock: a handler may register another or call exit() itself (the rest then run).
     for (;;) {
         ExitHandler h{};
@@ -143,6 +157,7 @@ void guest_exit(int code) {
         }
         h.func(h.arg);
     }
+    handled.store(true);
     std::fflush(nullptr);
     run_process_end_hook();
     machlator::flush_log();

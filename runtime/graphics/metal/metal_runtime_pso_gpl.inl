@@ -63,6 +63,16 @@ bool g_bg_stopped MLR_GUARDED_BY(g_bg_mtx) = false;
 int64_t g_bg_heat_ns MLR_GUARDED_BY(g_bg_mtx) = 0;  // the last look at `uses`
 bool g_bg_hot_ahead MLR_GUARDED_BY(g_bg_mtx) = false;    // one of kAhead is being built on a hot phone,
 int64_t g_bg_ahead_rest_ns MLR_GUARDED_BY(g_bg_mtx) = 0;  // and the next one not before that time
+uint32_t g_bg_shaders MLR_GUARDED_BY(g_bg_mtx) = 0;       // of kShader, those being built (AheadCrowd)
+AheadCrowd g_bg_crowd MLR_GUARDED_BY(g_bg_mtx);
+// Shaders ahead of their draws: few at once, off the fastest cores. MACHLATOR_SHADERS_STEADY=0: as the kernels, up to 0.5.96.
+bool shaders_steady() {
+    static const bool on = [] {
+        const char* const v = std::getenv("MACHLATOR_SHADERS_STEADY");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
 constexpr int64_t kBgHeatLookNs = 250'000'000;
 // Two threads, and two more for the quick jobs alone once several of them are queued: an effect of Path of Exile 2 brings
 // 22 kernels in one frame, 4.1 s of compiling, and the frame waits for all of them.
@@ -124,9 +134,12 @@ BgNext bg_next_locked(bool quick_only) MLR_REQUIRES(g_bg_mtx) {
     }
     // The same on a hot phone, and never beside pipelines the game has asked for (bg_worker).
     if (auto* const shaders = of(BgRank::kShader); !shaders->empty()) {
-        const bool hot = compile_gov::look() >= kBgHotLevel;
-        const bool rests = hot && (g_bg_hot_ahead || steady_now_ns() < g_bg_ahead_rest_ns);
-        if (!rests) return {shaders, 0, false, hot};
+        const int level = compile_gov::look();
+        const bool hot = level >= kBgHotLevel;
+        const int64_t now = steady_now_ns();
+        const bool rests = hot && (g_bg_hot_ahead || now < g_bg_ahead_rest_ns);
+        const bool crowd = shaders_steady() && g_bg_shaders >= g_bg_crowd.most(level, now);
+        if (!rests && !crowd) return {shaders, 0, false, hot};
         held = true;
     }
     if (quick_only) return {nullptr, 0, held};
@@ -189,8 +202,12 @@ void bg_worker(uint32_t index) {
     pthread_setname_np(pthread_self(), name);
     t_bg_worker = true;
     const auto set_policy = [&name](BgRank rank) {  // all below the game's threads
-        darwin::apply_compile_thread_policy(bg_quick(rank) ? CompileCores::kMiddle : CompileCores::kSlow, name,
-                                            rank == BgRank::kRest ? 19 : 10);
+        // A phone with two classes of cores has no middle one, and kMiddle is then every core, the fastest with them: right
+        // for a kernel a frame may wait for, not for shaders nobody waits for.
+        const CompileCores cores = !bg_quick(rank)                                ? CompileCores::kSlow
+                                   : rank == BgRank::kShader && shaders_steady() ? CompileCores::kBulk
+                                                                                 : CompileCores::kMiddle;
+        darwin::apply_compile_thread_policy(cores, name, rank == BgRank::kRest ? 19 : 10);
     };
     BgRank policy = BgRank::kDispatch;  // the same thread policy as kRecord
     set_policy(policy);
@@ -223,6 +240,7 @@ void bg_worker(uint32_t index) {
             if (!bg_quick(job.rank)) g_bg_slow_job = true;
             hot_one = next.hot;
             if (hot_one) g_bg_hot_ahead = true;
+            if (job.rank == BgRank::kShader) ++g_bg_shaders;
             ++g_bg_running;
             g_bg_running_owners.insert(job.owner);
             bg_publish_sizes_locked();
@@ -255,6 +273,7 @@ void bg_worker(uint32_t index) {
         {
             std::lock_guard lock(g_bg_mtx);
             --g_bg_running;
+            if (job.rank == BgRank::kShader) --g_bg_shaders;
             g_bg_running_owners.erase(g_bg_running_owners.find(job.owner));
             if (hot_one) {
                 g_bg_hot_ahead = false;
@@ -291,7 +310,8 @@ bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::f
         g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses), UseHeat{}, std::move(build), steady_now_ns()});
         // Drawn with a moment ago: until 0.5.88 it counted as not drawn with, behind what the start has left, up to the next look.
         if (BgJob& job = g_bg_queues[r].back(); rank == BgRank::kReplace && job.uses) job.heat.look(job.uses());
-        if (!g_bg_more && bg_quick(rank) && rank != BgRank::kRecord && g_bg_queues[r].size() > kBgThreads &&
+        if (!g_bg_more && bg_quick(rank) && rank != BgRank::kRecord && (rank != BgRank::kShader || !shaders_steady()) &&
+            g_bg_queues[r].size() > kBgThreads &&
             device::usable_cpu_count() >= 6) {
             g_bg_more = true;
             for (uint32_t i = 0; i < kBgMoreThreads; ++i) std::thread(bg_worker, kBgThreads + i).detach();

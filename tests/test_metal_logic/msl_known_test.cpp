@@ -40,7 +40,7 @@ void test_file(const std::string& path) {
     {
         KnownAnswers x;
         check(!x.find(0, key(1), got) && x.add(0, key(1), "a") && x.size() == 0, "one that is not open knows nothing");
-        check(x.open(path) && x.size() == 0, "a new file is made");
+        check(x.open(path, 7) && x.size() == 0, "a new file is made");
         for (uint64_t n = 1; n <= 50; ++n) x.add(0, key(n), answer(n));
         check(x.size() == 50 && has(x, 1) && has(x, 7) && has(x, 50) && !has(x, 51), "what was added is known at once");
         ContentKey other = key(9);
@@ -52,52 +52,58 @@ void test_file(const std::string& path) {
     const off_t whole = size_of(path);
     {
         KnownAnswers x;
-        check(x.open(path) && x.size() == 50 && has(x, 1) && has(x, 7) && has(x, 50) && size_of(path) == whole, "the next run knows them all");
+        check(x.open(path, 7) && x.size() == 50 && has(x, 1) && has(x, 7) && has(x, 50) && size_of(path) == whole, "the next run knows them all");
     }
     // Killed in the middle of a record, at every byte of it.
     bool cut_ok = true;
     for (int cut = 1; cut < 60; cut += 7) {
         {
             KnownAnswers x;
-            x.open(path);
+            x.open(path, 7);
             x.add(0, key(51), std::string(30, 'z'));
         }
         cut_ok = cut_ok && ::truncate(path.c_str(), whole + cut) == 0;
         KnownAnswers x;
-        cut_ok = cut_ok && x.open(path) && x.size() == 50 && size_of(path) == whole;
+        cut_ok = cut_ok && x.open(path, 7) && x.size() == 50 && size_of(path) == whole;
     }
     check(cut_ok, "a record that was cut off is dropped");
     write_at(path, "ab", 0, std::string(77, '\xFF'));
     {
         KnownAnswers x;
-        check(x.open(path) && x.size() == 50 && size_of(path) == whole, "so is what makes no sense");
+        check(x.open(path, 7) && x.size() == 50 && size_of(path) == whole, "so is what makes no sense");
         check(x.add(0, key(51), answer(51)) && has(x, 51), "and the next one takes its place");
     }
     {
         KnownAnswers x;
-        check(x.open(path) && x.size() == 51 && has(x, 51), "where the next run finds it");
+        check(x.open(path, 7) && x.size() == 51 && has(x, 51), "where the next run finds it");
     }
     write_at(path, "r+b", static_cast<long>(whole / 2), "\xEE");
     {
         KnownAnswers x;
-        check(x.open(path) && x.size() > 5 && x.size() < 45 && has(x, 1) && !has(x, 51), "nothing is taken from a damaged record on");
+        check(x.open(path, 7) && x.size() > 5 && x.size() < 45 && has(x, 1) && !has(x, 51), "nothing is taken from a damaged record on");
     }
     write_at(path, "r+b", 8, "\x7f");  // the version
     {
         KnownAnswers x;
-        check(x.open(path) && x.size() == 0 && size_of(path) == 16, "a file of another version is started anew");
+        check(x.open(path, 7) && x.size() == 0 && size_of(path) == 24, "a file of another version is started anew");
+    }
+    {
+        KnownAnswers x;
+        check(x.open(path, 7) && x.add(0, key(3), answer(3)) && x.open(path, 7) && x.size() == 1, "one for another compiler to find");
+        check(x.open(path, 8) && x.size() == 0 && size_of(path) == 24 && !has(x, 3), "which takes nothing of it");
+        check(x.open(path, 7) && x.size() == 0, "nor does the first one, afterwards");
     }
     write_at(path, "wb", 0, "short");
     {
         KnownAnswers x;
-        check(x.open(path) && x.size() == 0 && x.add(0, key(9), answer(9)) && has(x, 9), "so is a foreign one");
-        check(x.open(path) && x.size() == 1, "opening it again reads it again");
+        check(x.open(path, 7) && x.size() == 0 && x.add(0, key(9), answer(9)) && has(x, 9), "so is a foreign one");
+        check(x.open(path, 7) && x.size() == 1, "opening it again reads it again");
     }
-    check(!KnownAnswers().open("/nonexistent/dir/x.idx"), "a path that cannot be made");
+    check(!KnownAnswers().open("/nonexistent/dir/x.idx", 7), "a path that cannot be made");
     {
         ::unlink(path.c_str());
         KnownAnswers x;
-        x.open(path);
+        x.open(path, 7);
         std::vector<std::thread> t;
         for (uint64_t i = 0; i < 6; ++i) {
             t.emplace_back([&x, i] {
@@ -110,7 +116,7 @@ void test_file(const std::string& path) {
         }
         for (auto& th : t) th.join();
         KnownAnswers y;
-        bool all = y.open(path) && y.size() == x.size() && x.size() >= 300;
+        bool all = y.open(path, 7) && y.size() == x.size() && x.size() >= 300;
         for (uint64_t n = 1000; n < 1900; ++n) all = all && has(x, n) == has(y, n);
         check(all, "six threads at once: each answer is written once");
     }

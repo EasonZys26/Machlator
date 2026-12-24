@@ -59,6 +59,8 @@ void enqueue(MlrCAMetalDrawable* d) {
 }
 }  // namespace drawable_present_worker
 
+void present_from_own_thread(bool on) { limit_at_present::g_on.store(on, std::memory_order_relaxed); }
+
 void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx) {
     g_vk = vk_ctx;
     // Before any render pass exists: with barriers between chunks every render pass carries a self-dependency.
@@ -72,6 +74,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         open_pipeline_cache();
         open_function_index();
         open_known_sources();
+        open_recent_functions();
         if (g_perf_diag && g_vk->supports_executable_stats()) load_hot_pipelines();
     }
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");

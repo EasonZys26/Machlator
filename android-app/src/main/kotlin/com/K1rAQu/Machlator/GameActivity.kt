@@ -114,6 +114,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
         /** How long the game may take to save and end when the player quits (quitGame). */
         private const val QUIT_GAME_MS = 6000L
+        private const val KEY_PID = "game_process"
         /** The longest the process stays for an upload to Steam Cloud, and for its end once the player does not wait. */
         private const val UPLOAD_MS = 30 * 60_000L
         private const val STOP_UPLOAD_MS = 60_000L
@@ -490,8 +491,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val saver = pm.isPowerSaveMode
         val charge = if (pct < 0) null else if (pct <= 15 && !plugged) hud.colored("$pct%", Ui.DANGER) else "$pct%"
-        val power = if (hud.shows(HudItem.POWER)) phonePower.look(battery) else null
-        val powerText = power?.let {
+        // Read with the HUD's watts off as well: the log's "Device state" lines carry them.
+        val power = phonePower.look(battery)
+        if (power != null) MachlatorJni.nativeNotePower(power.kind.ordinal, power.watts.toFloat())
+        val powerText = power?.takeIf { hud.shows(HudItem.POWER) }?.let {
             when (it.kind) {
                 PowerKind.CHARGING -> hud.colored(it.text(), Ui.OK)
                 PowerKind.HELPING -> hud.colored(it.text(), Ui.WARN)
@@ -1120,6 +1123,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Made again by Android after the player closed the game from the launcher (GameClosing): nothing to go back to.
+        val was = savedInstanceState?.getInt(KEY_PID) ?: 0
+        if (was != 0 && was != Process.myPid() && GameClosing.closedByPlayer(this, was)) {
+            finish()
+            Process.killProcess(Process.myPid())
+            return
+        }
         front = this
         // This screen comes up on the picture the launcher already shows (the same LoadingView): no animation of its
         // coming up, whoever starts it, or that picture is seen appearing a second time over itself.
@@ -1717,6 +1727,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (physicalPad.onMotion(ev)) return true
         if (keyMouse.onPointer(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_PID, Process.myPid())
+    }
+
+    /** Every way out of the game's screen: the launcher then waits for this process instead of refusing a start. */
+    override fun finish() {
+        GameClosing.mark(this)
+        super.finish()
     }
 
     override fun onDestroy() {

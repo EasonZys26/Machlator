@@ -101,5 +101,18 @@ int main() {
         check(given > 0 && given <= 1200 && a.counts().waiting == 0, "from several threads");
         check(a.counts().used_ahead + a.counts().used_first == 1200, "each is counted once");
     }
+    {
+        using machlator::gfx::metal::AheadCrowd;
+        constexpr int64_t kSecond = 1'000'000'000;
+        AheadCrowd c;
+        check(c.most(0, kSecond) == 2 && c.most(1, 2 * kSecond) == 2, "a cool phone: two at once");
+        check(c.most(2, 3 * kSecond) == 1, "a warm one: one");
+        check(c.most(0, 5 * kSecond) == 1 && c.most(0, 13 * kSecond - 1) == 1, "and one while the phone may still be warm");
+        check(c.most(0, 13 * kSecond) == 2, "two again after ten seconds");
+        // The chip's temperature as in the log: above and below the level by turns, every two seconds.
+        int twos = 0;
+        for (int i = 0; i < 60; ++i) twos += c.most(i % 2 ? 1 : 4, (20 + 2 * i) * kSecond) == 2;
+        check(twos == 0, "a temperature that swings changes nothing");
+    }
     std::printf("ok\n");
 }

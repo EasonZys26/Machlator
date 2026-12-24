@@ -240,11 +240,10 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
         // VkAllocatedBuffer dies with the object now: a DEVICE_LOST report (describe_index_range) would map through it.
         // Under the range lock, and before the copy below, so a lazy mapping made up to here is carried into d.buf.
         std::lock_guard rlock(g_buf_range_mtx);
+        if (g_buf_cover.remove(b->vk_buf.device_address, b)) g_buf_cover_gen.fetch_add(1, std::memory_order_acq_rel);
         auto it = g_buf_ranges.find(b->vk_buf.device_address);
         if (it != g_buf_ranges.end() && it->second.vkb == &b->vk_buf) {
             it->second.vkb = nullptr;
-            it->second.obj = nullptr;
-            g_buf_range_gen.fetch_add(1, std::memory_order_acq_rel);
         }
     }
     DeferredRelease d;
@@ -442,11 +441,11 @@ void unregister_buffer_range(uint64_t base, uint64_t released_frame, uint64_t si
     std::lock_guard lock(g_buf_range_mtx);
     auto it = g_buf_ranges.find(base);
     if (it == g_buf_ranges.end()) return;
-    if (size != 0 && it->second.size != size) return;  // a buffer at offset 0 inside a larger one: not its entry
+    // A buffer at offset 0 inside a larger one, or over the same memory as one that lives: not its entry.
+    if (size != 0 && (it->second.size != size || it->second.vkb)) return;
     FreedRange f{base, it->second.size, std::move(it->second.label), released_frame,
                  g_present_count.load(std::memory_order_relaxed)};
     g_buf_ranges.erase(it);
-    g_buf_range_gen.fetch_add(1, std::memory_order_acq_rel);
     if (g_freed_ranges.size() < kFreedRangeHistory) {
         g_freed_ranges.push_back(std::move(f));
     } else {

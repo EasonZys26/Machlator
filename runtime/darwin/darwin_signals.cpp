@@ -1,4 +1,5 @@
 #include "darwin_abi.hpp"
+#include "signal_registers.hpp"
 
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -305,20 +306,6 @@ struct DarwinSiginfo {
 static_assert(sizeof(DarwinSiginfo) == 104);
 static_assert(offsetof(DarwinSiginfo, d_addr) == 24);
 
-struct DarwinMcontext64 {
-    uint64_t far;  // __es
-    uint32_t esr;
-    uint32_t exception;
-    uint64_t x[29];  // __ss
-    uint64_t fp, lr, sp, pc;
-    uint32_t cpsr, ss_pad;
-    __uint128_t v[32];  // __ns
-    uint32_t fpsr, fpcr;
-};
-static_assert(offsetof(DarwinMcontext64, x) == 16);
-static_assert(offsetof(DarwinMcontext64, v) == 288);
-static_assert(sizeof(DarwinMcontext64) == 816);
-
 struct DarwinUcontext {
     int32_t uc_onstack;
     uint32_t uc_sigmask;
@@ -359,20 +346,6 @@ int linux_fault_code_to_darwin(int lsig, int code) {
         return code >= 1 && code <= 8 ? kIll[code] : code;
     }
     return code;
-}
-
-// The FP/SIMD and ESR records in the Linux signal frame (struct fpsimd_context / esr_context).
-uint8_t* find_frame_record(ucontext_t* uc, uint32_t want_magic, uint32_t min_size) {
-    auto* rec = reinterpret_cast<uint8_t*>(uc->uc_mcontext.__reserved);
-    for (size_t off = 0; off + 8 <= sizeof(uc->uc_mcontext.__reserved);) {
-        uint32_t magic, size;
-        std::memcpy(&magic, rec + off, 4);
-        std::memcpy(&size, rec + off + 4, 4);
-        if (magic == 0 || size == 0) return nullptr;
-        if (magic == want_magic && size >= min_size) return rec + off;
-        off += size;
-    }
-    return nullptr;
 }
 
 std::atomic<uint64_t> g_guest_faults_handled{0};
@@ -453,8 +426,10 @@ void disarm_guest_handler_watch() {
 }
 
 // Entry of every guest signal handler (darwin_sigaction): the handler gets the Darwin signal number and, with
-// SA_SIGINFO, Darwin's siginfo_t and a ucontext_t with the interrupted thread's registers (read-only: what the handler
-// changes there is not written back; only faults in JIT code are resumed from a changed context, guest_fault_dispatch).
+// SA_SIGINFO, Darwin's siginfo_t and a ucontext_t with the interrupted thread's registers. The thread goes on with what the
+// handler left there: .NET's collector stops a thread by a signal, waits in the handler, moves objects and writes their
+// new addresses into these registers. Until 0.5.96 that was dropped, and the thread went on with the old addresses
+// (nxnative's shader translator: another shader failed or came out wrong in every run).
 void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     if (lsig <= 0 || lsig >= 65) return;
     const DarwinSigaction act = g_guest_actions[lsig];
@@ -500,17 +475,7 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
 #if defined(__aarch64__)
     if (auto* uc = static_cast<ucontext_t*>(uctx)) {
         mc.far = reinterpret_cast<uint64_t>(dinfo.d_addr);
-        for (int i = 0; i < 29; ++i) mc.x[i] = uc->uc_mcontext.regs[i];
-        mc.fp = uc->uc_mcontext.regs[29];
-        mc.lr = uc->uc_mcontext.regs[30];
-        mc.sp = uc->uc_mcontext.sp;
-        mc.pc = uc->uc_mcontext.pc;
-        mc.cpsr = static_cast<uint32_t>(uc->uc_mcontext.pstate);
-        if (const uint8_t* fpsimd = find_frame_record(uc, 0x46508001 /* FPSIMD_MAGIC */, 16 + 512)) {
-            std::memcpy(&mc.fpsr, fpsimd + 8, 4);
-            std::memcpy(&mc.fpcr, fpsimd + 12, 4);
-            std::memcpy(mc.v, fpsimd + 16, 512);
-        }
+        registers_to_darwin(uc->uc_mcontext, &mc);
         duc.uc_sigmask = linux_sigset_to_darwin(&uc->uc_sigmask);
         duc.ss_sp = uc->uc_stack.ss_sp;
         duc.ss_size = uc->uc_stack.ss_size;
@@ -520,7 +485,13 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     (void)uctx;
 #endif
     if (watched) arm_guest_handler_watch(lsig, info, uctx);
+    const DarwinMcontext64 before = mc;
     reinterpret_cast<void (*)(int, DarwinSiginfo*, DarwinUcontext*)>(act.handler)(dsig, &dinfo, &duc);
+#if defined(__aarch64__)
+    if (uctx) registers_from_darwin(before, mc, &static_cast<ucontext_t*>(uctx)->uc_mcontext);
+#else
+    (void)before;
+#endif
     if (watched) disarm_guest_handler_watch();
     errno = saved_errno;
 }
@@ -686,25 +657,14 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
 
     DarwinMcontext64 mc{};
     mc.far = reinterpret_cast<uint64_t>(info->si_addr);
-    if (const uint8_t* esr = find_frame_record(uc, 0x45535201 /* ESR_MAGIC */, 16)) {
+    if (const uint8_t* esr = find_frame_record(uc->uc_mcontext, kFrameEsr, 16)) {
         uint64_t v = 0;
         std::memcpy(&v, esr + 8, 8);
         mc.esr = static_cast<uint32_t>(v);
     }
     // EXC_BAD_ACCESS 1, EXC_BAD_INSTRUCTION 2, EXC_ARITHMETIC 3, EXC_BREAKPOINT 6
     mc.exception = lsig == SIGILL ? 2 : lsig == SIGFPE ? 3 : lsig == SIGTRAP ? 6 : 1;
-    for (int i = 0; i < 29; ++i) mc.x[i] = uc->uc_mcontext.regs[i];
-    mc.fp = uc->uc_mcontext.regs[29];
-    mc.lr = uc->uc_mcontext.regs[30];
-    mc.sp = uc->uc_mcontext.sp;
-    mc.pc = uc->uc_mcontext.pc;
-    mc.cpsr = static_cast<uint32_t>(uc->uc_mcontext.pstate);
-    uint8_t* fpsimd = find_frame_record(uc, 0x46508001 /* FPSIMD_MAGIC */, 16 + 512);
-    if (fpsimd) {
-        std::memcpy(&mc.fpsr, fpsimd + 8, 4);
-        std::memcpy(&mc.fpcr, fpsimd + 12, 4);
-        std::memcpy(mc.v, fpsimd + 16, 512);
-    }
+    registers_to_darwin(uc->uc_mcontext, &mc);
     const DarwinMcontext64 before = mc;
 
     DarwinUcontext duc{};
@@ -722,23 +682,9 @@ bool guest_fault_dispatch(int lsig, void* info_raw, void* uctx_raw) {
         reinterpret_cast<void (*)(int, DarwinSiginfo*, DarwinUcontext*)>(act.handler)(dsig, &dinfo, &duc);
     }
 
-    const bool gp_changed = std::memcmp(&before.x, &mc.x, offsetof(DarwinMcontext64, v) - offsetof(DarwinMcontext64, x)) != 0;
-    const bool fp_changed = std::memcmp(&before.v, &mc.v, sizeof(mc.v) + 8) != 0;
-    if (!gp_changed && !fp_changed) {
+    if (!registers_from_darwin(before, mc, &uc->uc_mcontext)) {
         // Not handled: the runtime's crash report follows. A page fault's handler answers by making the page writable.
         return page_fault && try_access_again(fault_pc, reinterpret_cast<uintptr_t>(info->si_addr));
-    }
-    for (int i = 0; i < 29; ++i) uc->uc_mcontext.regs[i] = mc.x[i];
-    uc->uc_mcontext.regs[29] = mc.fp;
-    uc->uc_mcontext.regs[30] = mc.lr;
-    uc->uc_mcontext.sp = mc.sp;
-    uc->uc_mcontext.pc = mc.pc;
-    // Only the condition flags come back; the other PSTATE bits stay the kernel's.
-    uc->uc_mcontext.pstate = (uc->uc_mcontext.pstate & ~0xf0000000ull) | (mc.cpsr & 0xf0000000u);
-    if (fpsimd && fp_changed) {
-        std::memcpy(fpsimd + 8, &mc.fpsr, 4);
-        std::memcpy(fpsimd + 12, &mc.fpcr, 4);
-        std::memcpy(fpsimd + 16, mc.v, 512);
     }
     if (n < 4) {
         MLR_LOGI(kTag, "Fault in JIT code or the guest's VM (signal %d, Darwin %d, code %d, addr %p, pc %#llx) handled by the guest's "

@@ -40,6 +40,7 @@ TESTS = {
     "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
+    "recent_functions": ["tests/test_metal_logic/recent_functions_test.cpp"],
     "pass_overlap": ["tests/test_metal_logic/pass_overlap_test.cpp"],
     "present_fit": ["tests/test_metal_logic/present_fit_test.cpp"],
     "present_pacing": ["tests/test_metal_logic/present_pacing_test.cpp"],
@@ -59,6 +60,8 @@ TESTS = {
     "varying_link": ["tests/test_metal_logic/varying_link_test.cpp"],
     "turnip_patch": ["tests/test_metal_logic/turnip_patch_test.cpp"],
     "gpu_profile": ["tests/test_metal_logic/gpu_profile_test.cpp"],
+    "device_readings": ["tests/test_metal_logic/device_readings_test.cpp"],
+    "buffer_cover": ["tests/test_metal_logic/buffer_cover_test.cpp"],
 }
 # A folder for each checkout: tests of several worktrees may run at the same time.
 OUT = "/tmp/mlr_metal_logic_test_" + hashlib.sha1(str(ROOT).lower().encode()).hexdigest()[:8]

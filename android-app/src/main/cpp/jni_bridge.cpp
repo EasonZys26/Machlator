@@ -25,6 +25,7 @@
 #include "graphics/framegen/lsfg_host.hpp"
 #include "graphics/fsr4lite/fsr4lite_host.hpp"
 #include "graphics/metal/compile_governor.hpp"
+#include "graphics/metal/metal_runtime_device_readings.hpp"
 #include "graphics/metal/metal_api.hpp"
 #include "graphics/metal/metal_runtime_program.hpp"
 #include "graphics/metal/metal_runtime_particles.hpp"
@@ -1229,6 +1230,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetCpuTemp(JNIEnv* /*env*/, jclass 
     machlator::gfx::metal::compile_gov::set_cpu_temp(celsius);
 }
 
+// The phone's watts (GameActivity, every 2 s; kind: PowerKind), for the "Device state" lines of the log.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeNotePower(JNIEnv* /*env*/, jclass /*clazz*/, jint kind, jfloat watts) {
+    machlator::gfx::metal::readings::power().note(kind, watts);
+}
+
 // Arguments of the game's store for the next start (game::set_store_args); before nativeRunGame.
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetStoreArgs(JNIEnv* env, jclass /*clazz*/, jobjectArray args) {
@@ -1344,7 +1351,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetStartupProgress(JNIEnv* env, jcl
     uint32_t done = 0, total = 0;
     machlator::gfx::metal::get_startup_progress(stage, done, total);
     // When the array has room for them, [3]: the compile governor's heat level (0 cool .. 4 hot), [4]: seconds after which
-    // stage 5 ends at the latest, 0 = with the last of them.
+    // the stages 5 and 1 end at the latest, 0 = with the last of them.
     const jint vals[5] = {stage, static_cast<jint>(done), static_cast<jint>(total), machlator::gfx::metal::compile_gov::level(),
                           static_cast<jint>(machlator::gfx::metal::startup_seconds_left())};
     env->SetIntArrayRegion(out, 0, std::min<jsize>(env->GetArrayLength(out), 5), vals);

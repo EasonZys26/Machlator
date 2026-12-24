@@ -384,7 +384,7 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
      * [stage]: what MachlatorJni.nativeGetStartupProgress reports (first 6, the shaders and pipelines the game would
      * stand still for, and 5, particle effects built ahead; then 1 other shaders, 2 other pipelines, 3 loading the game,
      * 4 the game starts, else starting); [done] of [total] for the stages that count; [secs] since start. [most]: seconds
-     * after which stage 5 ends at the latest, 0 = with the last effect. [skip]: what the button of the stages 5, 1 and 2
+     * after which the stages 5 and 1 end at the latest, 0 = with the last effect or shader. [skip]: what the button of the stages 5, 1 and 2
      * does, null = no button (and no game after the compiling).
      */
     fun set(stage: Int, done: Int, total: Int, secs: Long, heat: Int = 0, most: Int = 0, skip: (() -> Unit)? = null) {
@@ -413,14 +413,15 @@ class LoadingView(ctx: Context, game: GameEntry?, store: String = "", art: Boole
             4 -> str(R.string.the_game_is_starting)
             else -> str(R.string.starting)
         }
-        // Of the effects, whichever comes first: the last of them or the end of the time the start gives them.
+        // Whichever comes first: the last of them or the end of the time the start gives them.
+        val limited = (stage == 5 || stage == 1) && most > 0
         val waited = (now - stageSince).toFloat()
-        val share = maxOf(done.toFloat() / total.coerceAtLeast(1), if (stage == 5 && most > 0) waited / (waited + most * 1000f) else 0f)
+        val share = maxOf(done.toFloat() / total.coerceAtLeast(1), if (limited) waited / (waited + most * 1000f) else 0f)
         bar.fraction = if (counted) share else -1f
         val time = duration(secs)
         shareText.text = if (counted) "${(share * 100f).toInt()} %" else ""
         // No "0 s": the first second looks exactly like the launcher's own picture of the start ([starting]).
-        detailText.text = if (stage == 5 && counted) "$done / $total" + timeLeft(done, total, most)
+        detailText.text = if ((stage == 5 || limited) && counted) "$done / $total" + timeLeft(done, total, most)
             else if (counted) "$done / $total · $time" else if (secs > 0) time else ""
         hintText.text = if (ending) str(R.string.the_game_starts_as_soon_as)
         else when (stage) {

@@ -45,28 +45,33 @@ void release(void* o) {
 // --- Buffers by address ------------------------------------------------------------------------------------------------
 // +1; null when no live buffer holds the address. `off`: where in the buffer it lies. `size`: the buffer's, `gen`: the
 // state of the table it was found in.
-MlrMTLBuffer* buffer_at_address(uint64_t addr, uint64_t len, uint64_t& off, uint64_t* size = nullptr, uint64_t* gen = nullptr) {
+MlrMTLBuffer* buffer_at_address(uint64_t addr, uint64_t& off, uint64_t* size = nullptr, uint64_t* gen = nullptr) {
     if (addr == 0) return nullptr;
     std::lock_guard lock(g_buf_range_mtx);
-    const auto it = range_holding(g_buf_ranges, addr, len);
-    if (it == g_buf_ranges.end() || !it->second.obj) return nullptr;
-    auto* b = static_cast<MlrMTLBuffer*>(it->second.obj);
-    if (!objc::try_retain_object(b)) return nullptr;  // its last release has begun
-    off = addr - it->first;
-    if (size) *size = it->second.size;
-    if (gen) *gen = g_buf_range_gen.load(std::memory_order_acquire);  // changes only under the lock
-    return b;
+    for (;;) {
+        const auto f = g_buf_cover.find(addr);
+        if (!f.buffer) return nullptr;
+        if (!objc::try_retain_object(f.buffer)) {  // its last release has begun: what lies under it, if anything
+            if (g_buf_cover.remove(f.base, f.buffer)) g_buf_cover_gen.fetch_add(1, std::memory_order_acq_rel);
+            continue;
+        }
+        off = addr - f.base;
+        if (size) *size = f.size;
+        if (gen) *gen = g_buf_cover_gen.load(std::memory_order_acquire);  // changes only under the lock
+        return f.buffer;
+    }
 }
 void no_buffer_for(const char* what, uint64_t addr, uint64_t len) {
     static std::atomic<uint32_t> s_warn{0};
-    if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
-        MLR_LOGW(kTag, "Metal 4: no buffer holds the %s at 0x%llx (%llu bytes): the command is left out", what,
-                 static_cast<unsigned long long>(addr), static_cast<unsigned long long>(len));
+    const uint32_t n = s_warn.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 8 || (n & (n - 1)) == 0) {
+        MLR_LOGW(kTag, "Metal 4: no buffer holds the %s at 0x%llx (%llu bytes): the command is left out (#%u)", what,
+                 static_cast<unsigned long long>(addr), static_cast<unsigned long long>(len), n);
     }
 }
 struct HeldBuffer : HeldAt<MlrMTLBuffer, &release> {
     HeldBuffer(uint64_t addr, uint64_t len, const char* what)
-        : HeldAt([&](uint64_t& at) { return buffer_at_address(addr, len, at); }) {
+        : HeldAt([&](uint64_t& at) { return buffer_at_address(addr, at); }) {
         if (!buf) no_buffer_for(what, addr, len);
     }
 };
@@ -78,16 +83,16 @@ struct Place {
     uint64_t base = 0, size = 0;
     uint64_t gen = 0;
     bool find(uint64_t addr) {
-        const uint64_t now = g_buf_range_gen.load(std::memory_order_acquire);
+        const uint64_t now = g_buf_cover_gen.load(std::memory_order_acquire);
         if (gen == now && addr >= base && addr - base < size) return buf != VK_NULL_HANDLE;
         *this = {};
         if (addr == 0) return false;
         std::lock_guard lock(g_buf_range_mtx);
-        const auto it = range_holding(g_buf_ranges, addr, 1);
-        if (it == g_buf_ranges.end() || !it->second.vkb) return false;
-        buf = it->second.vkb->buffer;
-        base = it->first;
-        size = it->second.size;
+        const auto f = g_buf_cover.find(addr);
+        if (!f.buffer) return false;
+        buf = f.buffer->vk_buf.buffer;
+        base = f.base;
+        size = f.size;
         gen = now;
         return buf != VK_NULL_HANDLE;
     }
@@ -178,9 +183,9 @@ void draw_indexed(MlrMTLRenderCommandEncoder* enc, uint64_t prim, uint64_t count
     if (!enc || count == 0 || inst == 0) return;
     const uint64_t bytes = std::min(len, index_bytes(count, type));
     auto& ib = enc->m4_indices;
-    if (!ib.holds(addr, bytes, g_buf_range_gen.load(std::memory_order_acquire))) {
+    if (!ib.holds(addr, bytes, g_buf_cover_gen.load(std::memory_order_acquire))) {
         uint64_t off = 0, size = 0, gen = 0;
-        MlrMTLBuffer* const b = buffer_at_address(addr, bytes, off, &size, &gen);
+        MlrMTLBuffer* const b = buffer_at_address(addr, off, &size, &gen);
         if (!b) return no_buffer_for("index buffer", addr, bytes);
         ib.keep(b, addr - off, size, gen, &release);
     }

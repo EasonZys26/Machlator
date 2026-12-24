@@ -1767,6 +1767,70 @@ static void test_arc_program(const std::string& dir) {
     release(path), release(folder), release(comma), release(zero);
 }
 
+// A rumble steered while it plays, the way nxnative does it under ARC: the program holds the list and drops its parameters
+// once they are in it. Nothing of a list may stay behind once the player has read it.
+static void test_steered_rumble() {
+    fw::register_core_haptics(g_resolver);
+    static bool s_sent;
+    fw::set_haptics_sink(+[](int, int, int) { s_sent = true; });
+    const auto retain = [](void* o) { return msg(o, "retain"); };
+    const auto release = [](void* o) { msg<void>(o, "release"); };
+    void* const intensity = str("CHHapticDynamicParameterIDHapticIntensityControl");
+    void* const sharpness = str("CHHapticDynamicParameterIDHapticSharpnessControl");
+    void* const strength = str("CHHapticEventParameterIDHapticIntensity");
+    void* const lasting = str("CHHapticEventTypeHapticContinuous");
+    void* const left = str("GCHapticsLocalityLeftHandle");
+    objc::set_arc_program(true);
+    const auto dynamic = [&](void* id, float v) {
+        return msg(msg(cls("CHHapticDynamicParameter"), "alloc"), "initWithParameterID:value:relativeTime:", id, v, 0.0);
+    };
+    // @[a, b] of two new objects: the list is held, the program's references to the two are given back.
+    const auto literal = [&](std::vector<void*> made) {
+        void* const list = retain(msg(cls("NSArray"), "arrayWithObjects:count:", static_cast<void* const*>(made.data()), uint64_t{made.size()}));
+        for (void* o : made) release(o);
+        return list;
+    };
+    void* const gc = msg(cls("GCDeviceHaptics"), "new");
+    const auto round = [&](int sends) {
+        void* const pool = objc::autorelease_pool_push();
+        void* error = nullptr;
+        void* const engine = msg(gc, "createEngineWithLocality:", left);
+        CHECK(msg<bool>(engine, "startAndReturnError:", &error));
+        void* const eps = literal({msg(msg(cls("CHHapticEventParameter"), "alloc"), "initWithParameterID:value:", strength, 1.0f)});
+        void* const event = msg(msg(cls("CHHapticEvent"), "alloc"), "initWithEventType:parameters:relativeTime:duration:", lasting, eps, 0.0, 100.0);
+        void* const events = literal({event});
+        void* const first = literal({dynamic(intensity, 0.5f), dynamic(sharpness, 0.0f)});
+        void* const pattern = msg(msg(cls("CHHapticPattern"), "alloc"), "initWithEvents:parameters:error:", events, first, &error);
+        CHECK(pattern != nullptr);
+        for (void* o : {eps, events, first}) release(o);
+        void* const player = msg(engine, "createAdvancedPlayerWithPattern:error:", pattern, &error);
+        release(pattern);
+        CHECK(player != nullptr && msg<bool>(player, "startAtTime:error:", 0.0, &error));
+        for (int i = 0; i < sends; ++i) {
+            void* const list = literal({dynamic(intensity, 0.25f), dynamic(sharpness, 0.1f)});
+            CHECK(msg<bool>(player, "sendParameters:atTime:error:", list, 0.0, &error));
+            // Still the program's: a second player may be given the same list.
+            CHECK(msg<uint64_t>(list, "count") == 2);
+            CHECK(msg<float>(msg(list, "objectAtIndex:", uint64_t{0}), "value") == 0.25f);
+            CHECK(msg<bool>(player, "sendParameters:atTime:error:", list, 0.0, &error));
+            release(list);
+        }
+        msg<bool>(player, "stopAtTime:error:", 0.0, &error);
+        objc::autorelease_pool_pop(pool);
+    };
+    round(1);
+    round(1);
+    const int64_t few = live_objects();
+    round(1);
+    const int64_t each = live_objects() - few;  // what a player and its engine leave, whatever is sent to them
+    round(1000);
+    const int64_t left_over = live_objects() - few - 2 * each;
+    CHECK(left_over == 0);
+    std::printf("a steered rumble: %lld objects left after 1000 lists\n", static_cast<long long>(left_over));
+    objc::set_arc_program(false);
+    fw::set_haptics_sink(nullptr);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1804,6 +1868,7 @@ int main(int argc, char** argv) {
     test_wait_for_events();
     test_secure_transport();
     test_arc_program(std::string(argv[1]) + "/..");
+    test_steered_rumble();
     g_log.clear();
     test_forms();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

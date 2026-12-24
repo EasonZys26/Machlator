@@ -4,6 +4,9 @@
 #ifndef MLR_TRANSLATOR_ID
 #define MLR_TRANSLATOR_ID 0ULL
 #endif
+#ifndef MLR_MSL_TRANSLATOR_ID  // the part that compiles Metal source
+#define MLR_MSL_TRANSLATOR_ID 0ULL
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1163,7 +1166,7 @@ namespace {
 // shaders). Only the first of them has the words in its file. The others' ends after the reason, which is the name of that
 // file then (kWordsElsewhere).
 constexpr uint32_t kDiskCacheMagic = 0x4353324Du;  // "M2SC"
-constexpr uint32_t kFallbackStub = 1u, kWordsElsewhere = 2u;  // DiskCacheHeader::flags
+constexpr uint32_t kFallbackStub = 1u, kWordsElsewhere = 2u, kFromSource = 4u;  // DiskCacheHeader::flags
 
 struct DiskCacheHeader {
     uint32_t magic;
@@ -1171,7 +1174,7 @@ struct DiskCacheHeader {
     uint64_t key_check;
     uint64_t spirv_hash;
     uint32_t bitcode_size;
-    uint32_t flags;  // kFallbackStub, kWordsElsewhere
+    uint32_t flags;  // kFallbackStub, kWordsElsewhere, kFromSource (a function made from Metal source)
     uint32_t reason_len;
     uint32_t spirv_words;
 };
@@ -1383,6 +1386,11 @@ bool disk_cache_load(const std::string& path, const MetallibFunction& fn, const 
     return true;
 }
 
+bool made_from_source(const MetallibFunction& fn) {
+    MetallibFunction inner;
+    return msl::is_msl_function(fn) || (split_specialized_function(fn, nullptr, &inner) && msl::is_msl_function(inner));
+}
+
 // Writes the entry of `fn`, or, when another function's entry holds the same words, one that names that. info.cache_path
 // is then the file the words are in.
 bool disk_cache_store(const std::string& path, const MetallibFunction& fn, const FunctionKeys& keys,
@@ -1395,7 +1403,7 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn, const
     h.key_check = keys.check;
     h.spirv_hash = words_hash(spirv);
     h.bitcode_size = static_cast<uint32_t>(fn.bitcode.size());
-    h.flags = info.fallback ? kFallbackStub : 0u;
+    h.flags = (info.fallback ? kFallbackStub : 0u) | (made_from_source(fn) ? kFromSource : 0u);
     h.spirv_words = static_cast<uint32_t>(spirv.size());
     std::string text = info.reason, with_words = path;
     uint64_t words_key = key;
@@ -1450,7 +1458,70 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn, const
     return true;
 }
 
+// The translator number a cache folder was written with, "" = none.
+std::string read_id(const std::filesystem::path& file) {
+    std::string have;
+    if (FILE* f = std::fopen(file.string().c_str(), "r")) {
+        char buf[64] = {};
+        if (std::fgets(buf, sizeof(buf), f)) have.assign(buf, std::strcspn(buf, "\r\n"));
+        std::fclose(f);
+    }
+    return have;
+}
+void write_id(const std::filesystem::path& file, const char* id) {
+    if (FILE* f = std::fopen(file.string().c_str(), "w")) {
+        std::fputs(id, f);
+        std::fputc('\n', f);
+        std::fclose(f);
+    }
+}
+
+// What the runs before learned of the game's sources (metal_runtime_msl_known.hpp). The file has the number of the compiler
+// for Metal source in it, and is started anew by itself when that is another one.
+constexpr const char* kKnownSourcesFile = "msl_sources.idx";
+
+// Only the compiler for Metal source has changed: what was made from source goes, and every file that may name such a shader
+// (all that are not known here to have none). A cache without a shader from source and without a known source has nothing of
+// that compiler's, and stays as it is.
+void drop_what_came_from_source(const std::filesystem::path& dir, const char* id) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> from_source, others;
+    size_t kept = 0;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        const std::string n = ent.path().filename().string();
+        if (ent.path().extension() == ".spv") {
+            DiskCacheHeader h{};
+            FILE* f = std::fopen(ent.path().string().c_str(), "rb");
+            const bool whole = f && std::fread(&h, sizeof(h), 1, f) == 1 && h.magic == kDiskCacheMagic;
+            if (f) std::fclose(f);
+            if (whole && (h.flags & kFromSource) == 0) ++kept;
+            else from_source.push_back(ent.path());
+        } else if (n != "translator.id" && n != "translator_msl.id" && n != kKnownSourcesFile && n != kGpuFaultFile + 1 &&
+                   n != "constexpr_samplers.txt" && n != "pretranslated.txt" &&
+                   !(ent.path().extension() == ".bin" && (n.rfind("vk_pipeline_cache", 0) == 0 || n == "vulkan_pipelines.bin"))) {
+            others.push_back(ent.path());
+        }
+    }
+    std::error_code sz_ec;
+    const std::uintmax_t known = fs::file_size(dir / kKnownSourcesFile, sz_ec);
+    size_t removed = 0;
+    if (!from_source.empty() || (!sz_ec && known > 64)) {
+        // The shaders last: a sweep that was cut short finds one of them at the next start, and begins again.
+        for (const auto* list : {&others, &from_source}) {
+            for (const fs::path& p : *list) {
+                std::error_code rm_ec;
+                if (fs::remove_all(p, rm_ec) != static_cast<std::uintmax_t>(-1)) ++removed;
+            }
+        }
+    }
+    MLR_LOGI(kTag, "Shader cache: the compiler for Metal source is another one now (%s): %zu shaders made from source, %zu "
+             "files removed in all, %zu shaders of compiled libraries kept", id, from_source.size(), removed, kept);
+}
+
 }  // namespace
+
+uint64_t msl_translator_id() { return MLR_MSL_TRANSLATOR_ID; }
 
 std::string shader_variant_suffix() { return disk_cache_variant_suffix(); }
 // MLR_MESH_BEGIN
@@ -1548,15 +1619,11 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
     // VkPipelineCache files stay (see below). Until 0.1.78 only a kShaderCacheVersion bump did that, and a forgotten bump left stale,
     // sometimes invalid modules behind (Palworld 0.1.72, Stray's flicker until "clear cache").
     {
-        const fs::path id_file = root / cur_name / "translator.id";
-        char want[32];
+        const fs::path id_file = root / cur_name / "translator.id", msl_id_file = root / cur_name / "translator_msl.id";
+        char want[32], want_msl[32];
         std::snprintf(want, sizeof(want), "%016llx", static_cast<unsigned long long>(MLR_TRANSLATOR_ID));
-        std::string have;
-        if (FILE* f = std::fopen(id_file.string().c_str(), "r")) {
-            char buf[64] = {};
-            if (std::fgets(buf, sizeof(buf), f)) have.assign(buf, std::strcspn(buf, "\r\n"));
-            std::fclose(f);
-        }
+        std::snprintf(want_msl, sizeof(want_msl), "%016llx", static_cast<unsigned long long>(MLR_MSL_TRANSLATOR_ID));
+        const std::string have = read_id(id_file);
         if (have != want) {
             size_t removed = 0, kept_caches = 0;
             const std::string keep = std::string(kGpuFaultFile).substr(1);
@@ -1571,7 +1638,7 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
             // ~150 MiB, which leaves room for the new entries).
             constexpr std::uintmax_t kKeepPipelineCacheBytes = 256ull << 20;
             for (const auto& ent : fs::directory_iterator(root / cur_name, ec)) {
-                if (ent.path().filename() == keep) continue;
+                if (ent.path().filename() == keep || ent.path().filename() == kKnownSourcesFile) continue;
                 if (ent.path().extension() == ".bin" &&
                     ent.path().filename().string().rfind("vk_pipeline_cache", 0) == 0) {
                     std::error_code sz_ec;
@@ -1584,16 +1651,17 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
                 std::error_code rm_ec;
                 if (fs::remove_all(ent.path(), rm_ec) != static_cast<std::uintmax_t>(-1)) ++removed;
             }
-            if (FILE* f = std::fopen(id_file.string().c_str(), "w")) {
-                std::fputs(want, f);
-                std::fputc('\n', f);
-                std::fclose(f);
-            }
+            write_id(msl_id_file, want_msl);
+            write_id(id_file, want);
             MLR_LOGI(kTag, "Shader cache: translator %s (cache was %s): %zu cached entries removed, modules are "
                      "translated anew; %zu driver pipeline cache file(s) kept (unchanged shaders keep their compiled "
                      "pipelines)", want, have.empty() ? "unmarked" : have.c_str(), removed, kept_caches);
         } else {
             MLR_LOGI(kTag, "Shader cache: translator %s, cache matches", want);
+            if (read_id(msl_id_file) != want_msl) {
+                drop_what_came_from_source(root / cur_name, want_msl);
+                write_id(msl_id_file, want_msl);
+            }
         }
     }
     size_t existing = 0;

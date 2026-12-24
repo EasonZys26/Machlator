@@ -514,6 +514,15 @@ long long read_sysfs_ll(const char* path) {
     std::fclose(f);
     return v;
 }
+// Every number of a one-line file; empty when the device does not let an app read it.
+std::vector<uint64_t> read_sysfs_numbers(const char* path) {
+    FILE* f = std::fopen(path, "r");
+    if (!f) return {};
+    char line[1024] = "";
+    const bool got = std::fgets(line, sizeof(line), f) != nullptr;
+    std::fclose(f);
+    return got ? machlator::gfx::metal::readings::numbers(line) : std::vector<uint64_t>{};
+}
 void log_device_thermal_state() {
     using AcquireFn = void* (*)();
     using StatusFn = int (*)(void*);
@@ -533,6 +542,7 @@ void log_device_thermal_state() {
     auto mhz = [](long long hz) { return hz > 0 ? (hz > 100000 ? hz / 1000000 : hz) : -1; };  // Hz or MHz files
     long long cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/gpuclk");
     if (cur <= 0) cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");
+    if (cur <= 0) cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/clock_mhz");  // some phones refuse the two above only
     long long cap = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/devfreq/max_freq");
     if (cap <= 0) cap = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
     char clk[64] = "n/a", capb[64] = "n/a";
@@ -542,8 +552,18 @@ void log_device_thermal_state() {
     const float headroom = vk::perf_hint::thermal_headroom();
     char hb[24] = "n/a";
     if (!std::isnan(headroom)) std::snprintf(hb, sizeof(hb), "%.2f", headroom);
-    MLR_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)",
-             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb);
+    // The phone's watts, and the mean clock the GPU worked at: headroom and the clock of one moment do not tell a scene that
+    // costs more from a clock that was lowered.
+    const std::string watts = machlator::gfx::metal::readings::power().take();
+    static machlator::gfx::metal::readings::ClockWindow s_clock;
+    char mean[48] = "";
+    if (const double m = s_clock.look(read_sysfs_numbers("/sys/class/kgsl/kgsl-3d0/gpu_clock_stats"),
+                                      read_sysfs_numbers("/sys/class/kgsl/kgsl-3d0/freq_table_mhz"));
+        m > 0.0) {
+        std::snprintf(mean, sizeof(mean), ", mean while busy %.0f MHz", m);
+    }
+    MLR_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)%s%s%s",
+             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb, mean, watts.empty() ? "" : " | ", watts.c_str());
     // ARM Mali: load over the window since the previous line, from the GPU's own counters (vk/mali_counters.hpp).
     static vk::mali::Totals s_prev{};
     if (vk::mali::Totals t; vk::mali::totals(t)) {
@@ -783,10 +803,12 @@ struct BufRange {
     // The MTLBuffer's Vulkan buffer (live while the range is registered): a Private buffer without a mapping is mapped
     // on demand (VkContext::map_lazily) when a DEVICE_LOST report reads its indices.
     vk::VkAllocatedBuffer* vkb = nullptr;
-    void* obj = nullptr;  // the MlrMTLBuffer itself, as long as vkb (metal_runtime_mtl4.inl: Metal 4 names buffers by address)
 };
 std::map<uint64_t, BufRange> g_buf_ranges;  // base -> range
-std::atomic<uint64_t> g_buf_range_gen{1};   // grows with every change of the map
+// The live MTLBuffers by address, for commands that name them so (metal_runtime_mtl4.inl, metal_runtime_icb.inl); what a
+// caller keeps of an answer holds until g_buf_cover_gen grows. Both change under g_buf_range_mtx.
+BufferCover<MlrMTLBuffer> g_buf_cover;
+std::atomic<uint64_t> g_buf_cover_gen{1};
 // Ring of the most recently destroyed buffers (guarded by g_buf_range_mtx), for use-after-free diagnosis.
 struct FreedRange {
     uint64_t base = 0, size = 0;
@@ -797,7 +819,7 @@ constexpr size_t kFreedRangeHistory = 8192;
 std::vector<FreedRange> g_freed_ranges;
 size_t g_freed_ranges_next = 0;
 void register_buffer_range(uint64_t base, uint64_t size, std::string label, const void* mapped = nullptr,
-                           vk::VkAllocatedBuffer* vkb = nullptr, void* obj = nullptr) {
+                           vk::VkAllocatedBuffer* vkb = nullptr, MlrMTLBuffer* obj = nullptr) {
     if (!base || !size) return;
     // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
     // buffer).
@@ -822,11 +844,11 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
         }
     }
     std::lock_guard lock(g_buf_range_mtx);
+    g_buf_cover.add(base, size, obj);
     // A buffer placed at offset 0 of a placement heap starts where the buffer over the whole heap does: the larger one
     // keeps the entry (lookups by address then name the whole-heap buffer for both).
     if (auto it = g_buf_ranges.find(base); it != g_buf_ranges.end() && it->second.size > size) return;
-    g_buf_ranges[base] = {size, std::move(label), mapped, vkb, obj};
-    g_buf_range_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_buf_ranges[base] = {size, std::move(label), mapped, vkb};
 }
 // "args=(x,y,z) in <buffer>": the threadgroup counts at a dispatchIndirect argument address, read through the
 // buffer's host mapping (what the GPU reads, once the writing work has finished).

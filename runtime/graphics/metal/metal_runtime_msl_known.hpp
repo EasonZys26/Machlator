@@ -6,7 +6,8 @@
 // A library made from source is compiled in whole, for the errors Metal reports there, and the SPIR-V of its functions is in
 // the disk cache from the second start on: the compile was then for nothing, at every start, for every source of the game (a
 // 90 KB source of SPIRV-Cross with eleven vertex functions: 100 ms on a PC). The same source gives the same answer until the
-// compiler changes, and then the shader cache's folder, where this file is, is emptied.
+// compiler changes: its number (tools/translator_id.py msl) is in the file's head, and with another one the file is started
+// anew.
 //
 // Only sources that compiled are here: one that did not is compiled again and reports its error again. Records are only ever
 // appended; one that was cut off (the process was killed) is dropped with what follows it. No Vulkan here, so
@@ -35,7 +36,7 @@ namespace machlator::gfx::metal::msl {
 class KnownAnswers {
 public:
     // Raise when an answer is written another way or content_key() changes.
-    static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kVersion = 2;
     static constexpr uint32_t kLibrary = 0;         // a source with its defines -> encode_functions()
     static constexpr uint32_t kArgumentBuffer = 1;  // + [[buffer(n)]]: a function as it was made -> encode_param()
 
@@ -44,8 +45,8 @@ public:
     KnownAnswers& operator=(const KnownAnswers&) = delete;
     ~KnownAnswers() { close(); }
 
-    // Reads the file, making it when there is none or it is of another version.
-    bool open(const std::string& path) {
+    // Reads the file, making it when there is none or it is of another version or of another compiler.
+    bool open(const std::string& path, uint64_t compiler) {
         std::lock_guard lock(mtx_);
         close();
         fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -62,7 +63,8 @@ public:
             if (n <= 0) break;
             got += static_cast<size_t>(n);
         }
-        const Head mine;
+        Head mine;
+        mine.compiler = compiler;
         if (got >= sizeof(Head) && std::memcmp(all.data(), &mine, sizeof(Head)) == 0) {
             end_ = sizeof(Head);
             while (got - end_ >= sizeof(Entry) + sizeof(uint64_t)) {
@@ -124,8 +126,9 @@ private:
         char magic[8] = {'M', 'L', 'R', 'M', 'S', 'L', 'K', 'N'};
         uint32_t version = kVersion;
         uint32_t zero = 0;
+        uint64_t compiler = 0;
     };
-    static_assert(sizeof(Head) == 16);
+    static_assert(sizeof(Head) == 24);
     struct Entry {
         uint32_t bytes, kind;
         uint64_t a, b, size;

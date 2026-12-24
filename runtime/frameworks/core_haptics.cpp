@@ -567,6 +567,7 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
             const uint64_t n = msg<uint64_t>(params, "count");
             for (uint64_t i = 0; i < n; ++i) add_event_param(e->ev, msg(params, "objectAtIndex:", i));
         }
+        drop_literal_refs(params);  // read, nothing of it is kept
         return e;
     };
     M(cls_event, "initWithEventType:parameters:relativeTime:", +[](EventObj* e, SEL, void* ty, void* ps, double t) -> void* {
@@ -599,6 +600,8 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
                 }
             }
         }
+        drop_literal_refs(events);
+        drop_literal_refs(params);
         set_error(error, nullptr);
         return new_pattern_obj(self, std::move(data));
     };
@@ -659,6 +662,10 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
                 (*p->state)->live_from = resolve_time(t) + dp->time;
             }
         }
+        // A program that steers a running player writes the list as a literal, @[intensity, sharpness], some eight hundred
+        // times a second: up to 0.5.96 each of them stayed for good, with its two parameters (Hogwarts Legacy, log of
+        // 2026-12-24: 95 thousand lists after ten minutes).
+        drop_literal_refs(params);
         set_error(error, nullptr);
         return p != nullptr;
     });

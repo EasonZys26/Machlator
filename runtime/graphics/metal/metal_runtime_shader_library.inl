@@ -553,11 +553,13 @@ std::atomic<uint64_t> g_msl_known_libraries{0}, g_msl_check_ns{0};
 msl::KnownAnswers g_known_sources;  // metal_runtime_msl_known.hpp
 msl::EntryHabit g_entry_habit;      // metal_runtime_msl_entries.hpp
 std::atomic<uint64_t> g_msl_put_off{0};
+RecentFunctions g_recent_functions;  // metal_runtime_recent_functions.hpp; opened by open_recent_functions
 
-// At the start, beside the function index: the folder is emptied when the compiler changes.
+// At the start, beside the function index. The file is started anew when the compiler for Metal source changes, and stays when
+// only the translation to SPIR-V does.
 void open_known_sources() {
     const std::string path = (std::filesystem::path(g_debug_opts.pipeline_cache_path).parent_path() / "msl_sources.idx").string();
-    if (!g_known_sources.open(path)) {
+    if (!g_known_sources.open(path, msl_translator_id())) {
         MLR_LOGW(kTag, "Shader sources: %s cannot be opened (%s): each is compiled again at every start", path.c_str(),
                  std::strerror(errno));
     } else if (const size_t n = g_known_sources.size()) {
@@ -674,24 +676,7 @@ std::string msl_error_line(const std::string& source, const std::string& err, si
     return out;
 }
 
-// MTLDataType of an MSL scalar / vector type name ("float3" -> MTLDataTypeFloat3 5); 0 for any other type.
-uint8_t mtl_data_type_of_msl(const std::string& type_name) {
-    std::string t = type_name;
-    if (t.rfind("packed_", 0) == 0) t.erase(0, 7);
-    uint32_t width = 1;
-    if (!t.empty() && t.back() >= '2' && t.back() <= '4') {
-        width = static_cast<uint32_t>(t.back() - '0');
-        t.pop_back();
-    }
-    static const std::pair<const char*, uint8_t> kBase[] = {
-        {"float", 3}, {"half", 16}, {"int", 29}, {"uint", 33}, {"short", 37},
-        {"ushort", 41}, {"char", 45}, {"uchar", 49}, {"bool", 53},
-    };
-    for (const auto& [name, first] : kBase) {
-        if (t == name) return static_cast<uint8_t>(first + width - 1);
-    }
-    return 0;
-}
+#include "metal_runtime_msl_check.inl"
 
 // Notes the functions of a library made from source, for note_function_taken.
 void note_source_entries(MlrMTLLibrary* lib) {
@@ -704,8 +689,8 @@ void note_function_taken(MlrMTLLibrary* lib, const MetallibFunction& f) {
 }
 
 // A library made from MSL source: its entry points are compiled once here (an error gives nil and an NSError, as
-// Metal does) except those the game hardly ever takes (g_entry_habit), and the library keeps one packed function per entry point (msl::make_msl_function), compiled to SPIR-V
-// by newFunctionWithName: through the shader disk cache. A source an earlier run compiled is not compiled here again
+// Metal does; check_source), and the library keeps one packed function per entry point (msl::make_msl_function), compiled to
+// SPIR-V by newFunctionWithName: through the shader disk cache. A source an earlier run compiled is not compiled here again
 // (g_known_sources), and what the compile gave serves the function when it is made soon (msl::keep_checked_function).
 MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** error) {
     const std::string source(src);
@@ -731,65 +716,12 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         }
     }
     const int64_t t0 = steady_now_ns();
-    std::vector<msl::MslEntryPoint> entries;
-    std::string err;
-    std::string failed_entry;
-    bool ok = msl::list_msl_entry_points(source, opts, entries, err);
-    // A source without any text is a valid one to Metal: a library with no functions (Unity compiles "" for a shader
-    // variant without code; Valheim, log 20261210_212527).
-    const bool blank = source.find_first_not_of(" \t\r\n") == std::string::npos;
-    if (ok && entries.empty() && !blank) {
-        ok = false;
-        err = "1:1: the source has no vertex / fragment / kernel function";
-    }
-    for (const msl::MslEntryPoint& e : entries) {
-        if (!ok || msl::kMeshModulesLowered || (e.stage != ShaderStage::Mesh && e.stage != ShaderStage::Object)) continue;
-        ok = false;
-        failed_entry = e.name;
-        err = "1:1: mesh and object functions made from source are not translated";
-    }
-    std::vector<std::vector<StageInAttr>> stage_in_attrs(entries.size());
-    std::vector<MetallibFunction> functions(entries.size());
-    std::vector<bool> compile_now(entries.size(), true);
-    // A post-tessellation function's compile gives its stage_in_attrs, which the game may ask for before the function.
-    if (ok && entries.size() > 1 && !shader_audit_enabled() && source.find("patch_control_point") == std::string::npos) {
-        std::vector<std::string> names;
-        for (const msl::MslEntryPoint& e : entries) names.push_back(e.name);
-        compile_now = g_entry_habit.now(names);
-    }
-    for (size_t i = 0; ok && i < entries.size(); ++i) {
-        if (!compile_now[i]) {
-            msl::make_msl_function(source, opts, entries[i], functions[i]);
-            g_msl_put_off.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
-        air::AirModule mod;
-        MetallibFunction tmp;
-        std::vector<msl::FunctionConstantName> constants_read;
-        if (!msl::compile_msl_to_air(source, entries[i].name, opts, mod, tmp, err, &constants_read)) {
-            ok = false;
-            failed_entry = entries[i].name;
-        }
-        // A post-tessellation vertex function: its control-point fields with their MSL types, in the struct's order.
-        for (const auto& ci : mod.patch_cp_inputs) {
-            StageInAttr a;
-            a.location = static_cast<uint8_t>(std::min<uint32_t>(ci.location, 255));
-            a.data_type = mtl_data_type_of_msl(ci.type_name);
-            a.role = 1;
-            if (a.data_type == 0) {
-                MLR_LOGW(kTag, "newLibraryWithSource: control-point field attribute(%u) of %s has type '%s', which has no "
-                         "MTLDataType here: stageInputAttributes reports it as none", ci.location,
-                         entries[i].name.c_str(), ci.type_name.c_str());
-            }
-            stage_in_attrs[i].push_back(a);
-        }
-        if (ok) {
-            msl::make_msl_function(source, opts, entries[i], functions[i]);
-            msl::keep_checked_function(functions[i], std::move(mod), std::move(constants_read));
-        }
-    }
+    CheckedSource checked;
+    msl::on_compile_stack([&] { checked = check_source(source, opts); });
+    const std::string &err = checked.err, &failed_entry = checked.failed_entry;
+    const std::vector<msl::MslEntryPoint>& entries = checked.entries;
     g_msl_check_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
-    if (!ok) {
+    if (!checked.ok) {
         const uint64_t n = g_msl_errors.fetch_add(1, std::memory_order_relaxed) + 1;
         // Besides the first 32 and powers of two: every error message not seen before (without its "line:col: "),
         // up to 256 of them, so that a construct one kind of shader trips on is not hidden behind the common one.
@@ -833,14 +765,12 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         }
         return lib;
     }
-    std::vector<msl::KnownFunction> known;
+    keep_known_library(key, checked);
     for (size_t i = 0; i < entries.size(); ++i) {
-        known.push_back({entries[i], stage_in_attrs[i]});
-        functions[i].stage_in_attrs = std::move(stage_in_attrs[i]);
-        lib->parsed.functions.push_back(std::move(functions[i]));
+        checked.functions[i].stage_in_attrs = std::move(checked.stage_in_attrs[i]);
+        lib->parsed.functions.push_back(std::move(checked.functions[i]));
     }
     note_source_entries(lib);
-    keep_known_source(msl::KnownAnswers::kLibrary, key, msl::encode_functions(known));
     g_msl_functions.fetch_add(entries.size(), std::memory_order_relaxed);
     const uint64_t n = g_msl_libraries.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4) {

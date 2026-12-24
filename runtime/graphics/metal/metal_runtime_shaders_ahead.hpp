@@ -143,4 +143,23 @@ private:
     uint64_t count_ = 0, told_ = 0, used_ahead_ = 0, used_first_ = 0;
 };
 
+// How many shaders are compiled ahead at once: two while the phone is cool, one from a warm one on and for a while after.
+//
+// They were built by every free thread until the hottest place of the chip was hot, then one at a time with rests, until it
+// had cooled down two seconds later, and then by all again: four cores at 3.3 - 3.7 GHz, the two fastest among them, and the
+// chip between 81 and 107 C for two minutes (Hogwarts Legacy, log 20261224_010618). All of it was 108 s of work in 110 s,
+// which one core does without a stop, at a clock that takes a fraction of the energy; and no picture waits for it.
+class AheadCrowd {
+public:
+    static constexpr int kWarmLevel = 2;                   // compile_gov's level
+    static constexpr int64_t kStayNs = 10'000'000'000;     // the chip cools down faster than the phone does
+    uint32_t most(int level, int64_t now) {
+        if (level >= kWarmLevel) warm_until_ = now + kStayNs;
+        return now < warm_until_ ? 1 : 2;
+    }
+
+private:
+    int64_t warm_until_ = 0;
+};
+
 }  // namespace machlator::gfx::metal

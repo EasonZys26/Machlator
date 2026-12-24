@@ -245,6 +245,51 @@ int main() {
         std::printf("%s after a gap it is measured again\n", gap ? "ok  " : "FAIL");
         if (!gap) ++g_failed;
     }
+    const auto say = [](bool ok, const char* what) {
+        std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+        if (!ok) ++g_failed;
+    };
+    {
+        // A frame rate limit held at the present, for a program that starts a frame when it hears that the picture two before
+        // it was shown: 12 ms of recording, then 26 to 32 ms of GPU work, one frame after the other.
+        PresentGrid g;
+        constexpr int64_t kPeriod = 33'333'333;
+        int64_t last = kMs * 1000, before = last, ready = last, worst = 0, first = 0;
+        bool early = false;
+        for (int i = 0; i < 300; ++i) {
+            const int64_t gpu = (26 + (i * 3) % 7) * kMs;
+            ready = std::max(ready, before + 12 * kMs) + gpu;
+            const int64_t at = g.slot(ready, kPeriod + (i % 3) * 40);  // the panel's period is an estimate
+            early = early || at < ready;
+            if (i > 20) worst = std::max<int64_t>(worst, std::llabs(at - last - kPeriod));
+            if (i == 20) first = at;
+            before = last;
+            last = at;
+        }
+        std::printf("     the most a picture was off: %.2f ms\n", static_cast<double>(worst) / 1e6);
+        say(!early, "never before the picture is finished");
+        say(worst < kMs / 10, "even pictures out of uneven frames");
+        say(std::llabs(last - first - 279 * kPeriod) < kMs, "at the limit's rate");
+        // One late picture: the next ones make it up, and two never go out at once.
+        const int64_t late = g.slot(last + kPeriod + 20 * kMs, kPeriod);
+        const int64_t next = g.slot(late + kMs, kPeriod);
+        say(late == last + kPeriod + 20 * kMs, "a late picture waits for nothing");
+        say(next > late + 5 * kMs && next <= last + 2 * kPeriod + kMs, "and the next one is back on the grid");
+        say(g.slot(next + kPeriod * 9, kPeriod) == next + kPeriod * 9, "a pause begins a new grid");
+        say(g.slot(77, 0) == 77, "no limit, no wait");
+    }
+    {
+        HeldPresents h;
+        int a = 0, b = 0;
+        say(!h.completed(1, &a), "a picture nobody holds is told at once");
+        h.expect(2);
+        h.expect(3);
+        say(h.waiting() == 2 && h.completed(2, &a) && h.completed(2, &b), "finished before it was presented: kept");
+        const std::vector<void*> kept = h.shown(2);
+        say(kept == std::vector<void*>{&a, &b} && h.waiting() == 1, "and told when it is");
+        say(h.shown(3).empty() && !h.completed(3, &a) && h.waiting() == 0, "presented first: told when the GPU is done");
+        say(h.shown(9).empty(), "an unknown one");
+    }
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
     return g_failed ? 1 : 0;
 }

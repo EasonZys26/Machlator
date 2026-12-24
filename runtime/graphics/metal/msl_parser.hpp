@@ -13,12 +13,13 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "msl_lexer.hpp"
+#include "msl_nodes.hpp"
 
 namespace machlator::gfx::metal::msl {
 
@@ -36,7 +37,7 @@ struct TypeRef {
 };
 
 struct Expr;
-using ExprP = std::unique_ptr<Expr>;
+using ExprP = Ref<Expr>;  // of the Arena of its Program, or of the Compiler that made it
 
 struct Attr {
     SrcLoc loc;
@@ -65,17 +66,24 @@ struct Expr {
         Pack,       // kids[0]... : a function parameter pack (an Ident) expanded in an argument list
     };
     Kind kind = IntLit;
-    SrcLoc loc;
-    std::string name;  // identifier / member / operator
-    uint64_t int_value = 0;
     bool is_unsigned = false;
     bool is_long = false;
-    double float_value = 0;
     char float_suffix = 0;
-    TypeRef cast_type;
-    std::vector<ExprP> kids;
-    std::string designator;  // element of an InitList written `.member = value`
+    SrcLoc loc;
+    Name name;  // identifier / member / operator
+    uint64_t int_value = 0;
+    double float_value = 0;
+    Refs<Expr> kids;
+    Name designator;  // element of an InitList written `.member = value`
+    const TypeRef* type = nullptr;  // null: none was written (cast_type() answers an empty one)
+
+    explicit Expr(Arena& a) : kids(a) {}
+    const TypeRef& cast_type() const {
+        static const TypeRef kNone;
+        return type ? *type : kNone;
+    }
 };
+static_assert(std::is_trivially_destructible_v<Expr>);
 
 struct Declarator {
     SrcLoc loc;
@@ -89,7 +97,7 @@ struct Declarator {
 };
 
 struct Stmt;
-using StmtP = std::unique_ptr<Stmt>;
+using StmtP = Ref<Stmt>;
 
 struct Stmt {
     enum Kind : uint8_t { Block, Decl, ExprS, If, While, DoWhile, For, Switch, Case, Default, Break, Continue, Return,
@@ -173,6 +181,8 @@ struct TextureWrapperDecl {
 inline constexpr unsigned kMaxNesting = 2000;
 
 struct Program {
+    Arena arena;  // of all nodes
+    Names names;
     std::vector<StructDecl> structs;
     std::vector<TextureWrapperDecl> wrappers;
     std::vector<StmtP> globals;  // Decl statements at file scope
@@ -180,9 +190,9 @@ struct Program {
 };
 
 // Parses the token stream; false with "line:col: message" in `err`.
-bool parse_program(const std::vector<Token>& toks, Program& out, std::string& err);
+bool parse_program(std::vector<Token> toks, Program& out, std::string& err);
 
 // The built-in scalar / vector / texture / sampler type names the parser treats as types.
-bool is_builtin_type_name(const std::string& n);
+bool is_builtin_type_name(std::string_view n);
 
 }  // namespace machlator::gfx::metal::msl

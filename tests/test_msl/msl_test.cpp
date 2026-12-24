@@ -122,7 +122,8 @@ TEST(MslPreprocess, ConditionsClangAccepts) {
 TEST(MslLexer, BinaryHexFloatAndSeparators) {
     std::vector<Token> t;
     std::string err;
-    ASSERT_TRUE(tokenize(pp("0b101 0x1.8p-2f 1'000 0x1p4"), t, err)) << err;
+    const std::string text = pp("0b101 0x1.8p-2f 1'000 0x1p4");  // the tokens point into it
+    ASSERT_TRUE(tokenize(text, t, err)) << err;
     EXPECT_EQ(t[0].int_value, 5u);
     EXPECT_DOUBLE_EQ(t[1].float_value, 0.375);
     EXPECT_EQ(t[2].int_value, 1000u);
@@ -134,7 +135,8 @@ TEST(MslLexer, BinaryHexFloatAndSeparators) {
 TEST(MslLexer, Literals) {
     std::vector<Token> t;
     std::string err;
-    ASSERT_TRUE(tokenize("0x80000000 12u 1.5h 2.0f 3e2 a[b[c]]", t, err)) << err;
+    const std::string text = "0x80000000 12u 1.5h 2.0f 3e2 a[b[c]]";
+    ASSERT_TRUE(tokenize(text, t, err)) << err;
     EXPECT_TRUE(t[0].is_unsigned);
     EXPECT_EQ(t[0].int_value, 0x80000000u);
     EXPECT_TRUE(t[1].is_unsigned);
@@ -145,16 +147,18 @@ TEST(MslLexer, Literals) {
 TEST(MslLexer, BadCharacterReportsPosition) {
     std::vector<Token> t;
     std::string err;
-    EXPECT_FALSE(tokenize("int a;\n  @", t, err));
+    const std::string text = "int a;\n  @";
+    EXPECT_FALSE(tokenize(text, t, err));
     EXPECT_EQ(err.rfind("2:3:", 0), 0u) << err;
 }
 
 TEST(MslParser, SyntaxErrorReportsPosition) {
     std::vector<Token> t;
     std::string err;
-    ASSERT_TRUE(tokenize("fragment float4 f() { return float4(1; }", t, err));
+    const std::string text = "fragment float4 f() { return float4(1; }";
+    ASSERT_TRUE(tokenize(text, t, err));
     Program p;
-    EXPECT_FALSE(parse_program(t, p, err));
+    EXPECT_FALSE(parse_program(std::move(t), p, err));
     EXPECT_EQ(err.rfind("1:", 0), 0u) << err;
 }
 
@@ -1392,6 +1396,25 @@ fragment float4 f(float4 p [[ position ]], device uint* hist [[ buffer(0) ]],
             f.write(reinterpret_cast<const char*>(spv.data()), static_cast<std::streamsize>(spv.size() * 4));
         }
     }
+}
+
+// SPIRV-Cross's form of a size query of a multisampled texture (nxnative, Elden Ring).
+TEST(MslTextures, SizesOfMultisampledTextures) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Set { texture2d_ms<float> a [[ id(0) ]]; texture2d_ms_array<float> b [[ id(1) ]]; };
+kernel void k(constant Set& s [[ buffer(0) ]], device int* out [[ buffer(1) ]], texture2d_ms<uint> c [[ texture(0) ]])
+{
+    out[0] = int2(s.a.get_width(), s.a.get_height()).x;
+    out[1] = int3(s.b.get_width(), s.b.get_height(), s.b.get_array_size()).z;
+    out[2] = int(s.a.get_num_samples() + c.get_height());
+    out[3] = int(s.a.read(uint2(1u, 2u), 0u).x);
+}
+)";
+    EXPECT_EQ(spirv("ms_sizes", src), "");
+    air::AirModule m;
+    const std::string head = std::string(kPrelude) + "kernel void k(device uint* b [[ buffer(0) ]], texture2d_ms<float> t [[ texture(0) ]]) { ";
+    EXPECT_NE(compile_air(head + "b[0] = t.get_width(1u); }\n", m).find("takes no arguments"), std::string::npos);
+    EXPECT_NE(compile_air(head + "b[0] = t.get_array_size(); }\n", m).find("not supported"), std::string::npos);
 }
 
 TEST(MslUnity6, VrrDecoderIsTheIdentity) {

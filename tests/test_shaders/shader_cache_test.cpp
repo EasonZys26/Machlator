@@ -166,6 +166,54 @@ int main(int argc, char** argv) {
     };
     save("pair_vs.spv", vs.words);  // for spirv-val
     save("pair_fs.spv", ps.words);
+
+    // Another run, whose app has another compiler for Metal source, or another translator: the numbers beside the cache.
+    const fs::path at(dir);
+    const auto put = [&](const char* file, const std::string& text) { std::ofstream(at / file, std::ios::binary) << text; };
+    const auto there = [&](const char* file) { return fs::exists(at / file); };
+    const auto count = [&] {
+        size_t n = 0;
+        for (const auto& e : fs::directory_iterator(at)) n += e.path().extension() == ".spv";
+        return n;
+    };
+    const auto fill = [&] {
+        for (MetallibFunction& one_of : f) make(one_of);
+        // The entry of a compiled library's function: the same without the mark that it was made from source.
+        fs::copy_file(entry(3), at / "fs_00000000000000aa.spv", fs::copy_options::overwrite_existing);
+        std::fstream io(at / "fs_00000000000000aa.spv", std::ios::in | std::ios::out | std::ios::binary);
+        io.seekg(28);
+        const int flags = io.get();
+        io.seekp(28);
+        io.put(static_cast<char>(flags & ~4));
+        put("msl_sources.idx", std::string(100, 'k'));
+        put("functions.aa.k6.idx", "x");
+        put("vk_pipeline_cache.aa.bin", "x");
+        put("vk_pipeline_cache.aa.warmed.v2.txt", "x");
+        put("pretranslated.txt", "x");
+        return (flags & 4) != 0;
+    };
+    check(fill() && count() >= 5, "an entry says that its function was made from source");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() >= 5 && there("functions.aa.k6.idx") && there("vk_pipeline_cache.aa.warmed.v2.txt"), "the same app: all stays");
+    put("translator_msl.id", "0123456789abcdef\n");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() == 1 && there("fs_00000000000000aa.spv") && there("vk_pipeline_cache.aa.bin") && there("pretranslated.txt"),
+          "another compiler for Metal source: what compiled libraries gave stays");
+    check(!there("functions.aa.k6.idx") && !there("vk_pipeline_cache.aa.warmed.v2.txt"), "no list names what is gone");
+    fill();
+    init_shader_disk_cache(argv[1], "test");
+    check(count() >= 5, "which happens once");
+    put("translator.id", "0123456789abcdef\n");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() == 0 && !there("functions.aa.k6.idx") && !there("pretranslated.txt") && there("vk_pipeline_cache.aa.bin") &&
+              there("msl_sources.idx"), "another translator: every shader goes, what is known of the sources stays");
+    for (const auto& e : fs::directory_iterator(at)) {
+        if (e.path().extension() == ".idx") fs::remove(e.path());
+    }
+    put("fs_00000000000000aa.spv", "");
+    put("translator_msl.id", "0123456789abcdef\n");
+    init_shader_disk_cache(argv[1], "test");
+    check(count() == 0, "an entry that cannot be read goes with them");
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
     return g_failed ? 1 : 0;
 }

@@ -1,5 +1,6 @@
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
+#include "freed_memory.hpp"
 #include "map_packer.hpp"
 
 #include <fcntl.h>
@@ -822,7 +823,7 @@ extern "C" void darwin_log_memory_owners() {
         if (std::sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &a, &b, perms, &name_at) == 3 && name_at > 0) {
             const char* name = line + name_at;
             if (std::strstr(name, kGuestVmaName)) cur = kGuest;
-            else if (std::strstr(name, "[anon:scudo") || std::strstr(name, "[anon:libc_malloc") || std::strstr(name, "[heap]")) cur = kHeap;
+            else if (std::strstr(name, "[anon:scudo") || std::strstr(name, "[anon:libc_malloc") || std::strstr(name, "[heap]") || std::strstr(name, "mlr_zone")) cur = kHeap;
             else if (std::strstr(name, "kgsl")) cur = kGpu;
             else if (std::strstr(name, cold::kFileName)) cur = kCold;
             else if (name[0] == '/') cur = (std::strncmp(name, "/storage/", 9) == 0 || std::strncmp(name, "/sdcard/", 8) == 0 ||
@@ -863,6 +864,12 @@ extern "C" void darwin_log_memory_owners() {
              swap[kGpu] >> 10,
              rss[kGameFiles] >> 10, rss[kOtherAnon] >> 10, swap[kOtherAnon] >> 10, rss[kOtherFiles] >> 10,
              lazy[kGuest] >> 10, lazy_other >> 10, madv[0] ? madv : "none so far");
+    if (const machlator::darwin::ZoneBlocks z = machlator::darwin::zone_blocks_stats(); z.peak_blocks) {
+        MLR_LOGI(kTag, "Large blocks of the game's malloc zones (MACHLATOR_ZONE_BLOCKS=0 turns this off): %llu with %llu MiB in one "
+                 "mapping, at most %llu with %llu MiB, %llu had no room", static_cast<unsigned long long>(z.blocks),
+                 static_cast<unsigned long long>(z.bytes >> 20), static_cast<unsigned long long>(z.peak_blocks),
+                 static_cast<unsigned long long>(z.peak_bytes >> 20), static_cast<unsigned long long>(z.refused));
+    }
     char text[320];
     std::snprintf(text, sizeof(text), "Mappings of the process: %zu (Linux allows 65530, then every new one fails): the game's "
                   "own %zu, GPU memory %zu, malloc heap %zu, other anonymous %zu, files %zu", all_maps, maps[kGuest],

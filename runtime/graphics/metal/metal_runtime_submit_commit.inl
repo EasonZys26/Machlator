@@ -69,6 +69,7 @@ struct PendingPresent {
     // present_after_commit or by the present thread after the hold.
     PresentGate gate;
     bool skip_in_flight_wait = false;  // drawable present worker: do not wait for the frame before (in_flight)
+    int64_t limit_ns = 0;  // the frame rate limit is held at this present (limit_at_present::expect): shown() has to follow
 };
 void present_after_commit(const PendingPresent& pp);
 
@@ -663,6 +664,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         pp.wait_sem = cb->render_done_sem;
         pp.submit_seq = cb->submit_seq;
         pp.skip_in_flight_wait = cb->skip_in_flight_wait;
+        pp.limit_ns = limit_at_present::expect(cb->submit_seq);  // before enqueue_completion below
         {
             // The command buffer still keeps its events alive here (CbSyncInfo::keep, until it completed); the gate
             // takes its own references, because the values may come after the completion.
@@ -974,14 +976,14 @@ void note(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t at, int64_t 
     MLR_LOGI(kTag, "Present %.1fs: %llu presents after the GPU finished, without a semaphore | wait for the GPU (from commit) avg %.1f "
              "max %.1f ms (%llu over %.0f ms, presented with the semaphore) | present call avg %.2f max %.1f ms | "
              "commit to present avg %.1f max %.1f ms | the game waited for the frame before avg %.1f max %.1f ms | "
-             "interval min %.1f max %.1f ms, under %.0f ms %llu of %llu%s%s",
+             "interval min %.1f max %.1f ms, under %.0f ms %llu of %llu%s%s%s",
              static_cast<double>(at - g_win_start_ns) / 1e9, static_cast<unsigned long long>(g_presents),
              g_gpu_sum_ms / n, g_gpu_max_ms, static_cast<unsigned long long>(g_gpu_timeouts),
              static_cast<double>(game_fg_pacing::kGpuWaitMaxNs) / 1e6, g_call_sum_ms / n, g_call_max_ms,
              g_lat_sum_ms / n, g_lat_max_ms, g_waits ? g_wait_sum_ms / static_cast<double>(g_waits) : 0.0,
              g_wait_max_ms, g_iv_min_ms, g_iv_max_ms, static_cast<double>(kCloseNs) / 1e6,
              static_cast<unsigned long long>(g_close), static_cast<unsigned long long>(g_intervals),
-             present_gate::take_stats().c_str(), low_latency::take_stats().c_str());
+             present_gate::take_stats().c_str(), low_latency::take_stats().c_str(), limit_at_present::take_stats().c_str());
     g_win_start_ns = at;
     g_intervals = g_close = 0;
     g_iv_min_ms = g_iv_max_ms = 0.0;
@@ -1127,6 +1129,7 @@ struct Item {
     int64_t step_ns = 0;    // paced: the time between the presents of the game frame
     uint64_t frame = 0;     // the game's frame generation: the game frame (game_fg::current_frame) of the pair
     PresentGate gate;       // plain: event values to wait for after the GPU (present_gate::hold releases the events)
+    int64_t limit_ns = 0;   // plain: the frame rate limit is held here, to this period (limit_at_present); 0 = not
 };
 // Checked by -Wthread-safety (core/thread_annotations.hpp): every access below must hold g_mtx. The predicates of
 // the condition-variable waits run with it held, which a lambda cannot declare.
@@ -1140,6 +1143,8 @@ void present_paced(const Item& it);
 void thread_main() {
     pthread_setname_np(pthread_self(), "mlr-fg-pacer");
     machlator::darwin::apply_runtime_thread_policy("present");  // docs/runtime-audit.md D4
+    limit_at_present::t_present_thread = true;
+    PresentGrid grid;
     UniqueLock lk(g_mtx);
     for (;;) {
         g_cv.wait(lk.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return !g_items.empty(); });
@@ -1150,9 +1155,14 @@ void thread_main() {
             const bool gpu_ok = game_fg_pacing::wait_gpu(it.submit_seq, game_fg_pacing::kGpuWaitMaxNs);
             const int64_t gpu_done = mono_now_ns();
             present_gate::hold(it.gate);  // the game's own pacing (FSR 3 frame generation): see PresentGate
+            const int64_t ready = mono_now_ns();
+            const int64_t slot = grid.slot(ready, it.limit_ns);
+            if (slot > ready) std::this_thread::sleep_for(std::chrono::nanoseconds(slot - ready));
+            if (it.limit_ns) limit_at_present::note_slot(slot - ready);
             const int64_t at = mono_now_ns();
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
             plain_present_stats::note(it.commit_ns, gpu_done - it.commit_ns, !gpu_ok, at, mono_now_ns() - at);
+            if (it.limit_ns) limit_at_present::shown(it.submit_seq, at);
         } else {
             // The generated frame (between the previous and the current real frame) comes first and the real one after
             // it; both go out in that order. (0.1.162-0.1.234 the extrapolation mode reordered the pair here and showed
@@ -1246,6 +1256,7 @@ void present_after_commit(const PendingPresent& pp) {
         // The game's own frame generation: in order through the pacer, which shows it once the GPU finished it and
         // half the game's time step after the previous present (game_fg_pacing).
         fg_pacer::Item it{pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, commit_ns};
+        if (pp.limit_ns) limit_at_present::shown(pp.submit_seq, commit_ns);  // frame generation began after nextDrawable
         // The game's MetalFX frame interpolation goes through the same present loop and event waits; game_fg_pacing
         // already spaces these presents (verified 0.1.168), so the gate is not held on top of it.
         if (pp.gate.n) {
@@ -1278,6 +1289,7 @@ void present_after_commit(const PendingPresent& pp) {
         fg_pacer::Item it{pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, commit_ns};
         it.plain = true;
         it.gate = pp.gate;  // the pacer thread holds the present for it and releases the events
+        it.limit_ns = pp.limit_ns;
         fg_pacer::enqueue(it);
         ok = true;  // the result comes later, on the pacer thread
         if (pp.own_fg) own_pace::game_frame(commit_ns, 2);  // no frame wanted this time: the period goes on
@@ -1295,6 +1307,7 @@ void present_after_commit(const PendingPresent& pp) {
             }
         }
     } else {
+        if (pp.limit_ns) limit_at_present::shown(pp.submit_seq, commit_ns);  // frame generation began after nextDrawable
         present_gate::release(pp.gate);  // our own frame generation (FSR 3.1 / LSFG) presents on its own schedule
         // The generated frames and the real one are spread over the game's frame, from the moment the GPU finished them
         // (own_pace, metal_runtime_present_pacing.hpp). A game frame whose generated frame found no swapchain image goes the same

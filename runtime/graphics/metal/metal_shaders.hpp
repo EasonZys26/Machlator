@@ -681,6 +681,9 @@ constexpr uint32_t kGpuFaultStrikes = 2;
 // this run: "system" or the custom driver's library name) are translated as stubs; entries recorded on another driver
 // stay in the file and do not apply.
 std::string init_shader_disk_cache(const std::string& root_dir, const std::string& driver_tag = "system");
+// The number of the compiler for Metal source (tools/translator_id.py msl): with another one, nothing made from source is
+// taken from the cache any more.
+uint64_t msl_translator_id();
 void get_shader_disk_cache_stats(uint64_t& hits, uint64_t& stores);
 // Of the stores: functions that translated to the words of another one (note_cached_words).
 uint64_t shader_stores_of_known_words();

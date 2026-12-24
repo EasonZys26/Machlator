@@ -447,6 +447,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
         g_shader_translate_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
         if (known) {
             known->bg3_kind = bg3_kind;
+            g_recent_functions.made(key, static_cast<uint32_t>(f.stage));
             return known;
         }
     }
@@ -495,6 +496,10 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     if (!fn_obj->rt_kernel) {
         drop_fn_sources(fn_obj);
         remember_function(fn_obj, tinfo);
+        // One that has an entry in the cache, and whose file the next start will find.
+        if (!tinfo.cache_path.empty() && fn_obj->meta.bitcode.empty()) {
+            g_recent_functions.made(fn_obj->lib_key, static_cast<uint32_t>(f.stage));
+        }
     }
     return fn_obj;
 }

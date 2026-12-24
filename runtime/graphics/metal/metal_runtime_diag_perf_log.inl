@@ -101,6 +101,7 @@ void purge_malloc_heap(const char* why, long avail_mib) {
         };
         const long before = anon_kb();
         const int64_t t0 = vk::VkContext::now_ns();
+        darwin::zone_blocks_trim();
 #ifdef __ANDROID__
         int rc = all ? mallopt(kPurgeAll, 0) : 0;
         const bool did_all = rc == 1;

@@ -244,7 +244,21 @@ bool take(VkImage image3d, vk::VkAllocatedImage& shadow, std::vector<VkImageView
     return true;
 }
 
+// A test switch (launcher Debug, Runtime switches; off by default): such a pass draws into the 3D image itself, no shadow
+// image and no copies. What Frostpunk 2 showed was seen before undefined operands stopped being NaN on Turnip (0.3.88), so
+// the driver may never have been at fault.
+bool direct() {
+    static const bool s_on = [] {
+        const char* v = std::getenv("MACHLATOR_VOLUMES_DIRECT");
+        const bool on = v && std::strcmp(v, "1") == 0;
+        if (on) MLR_LOGW(kTag, "Passes into 3D textures draw into them directly, no shadow image (MACHLATOR_VOLUMES_DIRECT=1)");
+        return on;
+    }();
+    return s_on;
+}
+
 bool eligible(const MlrMTLTexture* tex, uint64_t level) {
+    if (direct()) return false;
     if (!tex || !tex->rt_slices_3d || tex->vk_img.depth <= 1) return false;
     if (static_cast<uint64_t>(tex->view_base_mip) + level != 0) return false;  // level 0 only (UE's LUT and volumes)
     const VkImageUsageFlags need = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -280,9 +294,8 @@ VkImageView view_for(VkImage shadow, VkFormat fmt, uint32_t plane, uint32_t n) {
     return v;
 }
 
-// One image barrier over every layer / slice of level 0 (outside a render pass).
-void barrier(VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags src_stage,
-             VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+// An image barrier over every layer / slice of level 0.
+VkImageMemoryBarrier barrier(VkImage img, VkImageLayout from, VkImageLayout to, VkAccessFlags src_access, VkAccessFlags dst_access) {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.srcAccessMask = src_access;
     b.dstAccessMask = dst_access;
@@ -292,11 +305,13 @@ void barrier(VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkImageLayout
     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = img;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
-    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+    return b;
 }
 
+using Target = MlrMTLRenderCommandEncoder::Shadow3d;
+
 // The copy region between shadow layers [plane, plane + n) and 3D slices [plane, plane + n) of level 0.
-VkImageCopy region(const MlrMTLRenderCommandEncoder::Shadow3d& s, bool to_3d) {
+VkImageCopy region(const Target& s, bool to_3d) {
     VkImageCopy r{};
     const VkImageSubresourceLayers arr{VK_IMAGE_ASPECT_COLOR_BIT, 0, s.plane, s.n};
     const VkImageSubresourceLayers vol{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -310,39 +325,76 @@ VkImageCopy region(const MlrMTLRenderCommandEncoder::Shadow3d& s, bool to_3d) {
 
 constexpr VkAccessFlags kAnyAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 
-// Before the pass (outside it): the 3D slices the pass loads, into the shadow layers, which end in
-// COLOR_ATTACHMENT_OPTIMAL. The 3D image is in its home layout before and after.
-void load(VkCommandBuffer cmd, const MlrMTLRenderCommandEncoder::Shadow3d& s) {
-    const VkImageLayout home = tex_home_layout(s.tex);
-    barrier(cmd, s.tex->vk_img.image, home, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            kAnyAccess, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    barrier(cmd, s.shadow, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kAnyAccess, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    const VkImageCopy r = region(s, false);
-    vkCmdCopyImage(cmd, s.tex->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.shadow,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
-    barrier(cmd, s.tex->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, home, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kAnyAccess);
-    barrier(cmd, s.shadow, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+// Runs `f(first, count)` over the targets of a pass: all of them at once, so that they share two barriers (Unreal lights
+// smoke by drawing each lamp into two volumes; with barriers of its own for each volume, up to 0.5.96, the second copy
+// waited for the first one on either side of every such pass). One by one when two of them are slices of the same
+// texture: its layout can change only once in a barrier.
+template <typename F>
+void together(const Target* s, uint32_t n, F&& f) {
+    bool same = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t j = i + 1; j < n; ++j) same |= s[i].tex->vk_img.image == s[j].tex->vk_img.image;
+    }
+    if (!same) {
+        if (n) f(s, n);
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) f(s + i, 1u);
 }
 
-// After the pass (its final layout left the shadow in TRANSFER_SRC_OPTIMAL, its end dependency made the colour writes
+// Before the pass (outside it): the 3D slices the pass loads, into the shadow layers, which end in
+// COLOR_ATTACHMENT_OPTIMAL. The 3D images are in their home layout before and after.
+void load(VkCommandBuffer cmd, const Target* targets, uint32_t count) {
+    together(targets, count, [cmd](const Target* s, uint32_t n) {
+        VkImageMemoryBarrier before[2 * kMaxColorAttachments], after[2 * kMaxColorAttachments];
+        for (uint32_t i = 0; i < n; ++i) {
+            const VkImageLayout home = tex_home_layout(s[i].tex);
+            const VkImage vol = s[i].tex->vk_img.image;
+            before[2 * i] = barrier(vol, home, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kAnyAccess, VK_ACCESS_TRANSFER_READ_BIT);
+            before[2 * i + 1] = barrier(s[i].shadow, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kAnyAccess,
+                                        VK_ACCESS_TRANSFER_WRITE_BIT);
+            after[2 * i] = barrier(vol, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, home, 0, kAnyAccess);
+            after[2 * i + 1] = barrier(s[i].shadow, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                       VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                             2 * n, before);
+        for (uint32_t i = 0; i < n; ++i) {
+            const VkImageCopy r = region(s[i], false);
+            vkCmdCopyImage(cmd, s[i].tex->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s[i].shadow,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                             2 * n, after);
+    });
+}
+
+// After the pass (its final layout left the shadows in TRANSFER_SRC_OPTIMAL, its end dependency made the colour writes
 // visible to transfers): the shadow layers into the 3D slices, which return to the home layout for the game's reads.
-void store(VkCommandBuffer cmd, const MlrMTLRenderCommandEncoder::Shadow3d& s) {
-    const VkImageLayout home = tex_home_layout(s.tex);
-    barrier(cmd, s.tex->vk_img.image, home, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            kAnyAccess, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    const VkImageCopy r = region(s, true);
-    vkCmdCopyImage(cmd, s.shadow, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.tex->vk_img.image,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
-    barrier(cmd, s.tex->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, home, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, kAnyAccess);
+void store(VkCommandBuffer cmd, const Target* targets, uint32_t count) {
+    together(targets, count, [cmd](const Target* s, uint32_t n) {
+        VkImageMemoryBarrier before[kMaxColorAttachments], after[kMaxColorAttachments];
+        for (uint32_t i = 0; i < n; ++i) {
+            const VkImageLayout home = tex_home_layout(s[i].tex);
+            const VkImage vol = s[i].tex->vk_img.image;
+            before[i] = barrier(vol, home, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kAnyAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
+            after[i] = barrier(vol, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, home, VK_ACCESS_TRANSFER_WRITE_BIT, kAnyAccess);
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, n,
+                             before);
+        for (uint32_t i = 0; i < n; ++i) {
+            const VkImageCopy r = region(s[i], true);
+            vkCmdCopyImage(cmd, s[i].shadow, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s[i].tex->vk_img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        }
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, n,
+                             after);
+    });
     static std::atomic<uint32_t> s_logged{0};
-    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+    for (uint32_t i = 0; i < count && s_logged.fetch_add(1, std::memory_order_relaxed) < 8; ++i) {
         MLR_LOGI(kTag, "3D render target id=0x%llx: slices %u..%u copied from the shadow image after the pass",
-                 static_cast<unsigned long long>(s.tex->gpu_id), s.plane, s.plane + s.n - 1);
+                 static_cast<unsigned long long>(targets[i].tex->gpu_id), targets[i].plane, targets[i].plane + targets[i].n - 1);
     }
 }
 }  // namespace shadow3d
@@ -925,6 +977,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     enc->shadow3d_n = 0;
     enc->resolve_n = 0;
     bool shadowed[kMaxColorAttachments]{};
+    MlrMTLRenderCommandEncoder::Shadow3d loads[kMaxColorAttachments];
+    uint32_t loads_n = 0;
     for (uint32_t i = 0; i < kMaxColorAttachments && !parallel; ++i) {
         if (!catts[i] || sig.color[i] == VK_FORMAT_UNDEFINED || cviews[i] == VK_NULL_HANDLE) continue;
         MlrMTLTexture* tex = catts[i]->texture;
@@ -942,11 +996,12 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         s.n = n;
         s.w = tex->vk_img.width;
         s.h = tex->vk_img.height;
-        if (catts[i]->load_action == 1) shadow3d::load(cb->cmd, s);
+        if (catts[i]->load_action == 1) loads[loads_n++] = s;
         cviews[i] = v;
         shadowed[i] = true;
         enc->shadow3d[enc->shadow3d_n++] = s;
     }
+    shadow3d::load(cb->cmd, loads, loads_n);
 
     // Fixed capacity (R10, 2026-11-30: these were four heap allocations per pass begin): n_color colours + depth/stencil.
     PassAttList<VkAttachmentDescription> ads;
@@ -1848,9 +1903,10 @@ void bind_vertex_buffers_locked(MlrMTLRenderCommandEncoder* enc) MLR_REQUIRES_SH
         if (vb == VK_NULL_HANDLE) {
             if (b.binding != kZeroVertexBinding) {
                 static std::atomic<uint32_t> s_warn{0};
-                if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    MLR_LOGW(kTag, "Draw with vertex descriptor: no vertex buffer at index %u (vs=%s), binding zeros",
-                             b.binding, fn_name_or(enc->active_pso->vertex_fn, "?"));
+                const uint32_t n = s_warn.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8 || (n & (n - 1)) == 0) {
+                    MLR_LOGW(kTag, "Draw with vertex descriptor: no vertex buffer at index %u (vs=%s), binding zeros (#%u)",
+                             b.binding, fn_name_or(enc->active_pso->vertex_fn, "?"), n);
                 }
             }
             vb = g_null_buf.buffer;

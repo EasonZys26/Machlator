@@ -124,6 +124,11 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     // A console's game has no pipelines to make ahead: the program makes them out of the state of the draws it meets, some on
     // threads of its own, and the thread that turns the frame into Metal waits for those.
     out.pipelines_for_draws = true;
+    // Its present thread asks for the drawable when the frame is recorded, and the game's next frame waits until the picture
+    // before is reported shown.
+    const char* const limit = std::getenv("MACHLATOR_LIMIT_AT_PRESENT");
+    out.own_present_thread = !(limit && limit[0] == '0');
+    if (!out.own_present_thread) MLR_LOGW(kTag, "MACHLATOR_LIMIT_AT_PRESENT=0: a frame rate limit is held in nextDrawable");
     const char* const network = std::getenv("MACHLATOR_MOVIE_NETWORK");
     if (network && network[0] == '1') MLR_LOGW(kTag, "MACHLATOR_MOVIE_NETWORK=1: movies go through the neural network");
     else out.library_stand_in = &plain_movie_kernels;

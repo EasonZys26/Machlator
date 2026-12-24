@@ -948,6 +948,48 @@ void wait_for(uint64_t ticket, uint64_t seq) {
 }
 }  // namespace scheduled_dispatch
 
+// A drawable of a finished command buffer was shown at `at_ns`: its presented handlers run, the command buffer's reference
+// goes. No lock held.
+void drawable_was_presented(MlrCAMetalDrawable* d, int64_t at_ns) {
+    d->presented_time = static_cast<double>(at_ns) * 1e-9;
+    std::vector<void*> hs;
+    {
+        std::lock_guard lock(g_cbsync_mtx);
+        auto it = g_drawable_presented.find(d);
+        if (it != g_drawable_presented.end()) {
+            hs = std::move(it->second);
+            g_drawable_presented.erase(it);
+        }
+    }
+    g_stat_presented_handlers.fetch_add(hs.size(), std::memory_order_relaxed);
+    for (void* h : hs) {
+        auto* b = static_cast<GuestBlockLiteral*>(h);
+        if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
+        release_guest_block(h);
+    }
+    objc::release_object(d);
+}
+
+namespace limit_at_present {
+// Completion thread: true when the picture of submission `seq` still waits for its place, and `d` with it.
+bool keep_until_shown(uint64_t seq, MlrCAMetalDrawable* d) {
+    std::lock_guard lk(g_mtx);
+    return g_held.completed(seq, d);
+}
+// The picture of submission `seq` went out at `at_ns`, or never will. No lock held: the game's handlers run here.
+void shown(uint64_t seq, int64_t at_ns) {
+    std::vector<void*> kept;
+    {
+        std::lock_guard lk(g_mtx);
+        kept = g_held.shown(seq);
+    }
+    g_cv.notify_all();
+    if (kept.empty()) return;
+    objc::AutoreleasePoolScope pool;
+    for (void* d : kept) drawable_was_presented(static_cast<MlrCAMetalDrawable*>(d), at_ns);
+}
+}  // namespace limit_at_present
+
 void completion_thread_main() {
     // Its own name: it inherited its creator's (possibly "GameThread", which ADPF's scan counts as a game thread).
     pthread_setname_np(pthread_self(), "mlr-mtl-done");
@@ -1095,23 +1137,7 @@ void completion_thread_main() {
         }
         if (wanted) g_done_cv.notify_all();
         for (MlrCAMetalDrawable* d : pc.sync.presented) {
-            d->presented_time = static_cast<double>(done_ns) * 1e-9;
-            std::vector<void*> hs;
-            {
-                std::lock_guard lock(g_cbsync_mtx);
-                auto it = g_drawable_presented.find(d);
-                if (it != g_drawable_presented.end()) {
-                    hs = std::move(it->second);
-                    g_drawable_presented.erase(it);
-                }
-            }
-            g_stat_presented_handlers.fetch_add(hs.size(), std::memory_order_relaxed);
-            for (void* h : hs) {
-                auto* b = static_cast<GuestBlockLiteral*>(h);
-                if (b && b->invoke) reinterpret_cast<void (*)(void*, void*)>(b->invoke)(b, d);
-                release_guest_block(h);
-            }
-            objc::release_object(d);
+            if (!limit_at_present::keep_until_shown(pc.seq, d)) drawable_was_presented(d, done_ns);
         }
         // The GPU is done with this command buffer: its encoders (and what else it kept alive) lose the reference
         // the command buffer held (adopt_cb_transient): first those it keeps inline (created first), then the rest.

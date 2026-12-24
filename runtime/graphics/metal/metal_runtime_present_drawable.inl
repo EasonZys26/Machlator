@@ -150,6 +150,72 @@ bool active(int64_t now) {
 }
 }  // namespace external_fg
 
+// A program that shows its pictures from a thread of its own (present_from_own_thread): the limit is held where they go out.
+// Such a thread asks for the drawable when the frame is recorded already, so a wait in nextDrawable holds the picture and
+// not the game: the present is committed behind the next frame's GPU work and reaches the screen up to a frame late, and a
+// game that starts its frames after "the one before was shown" gets that word as unevenly (Hogwarts Legacy through nxnative,
+// log of 2026-12-24, limit 30: half of its waits for it ran out, frames of 17 and 60 ms by turns at 30.1 fps on average).
+// Here nextDrawable waits only while the picture before is on its way, the present is committed at once, the present thread
+// keeps it until its place on the limit's grid (PresentGrid), and the presented handlers run after that.
+// Not with frame generation, which places its presents itself. MACHLATOR_LIMIT_AT_PRESENT=0: the wait is in nextDrawable.
+namespace limit_at_present {
+std::atomic<bool> g_on{false};         // present_from_own_thread
+std::atomic<int64_t> g_period_ns{0};   // the period the present thread holds now, 0 = the limit is not held there
+constexpr size_t kOnTheirWay = 1;      // pictures committed and not shown yet at which nextDrawable waits
+constexpr int64_t kMaxWaitNs = 150'000'000;  // no picture goes out for so long (loading, a lost surface): go on
+std::mutex g_mtx;
+std::condition_variable g_cv;
+HeldPresents g_held MLR_GUARDED_BY(g_mtx);
+uint64_t g_presents MLR_GUARDED_BY(g_mtx) = 0, g_rooms MLR_GUARDED_BY(g_mtx) = 0, g_ran_out MLR_GUARDED_BY(g_mtx) = 0;
+double g_slot_ms MLR_GUARDED_BY(g_mtx) = 0.0, g_room_ms MLR_GUARDED_BY(g_mtx) = 0.0;
+thread_local bool t_present_thread = false;  // a presented handler that asks for a drawable must not wait for itself
+
+// nextDrawable, no lock held.
+void wait_for_room() {
+    if (t_present_thread) return;
+    const int64_t t0 = mono_now_ns();
+    {
+        UniqueLock lk(g_mtx);
+        const bool room = g_cv.wait_for(lk.std_lock(), std::chrono::nanoseconds(kMaxWaitNs),
+                                        []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_held.waiting() < kOnTheirWay; });
+        ++g_rooms;
+        if (!room) ++g_ran_out;
+        g_room_ms += static_cast<double>(mono_now_ns() - t0) / 1e6;
+    }
+    stage0::note_pace(stage0::kPaceFpsLimit, t0, mono_now_ns());
+}
+
+// A submission with a present, before its completion can be seen. Returns the period to hold it to, 0 = not held; otherwise
+// shown() has to follow, whatever becomes of the present.
+int64_t expect(uint64_t seq) {
+    const int64_t period = g_period_ns.load(std::memory_order_relaxed);
+    if (period <= 0) return 0;
+    std::lock_guard lk(g_mtx);
+    g_held.expect(seq);
+    return period;
+}
+
+void note_slot(int64_t ns) {
+    std::lock_guard lk(g_mtx);
+    ++g_presents;
+    g_slot_ms += static_cast<double>(ns) / 1e6;
+}
+
+// For the "Present 10s" line; empty when nothing was held.
+std::string take_stats() {
+    std::lock_guard lk(g_mtx);
+    if (g_presents == 0) return "";
+    char buf[220];
+    std::snprintf(buf, sizeof(buf), " | frame rate limit held here: %llu, avg %.1f ms; nextDrawable waited for the picture "
+                  "before avg %.1f ms (%llu ran out)", static_cast<unsigned long long>(g_presents),
+                  g_slot_ms / static_cast<double>(g_presents), g_rooms ? g_room_ms / static_cast<double>(g_rooms) : 0.0,
+                  static_cast<unsigned long long>(g_ran_out));
+    g_presents = g_rooms = g_ran_out = 0;
+    g_slot_ms = g_room_ms = 0.0;
+    return buf;
+}
+}  // namespace limit_at_present
+
 void pace_next_drawable() {
     static std::mutex s_mtx;      // nextDrawable comes from one thread; the lock only keeps the statics honest
     static int64_t s_target_ns = 0;
@@ -166,6 +232,7 @@ void pace_next_drawable() {
     const bool fsr3_fg = (limit != 0 || eco_period != 0) && !mtlfx_fg && external_fg::active(now0);
     const bool fg = mtlfx_fg || fsr3_fg;
     int64_t sleep_ns = 0;
+    bool at_present = false;
     {
         std::lock_guard lock(s_mtx);
         {
@@ -207,6 +274,7 @@ void pace_next_drawable() {
             s_period_seen = 0;
             s_shown.reset();
             g_paced_period_ns.store(0, std::memory_order_relaxed);
+            limit_at_present::g_period_ns.store(0, std::memory_order_relaxed);
             return;
         }
         const int64_t now = mono_now_ns();
@@ -222,7 +290,17 @@ void pace_next_drawable() {
         }
         const int64_t period = frameworks::vsync::limit_period(game_period / (fg ? 2 : 1), panel);
         g_paced_period_ns.store(period, std::memory_order_relaxed);
-        if (by_timer) {
+        at_present = limit_at_present::g_on.load(std::memory_order_relaxed) && !fg && !by_timer && !framegen::wanted();
+        limit_at_present::g_period_ns.store(at_present ? period : 0, std::memory_order_relaxed);
+        if (at_present) {
+            static bool s_told = false;
+            if (!std::exchange(s_told, true)) {
+                MLR_LOGI(kTag, "Frame rate limit: the program shows its pictures from a thread of its own: the limit is held "
+                         "where they go out (%.2f ms now), not in nextDrawable", static_cast<double>(period) / 1e6);
+            }
+            s_target_ns = 0;
+            s_period_seen = 0;
+        } else if (by_timer) {
             static bool s_said = false;
             if (!std::exchange(s_said, true)) {
                 MLR_LOGI(kTag, "Frame rate limit: the game starts its frames from a timer of its run loop and shows them "
@@ -246,7 +324,9 @@ void pace_next_drawable() {
             sleep_ns = s_target_ns - now;
         }
     }
-    if (sleep_ns > 0) {
+    if (at_present) {
+        limit_at_present::wait_for_room();
+    } else if (sleep_ns > 0) {
         const int64_t t0 = mono_now_ns();
         std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
         stage0::note_pace(stage0::kPaceFpsLimit, t0, mono_now_ns());

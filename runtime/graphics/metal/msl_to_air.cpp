@@ -42,6 +42,7 @@
 #include "msl_lexer.hpp"
 #include "msl_parser.hpp"
 #include "msl_preprocess.hpp"
+#include "small_vec.hpp"
 
 namespace machlator::gfx::metal::msl {
 
@@ -96,13 +97,16 @@ std::string loc_str(SrcLoc l) { return std::to_string(l.line) + ":" + std::to_st
 // level of a source, 2 to 5 KiB each: a sum of 450 terms filled the 1 MiB stack of a game's thread. Only the pages used take memory.
 constexpr size_t kDeepStack = 64u << 20;
 constexpr unsigned kMaxCompileNesting = 3 * kMaxNesting;  // a chain within a chain; about half of that stack
+thread_local bool t_deep_stack = false;  // this thread is such a one
 void on_deep_stack(const std::function<void()>& f) {
+    if (t_deep_stack) return f();
     pthread_attr_t attr;
     pthread_t thread;
     bool own = pthread_attr_init(&attr) == 0;
     if (own) {
         own = pthread_attr_setstacksize(&attr, kDeepStack) == 0 &&
               pthread_create(&thread, &attr, [](void* p) -> void* {
+                  t_deep_stack = true;
                   (*static_cast<const std::function<void()>*>(p))();
                   return nullptr;
               }, const_cast<std::function<void()>*>(&f)) == 0;
@@ -289,7 +293,7 @@ ConstexprSampler parse_sampler_args(const Declarator& d) {
         if (a.kind != Expr::Scoped) fail(a.loc, "constexpr sampler: unsupported argument");
         const size_t p = a.name.rfind("::");
         const std::string grp = p == std::string::npos ? std::string() : a.name.substr(0, p);
-        const std::string val = p == std::string::npos ? a.name : a.name.substr(p + 2);
+        const std::string val = p == std::string::npos ? a.name.str() : a.name.substr(p + 2);
         const std::string g = grp.rfind("metal::", 0) == 0 ? grp.substr(7) : grp;
         uint32_t x = 0;
         bool ok = false;
@@ -478,9 +482,12 @@ private:
     std::vector<AirParamMeta::StructMember> reflected_members(int st);
     static std::string reflected_texture(const TypeRef& r);
 
+    Arena nodes_;  // of the calls the compiler makes itself
+    Names names_;
+
     // ---- compiler types ----
     std::vector<MType> types_;
-    std::map<std::string, int> type_keys_;
+    Ids type_keys_;
     std::vector<StructInfo> structs_;
     std::vector<MeshInfo> meshes_;
     std::map<std::string, int> struct_ids_;
@@ -490,15 +497,12 @@ private:
     std::map<std::string, int> value_alias_;  // template integer parameters (`template <int N>`) likewise
 
     int intern(const MType& t) {
-        const std::string key = std::to_string(t.k) + "," + std::to_string(static_cast<int>(t.s)) + "," +
-                                std::to_string(t.n) + "," + std::to_string(t.elem) + "," + std::to_string(t.sid) +
-                                "," + std::to_string(static_cast<int>(t.tex)) + "," + std::to_string(t.as) +
-                                (t.mat ? ",m" : "");
-        auto it = type_keys_.find(key);
-        if (it != type_keys_.end()) return it->second;
+        const uint32_t key[] = {static_cast<uint32_t>(t.k), static_cast<uint32_t>(t.s), t.n, static_cast<uint32_t>(t.elem),
+                                static_cast<uint32_t>(t.sid), static_cast<uint32_t>(t.tex), t.as, t.mat ? 1u : 0u};
+        if (const uint32_t* id = type_keys_.find(key, std::size(key))) return static_cast<int>(*id);
         types_.push_back(t);
         const int id = static_cast<int>(types_.size() - 1);
-        type_keys_[key] = id;
+        type_keys_.add(key, std::size(key), static_cast<uint32_t>(id));
         return id;
     }
     int t_void() { return intern(MType{}); }
@@ -782,68 +786,55 @@ private:
     int mesh_type(const TypeRef& r);
 
     // ---- AIR types ----
-    std::map<std::string, uint32_t> air_keys_;
-    uint32_t air_intern(const AirType& t, const std::string& key) {
-        auto it = air_keys_.find(key);
-        if (it != air_keys_.end()) return it->second;
-        m_.types.push_back(t);
+    using Key = SmallVec<uint32_t, 12>;  // the first word: what it is of (AirType::Kind, ConstOf)
+    Ids air_keys_;
+    // The type of that key; make(type) fills in a new one, all but its kind.
+    template <typename F>
+    uint32_t air_intern(const Key& key, F make) {
+        if (const uint32_t* id = air_keys_.find(key.data(), key.size())) return *id;
+        AirType& t = m_.types.emplace_back();
+        t.kind = static_cast<AirType::Kind>(key[0]);
+        make(t);
         const uint32_t id = static_cast<uint32_t>(m_.types.size() - 1);
-        air_keys_[key] = id;
+        air_keys_.add(key.data(), key.size(), id);
         return id;
     }
     uint32_t a_void() {
-        AirType t;
-        t.kind = AirType::Void;
-        return air_intern(t, "void");
+        return air_intern({AirType::Void}, [](AirType&) {});
     }
     uint32_t a_int(uint32_t bits) {
-        AirType t;
-        t.kind = AirType::Int;
-        t.bits = bits;
-        return air_intern(t, "i" + std::to_string(bits));
+        return air_intern({AirType::Int, bits}, [&](AirType& t) { t.bits = bits; });
     }
     uint32_t a_float() {
-        AirType t;
-        t.kind = AirType::Float;
-        t.bits = 32;
-        return air_intern(t, "f32");
+        return air_intern({AirType::Float}, [](AirType& t) { t.bits = 32; });
     }
     uint32_t a_half() {
-        AirType t;
-        t.kind = AirType::Half;
-        t.bits = 16;
-        return air_intern(t, "f16");
+        return air_intern({AirType::Half}, [](AirType& t) { t.bits = 16; });
     }
     uint32_t a_vec(uint32_t elem, uint32_t n) {
-        AirType t;
-        t.kind = AirType::Vector;
-        t.count = n;
-        t.elems = {elem};
-        return air_intern(t, "v" + std::to_string(n) + ":" + std::to_string(elem));
+        return air_intern({AirType::Vector, n, elem}, [&](AirType& t) {
+            t.count = n;
+            t.elems = {elem};
+        });
     }
     uint32_t a_arr(uint32_t elem, uint32_t n) {
-        AirType t;
-        t.kind = AirType::Array;
-        t.count = n;
-        t.elems = {elem};
-        return air_intern(t, "a" + std::to_string(n) + ":" + std::to_string(elem));
+        return air_intern({AirType::Array, n, elem}, [&](AirType& t) {
+            t.count = n;
+            t.elems = {elem};
+        });
     }
     uint32_t a_ptr(uint32_t as) {
-        AirType t;
-        t.kind = AirType::Pointer;
-        t.addrspace = as;
-        t.is_opaque_ptr = true;
-        return air_intern(t, "p" + std::to_string(as));
+        return air_intern({AirType::Pointer, as}, [&](AirType& t) {
+            t.addrspace = as;
+            t.is_opaque_ptr = true;
+        });
     }
     uint32_t a_fn(uint32_t ret, const std::vector<uint32_t>& params) {
-        AirType t;
-        t.kind = AirType::Function;
-        t.elems.push_back(ret);
-        t.elems.insert(t.elems.end(), params.begin(), params.end());
-        std::string key = "fn" + std::to_string(ret);
-        for (uint32_t p : params) key += "," + std::to_string(p);
-        return air_intern(t, key);
+        Key key{AirType::Function, ret};
+        key.insert(key.end(), params.begin(), params.end());
+        return air_intern(key, [&](AirType& t) { t.elems.assign(key.begin() + 1, key.end()); });
     }
+    std::map<std::string, uint32_t> air_structs_;  // by name
     uint32_t a_scalar(SK s) {
         switch (s) {
             case SK::Bool: return a_int(1);
@@ -873,7 +864,9 @@ private:
                     st.kind = AirType::Struct;
                     st.name = "struct." + si.name;
                     for (const auto& mb : si.members) st.elems.push_back(air_t(mb.type));
-                    si.air = air_intern(st, "s:" + si.name);
+                    const auto [it, fresh] = air_structs_.try_emplace(si.name, static_cast<uint32_t>(m_.types.size()));
+                    if (fresh) m_.types.push_back(std::move(st));
+                    si.air = it->second;
                 }
                 return si.air;
             }
@@ -908,94 +901,60 @@ private:
     }
 
     // ---- values ----
-    std::map<std::string, uint32_t> const_keys_;
-    uint32_t add_value(AirValue v) {
+    enum ConstOf : uint32_t { kI32, kI16, kI8, kI1, kF32, kF16, kI64, kUndef, kNull, kMask, kVec };
+    Ids const_keys_;
+    uint32_t add_value(AirValue&& v) {
         m_.values.push_back(std::move(v));
         return static_cast<uint32_t>(m_.values.size() - 1);
     }
-    uint32_t keyed_const(const std::string& key, AirValue v) {
-        auto it = const_keys_.find(key);
-        if (it != const_keys_.end()) return it->second;
+    uint32_t add_value(const AirValue& v) { return add_value(AirValue(v)); }
+    // The constant of that key and AIR type; make(value) fills in a new one.
+    template <typename F>
+    uint32_t keyed_const(const Key& key, uint32_t type, F make) {
+        if (const uint32_t* id = const_keys_.find(key.data(), key.size())) return *id;
+        AirValue v;
         v.kind = AirValue::Const;
+        v.type_id = type;
+        make(v);
         const uint32_t id = add_value(std::move(v));
-        const_keys_[key] = id;
+        const_keys_.add(key.data(), key.size(), id);
         return id;
     }
-    uint32_t c_i32(uint32_t bits) {
-        AirValue v;
-        v.type_id = a_int(32);
-        v.u_val = bits;
-        v.i_val = static_cast<int32_t>(bits);
-        return keyed_const("i32:" + std::to_string(bits), v);
+    uint32_t c_int(ConstOf of, uint32_t type, uint64_t u, int64_t i) {
+        return keyed_const({of, static_cast<uint32_t>(u), static_cast<uint32_t>(u >> 32)}, type, [&](AirValue& v) {
+            v.u_val = u;
+            v.i_val = i;
+        });
     }
-    uint32_t c_i16(uint32_t bits) {
-        bits &= 0xFFFFu;
-        AirValue v;
-        v.type_id = a_int(16);
-        v.u_val = bits;
-        v.i_val = static_cast<int16_t>(bits);
-        return keyed_const("i16:" + std::to_string(bits), v);
-    }
-    uint32_t c_i8(uint32_t bits) {
-        bits &= 0xFFu;
-        AirValue v;
-        v.type_id = a_int(8);
-        v.u_val = bits;
-        v.i_val = static_cast<int8_t>(bits);
-        return keyed_const("i8:" + std::to_string(bits), v);
-    }
-    uint32_t c_bool(bool b) {
-        AirValue v;
-        v.type_id = a_int(1);
-        v.u_val = b ? 1 : 0;
-        v.i_val = b ? 1 : 0;
-        return keyed_const(b ? "i1:1" : "i1:0", v);
-    }
+    uint32_t c_i32(uint32_t bits) { return c_int(kI32, a_int(32), bits, static_cast<int32_t>(bits)); }
+    uint32_t c_i16(uint32_t bits) { return c_int(kI16, a_int(16), bits & 0xFFFFu, static_cast<int16_t>(bits)); }
+    uint32_t c_i8(uint32_t bits) { return c_int(kI8, a_int(8), bits & 0xFFu, static_cast<int8_t>(bits)); }
+    uint32_t c_bool(bool b) { return c_int(kI1, a_int(1), b ? 1 : 0, b ? 1 : 0); }
     uint32_t c_f32(double d) {
         const float f = static_cast<float>(d);
         uint32_t bits = 0;
         std::memcpy(&bits, &f, 4);
-        AirValue v;
-        v.type_id = a_float();
-        v.f_val = f;
-        return keyed_const("f32:" + std::to_string(bits), v);
+        return keyed_const({kF32, bits}, a_float(), [&](AirValue& v) { v.f_val = f; });
     }
     uint32_t c_f16(double d) {
         const uint16_t bits = float_to_half_bits(static_cast<float>(d));
-        AirValue v;
-        v.type_id = a_half();
-        v.u_val = bits;
-        v.f_val = half_bits_to_float(bits);
-        return keyed_const("f16:" + std::to_string(bits), v);
+        return keyed_const({kF16, bits}, a_half(), [&](AirValue& v) {
+            v.u_val = bits;
+            v.f_val = half_bits_to_float(bits);
+        });
     }
-    uint32_t c_i64(uint64_t x) {
-        AirValue v;
-        v.type_id = a_int(64);
-        v.u_val = x;
-        v.i_val = static_cast<int64_t>(x);
-        return keyed_const("i64:" + std::to_string(x), v);
-    }
+    uint32_t c_i64(uint64_t x) { return c_int(kI64, a_int(64), x, static_cast<int64_t>(x)); }
     uint32_t c_undef(uint32_t air) {
-        AirValue v;
-        v.type_id = air;
-        v.is_undef = true;
-        return keyed_const("u:" + std::to_string(air), v);
+        return keyed_const({kUndef, air}, air, [](AirValue& v) { v.is_undef = true; });
     }
     uint32_t c_null(uint32_t air) {
-        AirValue v;
-        v.type_id = air;
-        v.is_null = true;
-        return keyed_const("n:" + std::to_string(air), v);
+        return keyed_const({kNull, air}, air, [](AirValue& v) { v.is_null = true; });
     }
     uint32_t c_mask(const std::vector<uint32_t>& lanes) {
-        AirValue v;
-        v.type_id = a_vec(a_int(32), static_cast<uint32_t>(lanes.size()));
-        std::string key = "m:";
-        for (uint32_t l : lanes) {
-            v.data_words.push_back(l);
-            key += std::to_string(l) + ",";
-        }
-        return keyed_const(key, v);
+        Key key{kMask};
+        key.insert(key.end(), lanes.begin(), lanes.end());
+        return keyed_const(key, a_vec(a_int(32), static_cast<uint32_t>(lanes.size())),
+                           [&](AirValue& v) { v.data_words.assign(lanes.begin(), lanes.end()); });
     }
 
     bool is_const(uint32_t v) const {
@@ -1074,12 +1033,9 @@ private:
         }
         const uint32_t at = air_t(t);
         if (zero) return c_null(at);
-        AirValue v;
-        v.type_id = at;
-        v.elems = comps;
-        std::string key = "v:" + std::to_string(at);
-        for (uint32_t c : comps) key += "," + std::to_string(c);
-        return keyed_const(key, v);
+        Key key{kVec, at};
+        key.insert(key.end(), comps.begin(), comps.end());
+        return keyed_const(key, at, [&](AirValue& v) { v.elems = comps; });
     }
 
     // ---- function declarations of the air.* intrinsics ----
@@ -1182,19 +1138,19 @@ private:
     // The pointer, texture or sampler at `r` (Root), loaded once per function in the entry block. An argument buffer
     // (`constant spvDescriptorSetBuffer0&`) is read-only and bound for the whole call, so the load may come early.
     std::vector<AirInst> prologue_loads_;  // after prologue_
-    std::map<std::string, uint32_t> root_loads_;
+    Ids root_loads_;
     uint32_t root_load(const Root& r, int t) {
         if (const_only_) fail(cur_loc_, "not a constant expression");
-        std::string key = std::to_string(r.v);
-        for (uint32_t i : r.path) key += "." + std::to_string(i);
-        if (auto it = root_loads_.find(key); it != root_loads_.end()) return it->second;
+        Key key{r.v};
+        for (uint32_t i : r.path) key.push_back(i);
+        if (const uint32_t* id = root_loads_.find(key.data(), key.size())) return *id;
         auto put = [&](AirInst i, uint32_t air) {
             AirValue v;
             v.kind = AirValue::Inst;
             v.type_id = air;
             i.val_idx = add_value(std::move(v));
-            prologue_loads_.push_back(i);
-            return i.val_idx;
+            prologue_loads_.push_back(std::move(i));
+            return prologue_loads_.back().val_idx;
         };
         uint32_t p = r.v;
         if (!r.path.empty()) {
@@ -1211,7 +1167,9 @@ private:
         i.rec_code = 20;
         i.explicit_type = air_t(t);
         i.args = {p};
-        return root_loads_[key] = put(std::move(i), air_t(t));
+        const uint32_t id = put(std::move(i), air_t(t));
+        root_loads_.add(key.data(), key.size(), id);
+        return id;
     }
 
     uint32_t i_load(uint32_t ptr, int t) {
@@ -2373,7 +2331,7 @@ static bool elided_braces(const Expr& list, bool one_array_member) {
 
 // The value of a constant initializer of any type.
 uint32_t Compiler::const_aggregate(int t, const Expr& e) {
-    if (e.kind == Expr::Cast && e.kids[0]->kind == Expr::InitList && !e.cast_type.is_ptr && resolve_type(e.cast_type) == t) {
+    if (e.kind == Expr::Cast && e.kids[0]->kind == Expr::InitList && !e.cast_type().is_ptr && resolve_type(e.cast_type()) == t) {
         return const_aggregate(t, *e.kids[0]);
     }
     if (e.kind != Expr::InitList) {
@@ -2432,9 +2390,9 @@ void Compiler::collect_globals(const SrcLoc* before) {
 LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLoc l) {
     LV r;
     r.k = LV::BufPtr;
-    if (x.kind == Expr::Cast && x.cast_type.is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) {
-        const bool packed = x.cast_type.name.rfind("packed_", 0) == 0;
-        TypeRef ct = x.cast_type;
+    if (x.kind == Expr::Cast && x.cast_type().is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) {
+        const bool packed = x.cast_type().name.rfind("packed_", 0) == 0;
+        TypeRef ct = x.cast_type();
         if (packed) ct.name = ct.name.substr(7);
         const MType pt = ty(resolve_type(ct));
         const int to = pt.elem;
@@ -2503,7 +2461,7 @@ LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLo
 // The operand of a pointer cast, or a pointer without one: a pointer (an array decays to its first element), or a
 // number that is an address.
 LV Compiler::pointer_operand(const Expr& x, uint32_t as, SrcLoc l) {
-    if ((x.kind == Expr::Cast && x.cast_type.is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) ||
+    if ((x.kind == Expr::Cast && x.cast_type().is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) ||
         (x.kind == Expr::Unary && x.name == "&")) {
         return pointer_value(x, -1, as, l);
     }
@@ -2540,7 +2498,7 @@ void Compiler::decl(const Stmt& s, bool global) {
         for (const auto& d : s.decls) {
             const Expr* a = d.has_ctor && d.ctor_args.size() == 1 ? d.ctor_args[0].get() : nullptr;
             const bool shape = a != nullptr && a->kind == Expr::Unary && a->name == "*" && a->kids[0]->kind == Expr::Cast &&
-                               a->kids[0]->cast_type.name == "rasterization_rate_map_data" && a->kids[0]->cast_type.is_ptr;
+                               a->kids[0]->cast_type().name == "rasterization_rate_map_data" && a->kids[0]->cast_type().is_ptr;
             if (!shape) {
                 fail(d.loc, "rasterization_rate_map_decoder '" + d.name +
                                 "' must be constructed from *(constant rasterization_rate_map_data*)(pointer)");
@@ -3360,7 +3318,7 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
     }
     if (name == "make_filled_simdgroup_matrix") {
         need(1);
-        const std::vector<std::string>& ta = call.kids[0]->cast_type.targs;
+        const std::vector<std::string>& ta = call.kids[0]->cast_type().targs;
         if (ta.size() != 3 || (ta[0] != "half" && ta[0] != "float") || ta[1] != "8" || ta[2] != "8") {
             fail(l, name + " takes <half, 8, 8> or <float, 8, 8>");
         }
@@ -4281,6 +4239,17 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         i_call(fn + elem_sfx, a_void(), av);
         return {~0u, t_void()};
     }
+    // Multisampled textures have one level and are made single-sampled (air.read_texture_2d_ms): their sizes are a 2D
+    // texture's, the sample count is 1 (Elden Ring through nxnative, 2026-12-24: get_width() was refused).
+    if (tt.tex == TexKind::T2DMS || tt.tex == TexKind::T2DMSArray) {
+        const bool ms_arr = tt.tex == TexKind::T2DMSArray;
+        if (method == "get_width" || method == "get_height" || method == "get_num_samples" || (ms_arr && method == "get_array_size")) {
+            if (!args.empty()) fail(l, method + "() of a multisampled texture takes no arguments");
+            if (method == "get_num_samples") return {c_i32(1), u1};
+            const std::string kind = method == "get_array_size" ? "_texture_2d_array" : "_texture_2d";
+            return {i_call("air." + method + kind, air_t(u1), {tex.v}), u1};
+        }
+    }
     // Size queries (Civilization VI 1.4.6's mip generation: `U0_u0.get_width(0)`, `get_num_mip_levels()`):
     // get_width / get_height [/ get_depth] (uint lod = 0), get_array_size(), get_num_mip_levels() -> uint.
     if (method == "get_width" || method == "get_height" || method == "get_depth" || method == "get_array_size" ||
@@ -4475,7 +4444,7 @@ LV Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vec
     if (!f.tparams.empty() || !f.vparams.empty()) {
         std::map<std::string, int> types, values;
         std::string why;
-        if (!deduce_template(f, args, types, values, why, &call.kids[0]->cast_type)) fail(l, why);
+        if (!deduce_template(f, args, types, values, why, &call.kids[0]->cast_type())) fail(l, why);
         for (const auto& [n, t] : types) type_alias_[n] = t;
         for (const auto& [n, v] : values) value_alias_[n] = v;
     }
@@ -4685,11 +4654,11 @@ LV Compiler::wrapper_call(const LV& self, const std::string& method, const Expr&
     args.push_back({~0u, tex.t});
     lvs.push_back(tex);
     // inline_call reads the location of argument i from call.kids[i + 1]: a stand-in call with the object first.
-    Expr shape;
+    Expr shape(nodes_);
     shape.kind = Expr::Call;
     shape.loc = call.loc;
     for (size_t k = 0; k < 2; ++k) {
-        auto p = std::make_unique<Expr>();
+        const ExprP p(nodes_.make<Expr>(nodes_));
         p->kind = Expr::Ident;
         p->loc = call.kids[0]->loc;
         shape.kids.push_back(std::move(p));
@@ -4700,7 +4669,7 @@ LV Compiler::wrapper_call(const LV& self, const std::string& method, const Expr&
         const bool lazy = lazy_arg(a);
         args.push_back(lazy ? RVal{~0u, a.t} : read(a, call.kids[k]->loc));
         lvs.push_back(std::move(a));
-        auto p = std::make_unique<Expr>();
+        const ExprP p(nodes_.make<Expr>(nodes_));
         p->kind = Expr::Ident;
         p->loc = call.kids[k]->loc;
         shape.kids.push_back(std::move(p));
@@ -4723,11 +4692,11 @@ LV Compiler::method_call(LV self, const FunctionDecl& f, const std::vector<RVal>
         i_store(m.v, v.v);
         self = m;
     }
-    Expr shape;  // inline_call reads the locations from it
+    Expr shape(nodes_);  // inline_call reads the locations from it
     shape.kind = Expr::Call;
     shape.loc = l;
     for (size_t k = 0; k <= args.size(); ++k) {
-        auto p = std::make_unique<Expr>();
+        const ExprP p(nodes_.make<Expr>(nodes_));
         p->kind = Expr::Ident;
         p->loc = l;
         shape.kids.push_back(std::move(p));
@@ -4762,19 +4731,10 @@ LV Compiler::method_call(const LV& self, const FunctionDecl& f, const Expr& call
 #include "msl_mesh.inl"
 #include "msl_matrix.inl"
 
-static ExprP clone_expr(const Expr& e) {
-    auto r = std::make_unique<Expr>();
-    r->kind = e.kind;
-    r->loc = e.loc;
-    r->name = e.name;
-    r->int_value = e.int_value;
-    r->is_unsigned = e.is_unsigned;
-    r->is_long = e.is_long;
-    r->float_value = e.float_value;
-    r->float_suffix = e.float_suffix;
-    r->cast_type = e.cast_type;
-    r->designator = e.designator;
-    for (const auto& k : e.kids) r->kids.push_back(clone_expr(*k));
+static ExprP clone_expr(Arena& to, const Expr& e) {
+    const ExprP r(to.make<Expr>(e));
+    r->kids = Refs<Expr>(to);
+    for (const auto& k : e.kids) r->kids.push_back(clone_expr(to, *k));
     return r;
 }
 
@@ -4782,24 +4742,24 @@ static ExprP clone_expr(const Expr& e) {
 // declares them); null when the call expands none.
 ExprP Compiler::expand_packs(const Expr& call) {
     if (std::none_of(call.kids.begin(), call.kids.end(), [](const ExprP& k) { return k->kind == Expr::Pack; })) return nullptr;
-    auto r = std::make_unique<Expr>();
+    const ExprP r(nodes_.make<Expr>(nodes_));
     r->kind = call.kind;
     r->loc = call.loc;
     r->name = call.name;
-    r->cast_type = call.cast_type;
+    r->type = call.type;
     for (const auto& k : call.kids) {
         if (k->kind != Expr::Pack) {
-            r->kids.push_back(clone_expr(*k));
+            r->kids.push_back(clone_expr(nodes_, *k));
             continue;
         }
         const std::string& n = k->kids[0]->name;
         const Sym* s = lookup(n);
         if (!s || s->k != Sym::Pack) fail(k->loc, "'" + n + "' is not a parameter pack");
         for (uint32_t i = 0; i < s->v; ++i) {
-            auto id = std::make_unique<Expr>();
+            const ExprP id(nodes_.make<Expr>(nodes_));
             id->kind = Expr::Ident;
             id->loc = k->loc;
-            id->name = n + "#" + std::to_string(i);
+            id->name = names_(n + "#" + std::to_string(i));
             r->kids.push_back(std::move(id));
         }
     }
@@ -4844,7 +4804,7 @@ bool Compiler::must_be_guarded(const Expr& e, const std::set<std::string>* names
         if (!names || place->kind != Expr::Ident || names->count(place->name)) return true;
     }
     if (!names && e.kind == Expr::Unary && e.name == "*") return true;
-    if (!names && e.kind == Expr::Index && first->kind == Expr::Cast && first->cast_type.is_ptr) return true;
+    if (!names && e.kind == Expr::Index && first->kind == Expr::Cast && first->cast_type().is_ptr) return true;
     if (e.kind == Expr::Call && first->kind == Expr::Member && (first->name == "write" || first->name.rfind("set_", 0) == 0)) return true;
     if ((e.kind == Expr::Call && first->kind == Expr::Member) || e.kind == Expr::Index) {
         const std::string& n = e.kind == Expr::Index ? kIndexOperator : first->name;
@@ -5080,7 +5040,7 @@ LV Compiler::eval_place(const Expr& e) {
             const std::string& n = callee.name;
             int ct = -1;
             if (auto ta = type_alias_.find(n); ta != type_alias_.end() && is_num(ta->second)) ct = ta->second;
-            if (n == "vec" && !callee.cast_type.name.empty()) ct = resolve_type(callee.cast_type);  // vec<T, N>(...)
+            if (n == "vec" && !callee.cast_type().name.empty()) ct = resolve_type(callee.cast_type());  // vec<T, N>(...)
             if (ct < 0 && n.rfind("packed_", 0) == 0 && numeric_type_from_name(n.substr(7), ct) &&
                 width(ct) != 2 && width(ct) != 4) {
                 ct = -1;  // packed_float3(...): not the plain vector (resolve_type)
@@ -5134,7 +5094,7 @@ LV Compiler::eval_place(const Expr& e) {
                     args.push_back(lazy ? RVal{~0u, a.t} : read(a, e.kids[k]->loc));
                     lvs.push_back(std::move(a));
                 }
-                const FunctionDecl* f = pick_helper(n, args, callee.cast_type);
+                const FunctionDecl* f = pick_helper(n, args, callee.cast_type());
                 if (!f) {
                     fail(e.loc, "no helper '" + n + "' takes " + std::to_string(args.size()) + " argument(s)");
                 }
@@ -5430,15 +5390,15 @@ LV Compiler::eval_place(const Expr& e) {
             fail(e.loc, "{ ... } is only allowed in an initializer");
         case Expr::Pack: fail(e.loc, "a parameter pack is only expanded in the arguments of a call");
         case Expr::Cast: {
-            if (e.cast_type.is_ptr && (e.name.empty() || e.name == "reinterpret_cast") && e.kids[0]->kind != Expr::InitList) {
+            if (e.cast_type().is_ptr && (e.name.empty() || e.name == "reinterpret_cast") && e.kids[0]->kind != Expr::InitList) {
                 // A pointer cast used as a value (the pointer argument of atomic_*_explicit): pointer_value.
-                const std::string& as = e.cast_type.addrspace;
+                const std::string& as = e.cast_type().addrspace;
                 return pointer_value(e, -1, as == "constant" ? 2u : as == "threadgroup" ? 3u : as == "object_data" ? 6u : 1u, e.loc);
             }
-            if (is_thread_ref(e.cast_type)) {
+            if (is_thread_ref(e.cast_type())) {
                 // `reinterpret_cast<thread const depth2d<T>&>(t)` of a texture2d<T> (SPIRV-Cross's spvDepthCast): the same
                 // texture, sampled with the member functions of the other type.
-                const int rt = resolve_type(referenced_type(e.cast_type));
+                const int rt = resolve_type(referenced_type(e.cast_type()));
                 LV v = eval(*e.kids[0]);
                 if (v.k == LV::Tex && ty(rt).k == MType::Texture) {
                     v.t = rt;
@@ -5448,7 +5408,7 @@ LV Compiler::eval_place(const Expr& e) {
                 if (v.k == LV::Mem && v.swz.empty() && v.t == rt) return v;
                 fail(e.loc, "cast of " + type_str(v.t) + " to " + type_str(rt) + "& is not supported");
             }
-            const int t = resolve_type(e.cast_type);
+            const int t = resolve_type(e.cast_type());
             if (e.kids[0]->kind == Expr::InitList) {
                 // Compound literal `(T){ ... }`: a temporary initialized like `T tmp = { ... };`.
                 if (!is_num(t) && ty(t).k != MType::Struct && ty(t).k != MType::Array) {
@@ -5785,16 +5745,19 @@ void Compiler::finish_blocks(SrcLoc end) {
     std::vector<uint32_t> renum(nb, ~0u);
     for (size_t k = 0; k < live.size(); ++k) renum[live[k]] = static_cast<uint32_t>(k);
     m_.insts.clear();
+    size_t total = prologue_.size() + prologue_loads_.size();
+    for (uint32_t b : live) total += blocks_[b].insts.size();
+    m_.insts.reserve(total);
     for (AirInst& p : prologue_) {
         p.bb_idx = 0;
-        m_.insts.push_back(p);
+        m_.insts.push_back(std::move(p));
     }
     for (AirInst& p : prologue_loads_) {
         p.bb_idx = 0;
-        m_.insts.push_back(p);
+        m_.insts.push_back(std::move(p));
     }
     for (uint32_t b : live) {
-        for (AirInst in : blocks_[b].insts) {
+        for (AirInst& in : blocks_[b].insts) {
             in.bb_idx = renum[b];
             if (in.rec_code == 11) {
                 in.args[0] = renum[in.args[0]];
@@ -5882,7 +5845,7 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
         } else if (a.name == "max_total_threadgroups_per_mesh_grid" && stage == ShaderStage::Object) {
         } else if (a.name == "patch" && stage == ShaderStage::Vertex) {
             // [[patch(triangle|quad, N)]]: a post-tessellation vertex function (lowered as TessellationEvaluation).
-            const std::string kind = a.args.size() == 2 && a.args[0]->kind == Expr::Ident ? a.args[0]->name : "";
+            const std::string kind = a.args.size() == 2 && a.args[0]->kind == Expr::Ident ? a.args[0]->name.str() : "";
             if (kind != "triangle" && kind != "quad") fail(a.loc, "patch() takes triangle or quad and a control-point count");
             const int n = const_int(*a.args[1], "control-point count");
             if (n < 1 || n > 32) fail(a.loc, "control-point count out of range");
@@ -5945,7 +5908,7 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                     om.rt_index = static_cast<uint32_t>(const_int(*a.args[0], "index"));
                 } else if (a.name == "depth" && stage == ShaderStage::Fragment) {
                     om.semantic = "air.depth";
-                    std::string q = a.args.size() == 1 && a.args[0]->kind == Expr::Ident ? a.args[0]->name : "";
+                    std::string q = a.args.size() == 1 && a.args[0]->kind == Expr::Ident ? a.args[0]->name.str() : "";
                     if (q != "any" && q != "greater" && q != "less") fail(a.loc, "depth() takes any / greater / less");
                     om.depth_qualifier = "air.depth_" + q;
                 } else if (a.name == "sample_mask" && stage == ShaderStage::Fragment) {
@@ -6374,7 +6337,7 @@ bool parse_source(const std::string& source, const MslOptions& opts, Program& pr
     if (!preprocess(source, defs, pre, err)) return false;
     std::vector<Token> toks;
     if (!tokenize(pre, toks, err)) return false;
-    return parse_program(toks, prog, err);
+    return parse_program(std::move(toks), prog, err);
 }
 
 // The parsed source, null with `err` when it does not parse. A library is compiled one entry point at a time, and then
@@ -6388,7 +6351,7 @@ std::shared_ptr<const Program> front_end(const std::string& source, const MslOpt
         uint64_t used = 0;
     };
     static std::mutex s_mtx;
-    static Kept s_kept[4];
+    static Kept s_kept[8];  // before a start every compile core has one of its own in work
     static uint64_t s_clock = 0;
     {
         std::lock_guard lock(s_mtx);
@@ -6422,6 +6385,8 @@ ShaderStage stage_of(const std::string& q) {
 }
 
 }  // namespace
+
+void on_compile_stack(const std::function<void()>& f) { on_deep_stack(f); }
 
 bool list_msl_entry_points(const std::string& source, const MslOptions& opts, std::vector<MslEntryPoint>& out,
                            std::string& err) {

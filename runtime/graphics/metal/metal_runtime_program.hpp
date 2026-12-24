@@ -2,6 +2,8 @@
 // that file counts towards the shader translator's version, and a change to it empties every game's shader cache.
 #pragma once
 
+#include "metal_runtime_device_readings.hpp"  // what the launcher reads of the phone for the log
+
 namespace machlator::gfx::metal {
 
 // The program makes a render pipeline only when a draw of the frame it is working on needs it, on whichever thread, and that
@@ -11,6 +13,10 @@ void set_pipelines_made_for_draws(bool on);
 // This program makes its shaders long before it draws with them, and its pipelines only at the draw: the driver compiles
 // each shader in the background as soon as it is made (metal_runtime_shaders_ahead.inl).
 void compile_shaders_ahead(bool on);
+// This program asks for its drawables and shows them on a thread of its own, after the frame was recorded, and starts its
+// frames when it hears that an earlier one was shown: a frame rate limit is held where the pictures go out and not in
+// nextDrawable, and the presented handlers run after the present (limit_at_present). Before the program starts.
+void present_from_own_thread(bool on);
 // After offer_metal4: MetalFX's spatial scaler works with the program's Metal 4 command buffers, and the device makes the
 // MTL4Compiler such a scaler is asked for with. That compiler is good for nothing else, so the program must not build its
 // pipelines through one (metal_runtime_mtl4.inl). The frame interpolator goes on saying no.
