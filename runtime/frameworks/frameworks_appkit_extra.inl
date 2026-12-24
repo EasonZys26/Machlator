@@ -598,6 +598,10 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     // --- NSBitmapImageRep ---
     ObjcClass* rep = cls_or_new("NSBitmapImageRep", sizeof(BitmapRepObj));
     g_cls_bitmap_rep = rep;
+    // +imageRepWithData: hands its rep to the caller's pool, as AppKit does: Factorio loads every sprite inside an
+    // autorelease pool of its own and copies -bitmapData out; a rep that outlived the pool held its decoded RGBA
+    // (and the file bytes) for good, 8808 bitmaps and some 18 GB at startup.
+    objc::set_pool_managed(rep, true);
     M(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
            "colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:", &bitmap_rep_init_planes);
     M(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"

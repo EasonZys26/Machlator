@@ -1781,6 +1781,25 @@ static void test_bitmap_decode() {
     }
 }
 
+// +[NSBitmapImageRep imageRepWithData:] hands the rep to the caller's pool (the class is pool-managed, as in AppKit):
+// Factorio loads each of its 8808 sprites in a pool of its own and copies -bitmapData out; before this every rep kept
+// its decoded pixels for good.
+static void test_bitmap_pool() {
+    // PNG signature and IHDR of a 2x2 RGBA image: enough for +imageRepWithData: to make a rep.
+    static const uint8_t kHeader[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d, 0x24};
+    void* d = msg(cls("NSData"), "dataWithBytes:length:", kHeader, size_t{sizeof(kHeader)});
+    const int64_t before = live_objects();
+    {
+        objc::AutoreleasePoolScope pool;
+        void* rep = msg(cls("NSBitmapImageRep"), "imageRepWithData:", d);
+        CHECK(rep != nullptr);
+        if (rep) CHECK(msg<int64_t>(rep, "pixelsWide") == 2 && msg<int64_t>(rep, "pixelsHigh") == 2);
+    }
+    CHECK(live_objects() == before);  // the rep went with the pool
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1821,6 +1840,7 @@ int main(int argc, char** argv) {
     g_log.clear();
     test_forms();
     test_bitmap_decode();
+    test_bitmap_pool();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     std::fflush(stdout);
     _Exit(g_failed ? 1 : 0);
