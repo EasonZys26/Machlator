@@ -234,6 +234,61 @@ void test_wakes() {
     ::close(kq);
 }
 
+// Two threads wait, each with room for one event, and two EV_CLEAR events come at once: whoever wakes first reads both out
+// of epoll, and the other one must still get the second: now, not when its own time is up.
+void test_two_waiters() {
+    const int kq = darwin_kqueue();
+    Pair p, q;
+    Ev e[4];
+    CHECK(change(kq, ev(p.a, kRead, kAdd | kClear)) == 0);
+    CHECK(change(kq, ev(q.a, kRead, kAdd | kClear)) == 0);
+    int64_t worst = 0;
+    bool all = true;
+    for (int i = 0; i < 300 && all; ++i) {
+        Ev x[2]{};
+        int n[2] = {0, 0};
+        std::thread w0([&] { n[0] = get(kq, &x[0], 1, 1000); });
+        std::thread w1([&] { n[1] = get(kq, &x[1], 1, 1000); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const int64_t t0 = now_us();
+        p.send();
+        q.send();
+        w0.join();
+        w1.join();
+        const int64_t took = now_us() - t0;
+        if (took > worst) worst = took;
+        all = n[0] == 1 && n[1] == 1 && x[0].ident != x[1].ident && took < 500'000;
+        if (!all) std::printf("  round %d: %d and %d events after %.0f ms\n", i, n[0], n[1], took / 1000.0);
+        p.drain();
+        q.drain();
+    }
+    CHECK(all);
+    std::printf("  two threads, two sockets at once: both back at the latest %.2f ms after\n", worst / 1000.0);
+    CHECK(get(kq, e, 4, 0) == 0);
+    ::close(kq);
+}
+
+// dup2() puts another file at a registered number while the old one stays open elsewhere.
+void test_replaced() {
+    using machlator::darwin::kqueue_dup2;
+    const int kq = darwin_kqueue();
+    Pair p, q;
+    Ev e[4];
+    CHECK(change(kq, ev(p.a, kRead, kAdd | kClear)) == 0);
+    const int old = ::dup(p.a);
+    CHECK(kqueue_dup2(9999, p.a) == -1);  // fails: nothing has changed
+    p.send();
+    CHECK(get(kq, e, 4, 100) == 1);
+    CHECK(kqueue_dup2(q.a, p.a) == p.a);
+    CHECK(change(kq, ev(p.a, kRead, kAdd | kClear)) == 0);  // the new file at that number
+    p.send();
+    CHECK(get(kq, e, 4, 30) == 0);  // the old file's bytes are not the new one's event
+    q.send(2);
+    CHECK(get(kq, e, 4, 100) == 1 && e[0].ident == static_cast<uintptr_t>(p.a) && e[0].data == 2);
+    ::close(old);
+    ::close(kq);
+}
+
 void test_timers() {
     const int kq = darwin_kqueue();
     Ev e[2];
@@ -318,6 +373,8 @@ int main() {
     test_level();
     test_edges();
     test_wakes();
+    test_two_waiters();
+    test_replaced();
     test_timers();
     test_closed();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

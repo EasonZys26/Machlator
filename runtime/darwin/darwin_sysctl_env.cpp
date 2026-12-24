@@ -1338,6 +1338,15 @@ void kq_wake(KqState& st) {
     for (const int fd : st.waiting) (void)!::write(fd, &one, sizeof(one));
 }
 
+// Under st.mtx, by a thread that goes with its events: epoll tells an edge once, and collect_edges may have read more of them
+// than that thread had room for. One that waits gets them; it does the same when it goes.
+void hand_on_edges(KqState& st) {
+    if (st.waiting.empty()) return;
+    if (std::none_of(st.regs.begin(), st.regs.end(), [](const KqReg& r) { return r.enabled && r.ready != 0; })) return;
+    const uint64_t one = 1;
+    (void)!::write(st.waiting.front(), &one, sizeof(one));
+}
+
 // Tells epoll what the EV_CLEAR registrations of `fd` wait for now. Readiness that is there already is reported (again)
 // after it, as kevent() does for a registration that is added or enabled.
 void update_edges(KqState& st, int fd) {
@@ -1665,6 +1674,7 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
         out.assign(fired.begin(), fired.begin() + n);
         if (n < nevents && !st->regs.empty()) collect_ready_regs(*st, lock, out, nevents - n, 0);
         if (!out.empty() || !may_wait) break;
+        if (st->closed) continue;  // meanwhile: the lock was let go in there, and nobody wakes this thread for it again
         const int64_t next_in = next_timer_in(*st);
         const int64_t now = clock_ns(CLOCK_MONOTONIC);
         if (next_in < 0 && !timeout && st->regs.empty() && st->unserved) {
@@ -1681,6 +1691,7 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
         // EINTR, or a change made by another thread: the loop looks again.
         if (next_in != 0) collect_ready_regs(*st, lock, out, nevents, wake_at == INT64_MAX ? -1 : wake_at - now);
     }
+    hand_on_edges(*st);
     lock.unlock();
     for (size_t i = 0; i < out.size(); ++i) to_darwin(out[i], events[i]);
     return static_cast<int>(out.size());
@@ -1692,12 +1703,21 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
 // registrations would miss the wake and turn an idle poll into a busy loop.
 void kqueue_note_dup(int from, int to) {
     if (from == to || to < 0) return;
-    kqueue_note_close(to);  // dup2 may replace a kqueue with a different kind of file, or a registered descriptor
+    kqueue_note_close(to);  // a number closed past close()
     std::lock_guard lock(g_kq_mtx);
     if (const auto it = g_kq.find(from); it != g_kq.end()) {
         const auto st = it->second;
         g_kq.insert_or_assign(to, st);
     }
+}
+
+// dup2() for the game. What was registered for `to` is taken back while that number still is its file: epoll knows a
+// descriptor by both, and an entry left behind would go on telling of the old file, open under another number, as `to`.
+int kqueue_dup2(int from, int to) {
+    if (from != to && ::fcntl(from, F_GETFD) >= 0) kqueue_note_close(to);  // `to` may be a kqueue itself
+    const int r = ::dup2(from, to);
+    if (r >= 0) kqueue_note_dup(from, r);
+    return r;
 }
 
 // `fd` is about to be closed: a registration for it in any kqueue goes with it, and if it is the last descriptor of a
