@@ -2153,7 +2153,7 @@ void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error
         }
         // Not for an effect the game goes on without: Path of Exile 2 makes 1200 - 1600 kernels in a run and dispatches 150. Its
         // others are built before the next start (particles::find_in_library).
-        if (sizes.empty() && !stage_in && !may_go_without(fn) && g_group_sizes.worth_asking()) {
+        if (sizes.empty() && !stage_in && !only_drawn() && !may_go_without(fn) && g_group_sizes.worth_asking()) {
             bg_submit(pso, BgRank::kAhead, [pso] { precompute_told_variant(pso); });
         }
         if (sizes.size() > 4) sizes.resize(4);
@@ -2702,6 +2702,6 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
         MLR_LOGW(kTag, "PSO warm-up: %u more are left to the game: the same shaders and state as one an earlier run ended in", n);
     }
     compile_gov::log_summary("the PSO warm-up");
-    if (game_follows && (how == StartupBuild::kRestInGame || g_skip_compiling)) build_rest_in_game(left_states);
+    if (game_follows && !only_drawn() && (how == StartupBuild::kRestInGame || g_skip_compiling)) build_rest_in_game(left_states);
     return res;
 }

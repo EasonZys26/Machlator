@@ -10,7 +10,9 @@ ShadersAhead g_shaders_ahead;
 std::atomic<bool> g_shaders_ahead_on{false};
 std::atomic<uint64_t> g_shaders_ahead_made{0}, g_shaders_ahead_ns{0}, g_shaders_ahead_failed{0};
 
-bool shaders_ahead_on() { return g_shaders_ahead_on.load(std::memory_order_relaxed) && gpl_on() && g_vk->is_mesa_turnip(); }
+bool shaders_ahead_on() {
+    return g_shaders_ahead_on.load(std::memory_order_relaxed) && !only_drawn() && gpl_on() && g_vk->is_mesa_turnip();
+}
 
 bool compile_part_ahead(MlrMTLFunction* fn) {
     if (g_shared_pipeline_layout == VK_NULL_HANDLE && !ensure_bindless_infra()) return false;

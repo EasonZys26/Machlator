@@ -26,7 +26,8 @@
 //      their draws are left out or wait.
 //   6. Releasing a pipeline state never waits for a build.
 //   7. A pipeline the game has not drawn with in any earlier run, of a game that makes many more than it draws, is set
-//      aside (AsideRule): the game's call returns at once, and it is built when a draw asks for it.
+//      aside (AsideRule): the game's call returns at once, and it is built when a draw asks for it. With
+//      MACHLATOR_ONLY_DRAWN=1 all of them are that are not made for a draw (metal_runtime_only_drawn.hpp).
 // Compute pipelines are not part of this: what a skipped dispatch would have computed may be needed for good.
 // Off: every pipeline is finished when newRenderPipelineState returns, built on the calling thread.
 
@@ -83,7 +84,7 @@ void pso_pool_start(PsoPool& pool) {
     const unsigned usual = std::clamp<unsigned>(hc > 2 ? hc - 2 : 1, 2u, 4u);
     g_pso_pool_threads = std::max(usual, std::min(hc > 1 ? hc - 1 : 1u, 6u));
     pool.set_limits(usual, g_pso_pool_threads);
-    pool.set_ahead_of_need(128);
+    pool.set_ahead_of_need(only_drawn() ? 0 : 128);
     for (uint32_t i = 0; i < g_pso_pool_threads; ++i) {
         std::thread([&pool, i, extra = i >= usual] {
             char name[16];
@@ -147,26 +148,35 @@ bool pso_spare_time() { return compile_gov::look() < kBgHotLevel; }
 
 PsoPool g_pso_pool{PsoPool::Hooks{&gfx_build_compile, &gfx_build_published, &gfx_build_discard, &pso_pool_start, &pso_spare_time}};
 
-// Is this pipeline to be set aside (AsideRule)? MACHLATOR_BUILD_ALL_PIPELINES=1: none is, as up to 0.5.3.
-bool pso_set_aside(const GfxBuild& b) {
-    static const bool s_off = [] {
-        const char* v = std::getenv("MACHLATOR_BUILD_ALL_PIPELINES");
-        const bool off = v && v[0] == '1';
-        if (off) MLR_LOGI(kTag, "Render pipelines: all the game makes are built at once (MACHLATOR_BUILD_ALL_PIPELINES=1)");
-        return off;
-    }();
-    if (s_off || b.tess || b.debug_vs || g_debug_opts.pso_library_dir.empty()) return false;
-    size_t recorded = 0;
-    {
-        std::lock_guard lock(g_psolib_mtx);
-        bool known = false;
-        if (!psolib_load_locked()) return false;
-        if (psolib_drawn_before_locked(b.vs.fn, b.fs.fn, b.raster, b.sig, b.blend, b.vin, b.clamp && g_vk->depth_clamp_enabled(),
-                                       known) || !known) {
-            return false;
-        }
-        recorded = g_psolib_drawn_before;
+// Has the game drawn with it in an earlier run? kUnknown: the PSO library cannot tell. `recorded`: how many it knows of.
+enum class DrawnBefore : uint8_t { kNo, kYes, kUnknown };
+DrawnBefore pso_drawn_before(const GfxBuild& b, size_t& recorded) {
+    if (b.tess || b.debug_vs || g_debug_opts.pso_library_dir.empty()) return DrawnBefore::kUnknown;
+    std::lock_guard lock(g_psolib_mtx);
+    if (!psolib_load_locked()) return DrawnBefore::kUnknown;
+    recorded = g_psolib_drawn_before;
+    bool known = false;
+    if (psolib_drawn_before_locked(b.vs.fn, b.fs.fn, b.raster, b.sig, b.blend, b.vin, b.clamp && g_vk->depth_clamp_enabled(), known)) {
+        return DrawnBefore::kYes;
     }
+    return known ? DrawnBefore::kNo : DrawnBefore::kUnknown;
+}
+
+// MACHLATOR_BUILD_ALL_PIPELINES=1: none is set aside, as up to 0.5.3.
+bool pso_build_all() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_BUILD_ALL_PIPELINES");
+        const bool all = v && v[0] == '1';
+        if (all) MLR_LOGI(kTag, "Render pipelines: all the game makes are built at once (MACHLATOR_BUILD_ALL_PIPELINES=1)");
+        return all;
+    }();
+    return on;
+}
+
+// Is this pipeline to be set aside (AsideRule)?
+bool pso_set_aside(const GfxBuild& b) {
+    size_t recorded = 0;
+    if (pso_build_all() || pso_drawn_before(b, recorded) != DrawnBefore::kNo) return false;
     const int64_t unknown = g_pso_unknown.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto drawn = static_cast<int64_t>(g_bg_jobs[static_cast<size_t>(BgRank::kRecord)].load(std::memory_order_relaxed));
     if (!AsideRule::set_aside(recorded, unknown, drawn, g_pso_pool.stats.aside_gone.load(std::memory_order_relaxed))) return false;
@@ -186,6 +196,19 @@ bool pso_pool_busy() {
 // newRenderPipelineState with background builds on.
 void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
     const bool draws = t_pass_frame != 0 && g_present_count.load(std::memory_order_relaxed) + 1 - t_pass_frame <= 1;
+    // Set aside until a draw asks for it, whatever is known of it, unless the driver has it already: that answer takes a
+    // millisecond or two, and is only asked for where it is likely.
+    if (only_drawn() && !draws && !g_pso_for_draws.load(std::memory_order_relaxed) && !b.debug_vs && !pso_build_all()) {
+        size_t recorded = 0;
+        if (pso_drawn_before(b, recorded) == DrawnBefore::kYes) {
+            if (const VkPipeline p = gfx_build_from_cache(b)) {
+                pso->main.value = p;
+                return;
+            }
+        }
+        if (!g_pso_pool.submit(pso->main, std::move(b), pso, /*background=*/true, BuildRank::kAside)) g_pso_pool.wait(pso->main);
+        return;
+    }
     if (!draws && pso_set_aside(b)) {
         // Refused when the app is closing: the slot has the build all the same, and it must not get a second one.
         if (!g_pso_pool.submit(pso->main, std::move(b), pso, /*background=*/true, BuildRank::kAside)) g_pso_pool.wait(pso->main);
@@ -266,8 +289,9 @@ void pso_pool_stop() {
     const size_t dropped = g_pso_pool.stop(std::chrono::seconds(5));
     const auto& s = g_pso_pool.stats;
     if (s.aside.load() != 0) {
-        MLR_LOGI(kTag, "Render pipelines set aside (not drawn with in earlier runs): %llu, a draw asked for %llu of them, %llu built "
+        MLR_LOGI(kTag, "Render pipelines set aside (%s): %llu, a draw asked for %llu of them, %llu built "
                  "in spare time, %llu released by the game before, %zu never built",
+                 only_drawn() ? "made ahead of their draws" : "not drawn with in earlier runs",
                  static_cast<unsigned long long>(s.aside.load()), static_cast<unsigned long long>(s.aside_wanted.load()),
                  static_cast<unsigned long long>(s.aside_built.load()), static_cast<unsigned long long>(s.aside_gone.load()), aside);
     }
@@ -319,8 +343,9 @@ void log_pso_pool_window(double secs) {
                  static_cast<unsigned long long>(PassHistory::kAgain), n, static_cast<unsigned long long>(s_all));
     }
     if (d.aside + d.aside_wanted + d.aside_built != 0) {
-        MLR_LOGI(kTag, "Render pipelines set aside %.1fs: %llu more (not drawn with in earlier runs), a draw asked for %llu, %llu "
+        MLR_LOGI(kTag, "Render pipelines set aside %.1fs: %llu more (%s), a draw asked for %llu, %llu "
                  "built in spare time | now %u", secs, static_cast<unsigned long long>(d.aside),
+                 only_drawn() ? "made ahead of their draws" : "not drawn with in earlier runs",
                  static_cast<unsigned long long>(d.aside_wanted), static_cast<unsigned long long>(d.aside_built), s.aside_now.load());
     }
     if (d.jobs + d.skipped + d.waits == 0) return;

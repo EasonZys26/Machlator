@@ -724,7 +724,7 @@ PipelineWarmupResult build_before_start(StartupBuild how, bool game_follows) {
              res.skipped, now.size(), res.seconds, g_skip_compiling ? "; cut short by the player" : "");
     if (!now.empty()) compile_gov::log_summary("the PSO warm-up");
 
-    if (game_follows && !later.empty() && (how == StartupBuild::kRestInGame || g_skip_compiling)) {
+    if (game_follows && !only_drawn() && !later.empty() && (how == StartupBuild::kRestInGame || g_skip_compiling)) {
         const auto work = std::make_shared<RestOfTheBook>();
         work->rebuild = mvk::rebuild_from_book(later);
         work->begun = begun;

@@ -24,6 +24,7 @@
 #include "metal_runtime_icb_batches.hpp"
 #include "metal_runtime_memory_views.hpp"
 #include "metal_runtime_mesh_stages.hpp"
+#include "metal_runtime_only_drawn.hpp"
 #include "metal_runtime_particles.hpp"
 #include "metal_runtime_pass_overlap.hpp"
 #include "metal_runtime_program.hpp"
@@ -903,6 +904,15 @@ void set_game_fg(uint32_t engine) {
 
 
 PipelineWarmupResult build_before_start(const std::vector<std::string>& shader_files, StartupBuild how, bool game_follows) {
+    if (game_follows && only_drawn()) {
+        how = StartupBuild::kLeast;
+        MLR_LOGI(kTag, "Only what is drawn (MACHLATOR_ONLY_DRAWN=1): shaders and pipelines are compiled when a draw or a dispatch "
+                 "asks for them; none ahead of that, none of earlier runs while the game runs");
+        if (!gfx_no_wait()) {
+            MLR_LOGW(kTag, "MACHLATOR_ONLY_DRAWN=1 does little while background compiling is switched off: every pipeline the "
+                     "game makes is built during its call");
+        }
+    }
     if (game_follows) {  // the switches are set before there is a log
         static constexpr const char* kHow[]{"only what it would stand still for", "that and the effects",
                                             "that and the effects, the rest while the game runs", "all"};
@@ -934,6 +944,10 @@ uint32_t pipelines_holding_frame() {
 
 void start_shader_pretranslation(std::vector<std::string> files) {
     if (files.empty()) return;
+    if (only_drawn()) {
+        MLR_LOGI(kTag, "Shader pre-translation: off (MACHLATOR_ONLY_DRAWN=1), %zu file(s) left alone", files.size());
+        return;
+    }
     // A network game (runtime/vfs): pre-translation would fetch every shader cache file whole and keep it in the
     // phone's cache for the run; the shaders are translated as the game asks for them instead.
     if (vfs::active()) {

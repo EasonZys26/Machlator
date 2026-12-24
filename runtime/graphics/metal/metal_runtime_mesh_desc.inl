@@ -437,7 +437,8 @@ Variant* find_variant(const Pipeline* p, const RtSignature& sig, bool clamp, con
     }
     return nullptr;
 }
-Variant* add_variant(MlrMTLRenderPipelineState* pso, const RtSignature& sig, bool clamp, const Shape& shape, bool background) {
+Variant* add_variant(MlrMTLRenderPipelineState* pso, const RtSignature& sig, bool clamp, const Shape& shape, bool background,
+                     BuildRank rank = BuildRank::kCreated) {
     Pipeline* p = pso->mesh;
     GfxBuild b = gfx_build_of(pso, sig);
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
@@ -452,7 +453,7 @@ Variant* add_variant(MlrMTLRenderPipelineState* pso, const RtSignature& sig, boo
     v->sig = sig;
     v->clamp = clamp;
     v->shape = shape;
-    g_pso_pool.submit(v->slot, std::move(b), nullptr, background);
+    g_pso_pool.submit(v->slot, std::move(b), nullptr, background, rank);
     v->next = p->variants.load(std::memory_order_relaxed);
     p->variants.store(v, std::memory_order_release);
     return v;
@@ -575,7 +576,8 @@ void* new_pipeline_state(MlrMTLDevice* dev, objc::SEL sel, Desc* d, uint64_t opt
     Shape shape;
     if (likely_shape(d, pso->mesh, shape)) {
         const bool background = gfx_no_wait();
-        Variant* v = add_variant(pso, pso->sig, false, shape, background);
+        const bool aside = background && only_drawn() && !g_pso_for_draws.load(std::memory_order_relaxed) && !pso_build_all();
+        Variant* v = add_variant(pso, pso->sig, false, shape, background, aside ? BuildRank::kAside : BuildRank::kCreated);
         if (!background) g_pso_pool.wait(v->slot);
     }
     return pso;

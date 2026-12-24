@@ -23,6 +23,7 @@
 #include "core/logger.hpp"
 #include "graphics/metal/metal_runtime_msl_entries.hpp"
 #include "graphics/metal/metal_runtime_msl_known.hpp"
+#include "graphics/metal/metal_runtime_only_drawn.hpp"
 #include "graphics/metal/metal_runtime_recent_functions.hpp"
 #include "graphics/metal/metal_shaders.hpp"
 #include "graphics/metal/msl_to_air.hpp"

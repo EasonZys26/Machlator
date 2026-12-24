@@ -21,6 +21,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         str(R.string.shaders) to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", str(R.string.the_shader_translator_s_warnings_in)),
             RuntimeSwitch("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", str(R.string.logs_the_shaders_static_initializers_the)),
+            RuntimeSwitch("MACHLATOR_ONLY_DRAWN", "1", str(R.string.switch_only_drawn)),
             RuntimeSwitch("MACHLATOR_BUILD_ALL_PIPELINES", "1", str(R.string.builds_every_pipeline_the_game_makes)),
             RuntimeSwitch("MACHLATOR_DRAW_TRAIL", "1", str(R.string.a_test_for_games_that_end)),
             GameProfiles.hangsWithLrz(setup.game.bundleId).let { itself ->

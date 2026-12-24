@@ -90,6 +90,9 @@ void bg_publish_sizes_locked() MLR_REQUIRES(g_bg_mtx) {
     g_hud_q_later.store(static_cast<uint32_t>(g_bg_queues[static_cast<size_t>(BgRank::kRest)].size()), std::memory_order_relaxed);
 }
 
+// Is the pipeline of this full compile drawn with now? With MACHLATOR_ONLY_DRAWN: in every frame.
+bool bg_drawn_now(const BgJob& j) { return only_drawn() ? j.heat.every_frame() : j.heat.heat != 0; }
+
 // The full compile wanted most: its place in the queue, which is not empty. The oldest of those wanted alike.
 size_t bg_hottest_locked() MLR_REQUIRES(g_bg_mtx) {
     auto& q = g_bg_queues[static_cast<size_t>(BgRank::kReplace)];
@@ -146,10 +149,10 @@ BgNext bg_next_locked(bool quick_only) MLR_REQUIRES(g_bg_mtx) {
     if (g_bg_slow_job) return {nullptr, 0, held};
     std::deque<BgJob>* const replace = of(BgRank::kReplace);
     const size_t hottest = replace->empty() ? 0 : bg_hottest_locked();
-    if (!replace->empty() && (*replace)[hottest].heat.heat != 0) return {replace, hottest};
+    if (!replace->empty() && bg_drawn_now((*replace)[hottest])) return {replace, hottest};
     if (!of(BgRank::kRest)->empty()) return {of(BgRank::kRest)};
     if (replace->empty()) return {nullptr, 0, held};
-    if (compile_gov::look() >= kBgHotLevel) return {nullptr, 0, true};
+    if (only_drawn() || compile_gov::look() >= kBgHotLevel) return {nullptr, 0, true};
     return {replace, hottest};
 }
 
@@ -360,7 +363,7 @@ void bg_cancel_owner(const void* owner, bool wait = true) {
 // Of the full compiles still to do, those whose linked pipeline nothing has drawn with lately.
 size_t bg_unwanted_locked() MLR_REQUIRES(g_bg_mtx) {
     const auto& q = g_bg_queues[static_cast<size_t>(BgRank::kReplace)];
-    return static_cast<size_t>(std::count_if(q.begin(), q.end(), [](const BgJob& j) { return j.heat.heat == 0; }));
+    return static_cast<size_t>(std::count_if(q.begin(), q.end(), [](const BgJob& j) { return !bg_drawn_now(j); }));
 }
 size_t bg_unwanted_now() {
     std::lock_guard lock(g_bg_mtx);
@@ -898,6 +901,7 @@ void gpl_forget_pso(MlrMTLRenderPipelineState* pso) {
 // fills the pipeline cache for the next one. Variants are made at their first draw: recorded at once.
 void gpl_queue_cache_fill(const GfxBuild& b) {
     gpl_record_drawn(b);
+    if (only_drawn()) return;
     bg_submit(nullptr, BgRank::kReplace, [b] {
         const VkPipeline p = gfx_build_full(b, false, /*no_stub_retry=*/true);
         if (p != VK_NULL_HANDLE) {

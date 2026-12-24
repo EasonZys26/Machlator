@@ -128,6 +128,7 @@ struct ShadersLeft {
 };
 
 void translate_recent_shaders(bool game_follows) {
+    if (game_follows && only_drawn()) return;
     if (shader_audit_enabled() || shader_cache_entry(ShaderStage::Vertex, 1).empty()) return;
     std::vector<RecentFunction> todo = g_recent_functions.earlier();
     const size_t listed = todo.size();
