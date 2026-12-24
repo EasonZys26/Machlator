@@ -53,10 +53,11 @@ and changes between versions.
 | RoboCop: Rogue City | Unreal Engine 5 | **Supported** |
 | Cronos: The New Dawn | Unreal Engine 5 | **Supported**: 30-40 FPS at 720p, measured by a contributor on an AYN Odin 3 (Adreno 830, 16 GB) with Turnip; not tried on other devices |
 | Dead Island 2 | Unreal Engine 4 | **Supported** |
+| Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | **Supported** |
+| Frostpunk 2 | Unreal Engine 5 | **Supported** |
+| NBA 2K26 Arcade Edition | Visual Concepts' own | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
-| Frostpunk 2 | Unreal Engine 5 | Experimental |
-| Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | Experimental |
 | Most other Unity games | Unity | Start without problems; performance not verified |
 
 "Supported" means the game is playable on the test phone; some features, such as online multiplayer, may not work.

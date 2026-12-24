@@ -256,6 +256,13 @@ fun libraryIdsTests() {
     eq("one installation, two bundles of one id: both stay", shown(lib), listOf(tld to root, "$tld~episode5" to ep5, old to wm))
     eq("the bundle id of a tagged key", LibraryIds.bundleIdOf("$tld~episode5"), tld)
     eq("the bundle id of a plain key", LibraryIds.bundleIdOf(tld), tld)
+    // One game's copies from several stores.
+    for ((id, want) in listOf("com.neowiz.game.lop.steam" to "com.neowiz.game.lop", "com.neowiz.game.lop" to "com.neowiz.game.lop",
+        "com.coffeestain.valheim-steam" to "com.coffeestain.valheim", "com.nacon.robocoproguecitysteam" to "com.nacon.robocoproguecity",
+        "com.aspyr.civ6.Steam" to "com.aspyr.civ6", "a.b.macappstore" to "a.b", "a.b.epic" to "a.b", "a.b.christmas" to "a.b.christmas",
+        "org.steam" to "org", "steam" to "steam", tld to tld)) {
+        eq("$id without its store", LibraryIds.withoutStore(id), want)
+    }
     // The same installation read again (files checked, an add-on added): nothing moves.
     var again = lib
     for ((id, path) in listOf(tld to root, tld to ep5, old to wm)) again = added(again, id, path, all)
