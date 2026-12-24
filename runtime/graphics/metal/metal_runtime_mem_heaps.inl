@@ -1243,7 +1243,11 @@ void add_span_locked(const Heap& h, uint64_t handle, VkDeviceSize off, VkDeviceS
     s.desc = d;
     s.desc.kind = kind;
     s.whole = kind == 'B' && size >= h.declared / 2;
-    if (!s.whole) {
+    // The audit of what lies over what gives counters and log lines, nothing else, and it ran for every texture and buffer a
+    // game places, under the heaps' lock: Assassin's Creed Shadows makes 17 - 47 textures a frame while it streams, each over
+    // about 21 others (6 - 7 us a texture on a PC, 1.3 - 1.6 without the look). Now only with performance diagnostics; the
+    // order by offset is kept for it alone (remove_span_locked's erase finds nothing to take out otherwise).
+    if (!s.whole && g_perf_diag) {
         auto scan = [&](const SpanOffsetIndex& ix) {
             ix.for_overlap_candidates(off, s.end, [&](uint64_t, uint64_t other) {
                 auto oit = ss.spans.find(other);
@@ -1936,7 +1940,10 @@ void log_stats(double secs) {
         ov = g_ov;
     }
     auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
-    if (ov.textures) {
+    if (ov.textures && !g_perf_diag) {
+        MLR_LOGI(kTag, "Placement heap textures at the game's offsets (run): %llu (what they lie over is counted with performance "
+                 "diagnostics)", static_cast<unsigned long long>(ov.textures));
+    } else if (ov.textures) {
         MLR_LOGI(kTag, "Placement heap overlaps (run): %llu textures at the game's offsets | new texture over a live buffer "
                  "%llu (%.1f MiB), new buffer over a live texture %llu (%.1f MiB) - those share bytes on a Mac, not here | "
                  "texture over texture %llu (%.1f MiB) (whole-heap buffers left out)",

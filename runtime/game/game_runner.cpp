@@ -2200,6 +2200,16 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         tu_debug += tu_debug.empty() ? "nolrz" : ",nolrz";
         MLR_LOGI(kTag, "Turnip: LRZ off (TU_DEBUG +nolrz, MACHLATOR_TURNIP_NOLRZ=1), for games whose GPU hangs with it");
     }
+    // Mesa hands a queue's submissions to a thread of its own only from the first one that has to wait for a semaphore
+    // which is not pending yet (vk_device.c / vk_queue.c, THREADED_ON_DEMAND); until then vkQueueSubmit makes the kernel's
+    // call on the thread that commits. Assassin's Creed Shadows' world: 104 - 126 us a call, 14 a frame, 1.45 - 1.77 ms a
+    // frame, and 5 - 13 us from the moment the driver changed over by itself (log 202846 of 2026-12-24); Path of Exile 2
+    // never changes over (0.55 - 0.77 ms a frame). A speed test, off by default: with MACHLATOR_SUBMIT_THREAD=1 the driver's
+    // thread submits from the start, in the order the calls came. Look at "QueueSubmit" in the "Vulkan CPU time in driver" line.
+    if (const char* own = std::getenv("MACHLATOR_SUBMIT_THREAD"); turnip && own && std::strcmp(own, "1") == 0) {
+        ::setenv("MESA_VK_ENABLE_SUBMIT_THREAD", "1", 1);
+        MLR_LOGW(kTag, "Turnip: submissions go through the driver's own thread from the start (MACHLATOR_SUBMIT_THREAD=1)");
+    }
     // Without the scalar ALU (Adreno 7xx / 8xx): ir3 then keeps values that are the same for a whole wave in ordinary
     // per-pixel registers instead of the wave's shared registers (r48-r55). A test: Resident Evil Village on an Adreno 825
     // loses the GPU on page faults whose address has a sane low word and a garbage high word, and in its two pixel shaders

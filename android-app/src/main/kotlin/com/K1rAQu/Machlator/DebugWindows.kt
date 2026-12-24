@@ -52,6 +52,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", str(R.string.the_game_s_compute_work_runs)),
             RuntimeSwitch("MACHLATOR_ROW_LOADS", "1", str(R.string.switch_row_loads)),
             RuntimeSwitch("MACHLATOR_JOINED_READS", "1", str(R.string.switch_joined_reads)),
+            RuntimeSwitch("MACHLATOR_SUBMIT_THREAD", "1", str(R.string.switch_submit_thread)),
             GameProfiles.isNintendo(java.io.File(setup.game.appDir)).let { itself ->
                 RuntimeSwitch("MACHLATOR_HONEST_NAN", if (itself) "0" else "1", str(if (itself) R.string.switch_honest_nan_on else R.string.switch_honest_nan), onByDefault = itself)
             },

@@ -171,12 +171,6 @@ struct alignas(64) LockCounters {
 };
 LockCounters g_lock_counters;
 
-struct alignas(64) CondCounters {
-    std::atomic<uint64_t> waits{0}, stayed{0}, stay_hits{0}, stay_ns{0}, sleeps{0}, lock_waits{0};
-    alignas(64) std::atomic<uint64_t> wake_calls{0};
-};
-CondCounters g_cond_counters;
-
 // Signals are counted on every call, waiter or not (Path of Exile 2: 90 000 a second from four threads). One counter would
 // move its cache line from core to core each time, so there are several, chosen by the caller's stack.
 struct alignas(64) SignalCounter {
@@ -185,10 +179,23 @@ struct alignas(64) SignalCounter {
 constexpr unsigned kSignalCounterBits = 4;
 SignalCounter g_cond_signals[1u << kSignalCounterBits];
 
-inline std::atomic<uint64_t>& my_signal_counter() {
+// Which of 2^kSignalCounterBits sets of counters the calling thread writes to: threads have stacks of their own.
+inline size_t my_counter_set() {
     const auto stack = reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) >> 16;
-    return g_cond_signals[(stack * 0x9E3779B97F4A7C15ULL) >> (64 - kSignalCounterBits)].n;
+    return static_cast<size_t>((stack * 0x9E3779B97F4A7C15ULL) >> (64 - kSignalCounterBits));
 }
+inline std::atomic<uint64_t>& my_signal_counter() { return g_cond_signals[my_counter_set()].n; }
+
+// Waits are counted on every call as well, and a game's workers wait thousands of times a second each: with one set of
+// counters every wait took the line from another core (six threads on a PC: 175 - 300 ns a wait, 2 - 7 ns with a line each).
+struct alignas(64) CondCounters {
+    std::atomic<uint64_t> waits{0}, stayed{0}, stay_hits{0}, stay_ns{0}, sleeps{0}, lock_waits{0};
+};
+CondCounters g_cond_counters[1u << kSignalCounterBits];
+struct alignas(64) CondWakeCounter {
+    std::atomic<uint64_t> wake_calls{0};
+};
+CondWakeCounter g_cond_wakes;
 
 inline void bump(std::atomic<uint64_t>& c, uint64_t n = 1) { c.fetch_add(n, std::memory_order_relaxed); }
 
@@ -643,7 +650,7 @@ int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline)
     if (deadline && deadline->tv_sec < 0) deadline = &past;
     const uint32_t number = number_of(state_.load(std::memory_order_seq_cst));
     if (const int r = pthread_mutex_unlock(m)) return r;
-    CondCounters& st = g_cond_counters;
+    CondCounters& st = g_cond_counters[my_counter_set()];
     bump(st.waits);
     const int saved_errno = errno;
     const uint64_t t0 = spin_clock();
@@ -715,7 +722,7 @@ void CondVar::wake(int count) noexcept {
     uint32_t* const word = futex_word();
     const uint64_t before = state_.fetch_add(kNumberOne, std::memory_order_seq_cst);
     if (static_cast<uint32_t>(before) == 0) return;
-    bump(g_cond_counters.wake_calls);
+    bump(g_cond_wakes.wake_calls);
     const int saved = errno;
     const long woken = futex_wake(word, count);
     errno = saved;
@@ -927,14 +934,16 @@ SyncStats sync_stats() noexcept {
         out.sem[k].long_spin_hits = c.long_spin_hits.load(std::memory_order_relaxed);
         for (int i = 0; i < SemStats::kLengths; ++i) out.sem[k].length[i] = c.length[i].load(std::memory_order_relaxed);
     }
-    out.cond.waits = g_cond_counters.waits.load(std::memory_order_relaxed);
-    out.cond.stayed = g_cond_counters.stayed.load(std::memory_order_relaxed);
-    out.cond.stay_hits = g_cond_counters.stay_hits.load(std::memory_order_relaxed);
-    out.cond.stay_ns = g_cond_counters.stay_ns.load(std::memory_order_relaxed);
-    out.cond.sleeps = g_cond_counters.sleeps.load(std::memory_order_relaxed);
+    for (const CondCounters& c : g_cond_counters) {
+        out.cond.waits += c.waits.load(std::memory_order_relaxed);
+        out.cond.stayed += c.stayed.load(std::memory_order_relaxed);
+        out.cond.stay_hits += c.stay_hits.load(std::memory_order_relaxed);
+        out.cond.stay_ns += c.stay_ns.load(std::memory_order_relaxed);
+        out.cond.sleeps += c.sleeps.load(std::memory_order_relaxed);
+        out.cond.lock_waits += c.lock_waits.load(std::memory_order_relaxed);
+    }
     for (const SignalCounter& c : g_cond_signals) out.cond.signals += c.n.load(std::memory_order_relaxed);
-    out.cond.wake_calls = g_cond_counters.wake_calls.load(std::memory_order_relaxed);
-    out.cond.lock_waits = g_cond_counters.lock_waits.load(std::memory_order_relaxed);
+    out.cond.wake_calls = g_cond_wakes.wake_calls.load(std::memory_order_relaxed);
     out.lock_contended = g_lock_counters.contended.load(std::memory_order_relaxed);
     out.lock_spin_hits = g_lock_counters.spin_hits.load(std::memory_order_relaxed);
     out.lock_sleeps = g_lock_counters.sleeps.load(std::memory_order_relaxed);
