@@ -798,7 +798,8 @@ uint32_t shared_push_range() { return pc_tail_on() ? kPcEndWithTail : static_cas
 // Push constants a draw or dispatch repeats are not sent again (2026-12-15). Games give many draws in a row the same
 // arguments: RE Village pushed ~10-11k blocks a frame, 77-80 % of them the same bytes as the push before (the "Vulkan
 // calls" lines of the performance diagnostics). A target keeps the bytes it last pushed with the shared layout
-// (MlrMTLCommandBuffer::pc_sent) and a push that repeats them is left out: CPU time of the recording threads only.
+// (MlrMTLCommandBuffer::RecordingParts::pc_sent) and a push that repeats them is left out: CPU time of the recording
+// threads only.
 // g_pc_epoch makes every kept copy stale when `cmd` may hold something else: any other vkCmdPushConstants of the
 // process (internal passes: BCn decoding, FSR / MetalFX, frame generation, presentation, the network upscaler, the
 // bindless self-test), any vkBeginCommandBuffer (a recording starts with undefined push constants) and
@@ -810,7 +811,7 @@ std::atomic<uint64_t> g_pc_epoch{1};
 PFN_vkCmdPushConstants g_pc_send = nullptr;  // where kept pushes go: the driver's entry (or the call accounting's)
 PFN_vkBeginCommandBuffer g_pc_orig_begin = nullptr;
 PFN_vkCmdExecuteCommands g_pc_orig_execute = nullptr;
-static_assert(sizeof(PushConstantsData) <= sizeof(MlrMTLCommandBuffer::pc_sent), "pc_sent holds a whole block");
+static_assert(sizeof(PushConstantsData) <= sizeof(MlrMTLCommandBuffer::RecordingParts::pc_sent), "pc_sent holds a whole block");
 
 void VKAPI_PTR pc_other_push(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags st, uint32_t off,
                              uint32_t size, const void* data) {
@@ -1167,12 +1168,13 @@ void push_shared_constants_locked(MlrMTLCommandBuffer* cb, const PushConstantsDa
         cb->pc_epoch = epoch;
         cb->pc_known = 0;
     }
-    if (size <= cb->pc_known && std::memcmp(cb->pc_sent, &pc, size) == 0) {
+    uint8_t* const pc_sent = cb->parts.get().pc_sent;
+    if (size <= cb->pc_known && std::memcmp(pc_sent, &pc, size) == 0) {
         ts->add(ts->hot[kHotPcSkipped], 1);
         return;
     }
     g_pc_send(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, size, &pc);
-    std::memcpy(cb->pc_sent, &pc, size);
+    std::memcpy(pc_sent, &pc, size);
     if (size > cb->pc_known) cb->pc_known = size;
     ts->add(ts->hot[kHotPcSent], 1);
 }

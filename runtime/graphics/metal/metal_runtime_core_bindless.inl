@@ -1800,9 +1800,10 @@ bool args_take_block(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, Vk
     ArgsSpan s;
     if (!args_ring_reserve_locked(want, s)) return false;
     bool listed = false;
-    for (uint32_t i = 0; i < owner->args_ref_n; ++i) listed = listed || owner->args_refs[i] == s.buffer;
+    VkBuffer* const refs = owner->parts.get().args_refs;
+    for (uint32_t i = 0; i < owner->args_ref_n; ++i) listed = listed || refs[i] == s.buffer;
     if (!listed) {
-        owner->args_refs[owner->args_ref_n++] = s.buffer;
+        refs[owner->args_ref_n++] = s.buffer;
         ++g_args_chunks[g_args_cur].open;
     }
     hot_add(kHotArgsBlocks);
@@ -1823,15 +1824,17 @@ void args_release_refs(MlrMTLCommandBuffer* cb) MLR_EXCLUDES(g_bindless_mtx) {
     if (!cb || (cb->args_ref_n == 0 && cb->args_buf == VK_NULL_HANDLE)) return;
     hot_add(kHotArgsLocks);
     std::lock_guard lock(g_bindless_mtx);
+    // With references there is a block that lists them (args_take_block); without any, none is made for this.
+    VkBuffer* const refs = cb->args_ref_n ? cb->parts.get().args_refs : nullptr;
     for (uint32_t i = 0; i < cb->args_ref_n; ++i) {
         for (ArgsChunk& c : g_args_chunks) {
-            if (c.buf.buffer == cb->args_refs[i] && c.open > 0) {
+            if (c.buf.buffer == refs[i] && c.open > 0) {
                 --c.open;
                 c.max_seq = std::max<uint64_t>(c.max_seq, cb->submit_seq);  // 0 when it dies uncommitted
                 break;
             }
         }
-        cb->args_refs[i] = VK_NULL_HANDLE;
+        refs[i] = VK_NULL_HANDLE;
     }
     cb->args_ref_n = 0;
     if (cb->args_buf != VK_NULL_HANDLE && !g_args_chunks.empty() && g_args_chunks[g_args_cur].buf.buffer == cb->args_buf &&

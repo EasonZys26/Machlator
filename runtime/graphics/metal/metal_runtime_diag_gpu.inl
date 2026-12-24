@@ -90,13 +90,14 @@ void trace_copy(MlrMTLCommandBuffer* cb, CopyKind kind, uint64_t w, uint64_t h, 
     if (!cb) return;
     const char* what = "";
     const auto pw = static_cast<uint32_t>(w), ph = static_cast<uint32_t>(h);
+    submit_note::WorkNote& work = cb->parts.get().work;
     switch (kind) {
-        case CopyKind::kBufCopy: what = "bufcopy", cb->work.buffer_copies.buffer(w); break;
-        case CopyKind::kFill: what = "fill", cb->work.fills.buffer(w); break;
-        case CopyKind::kUpload: what = "upload", cb->work.uploads.picture(pw, ph); break;
-        case CopyKind::kReadback: what = "readback", cb->work.readbacks.picture(pw, ph); break;
-        case CopyKind::kTexCopy: what = "texcopy", cb->work.texture_copies.picture(pw, ph); break;
-        case CopyKind::kMipmaps: what = "mipmaps", cb->work.mipmaps.picture(pw, ph); break;
+        case CopyKind::kBufCopy: what = "bufcopy", work.buffer_copies.buffer(w); break;
+        case CopyKind::kFill: what = "fill", work.fills.buffer(w); break;
+        case CopyKind::kUpload: what = "upload", work.uploads.picture(pw, ph); break;
+        case CopyKind::kReadback: what = "readback", work.readbacks.picture(pw, ph); break;
+        case CopyKind::kTexCopy: what = "texcopy", work.texture_copies.picture(pw, ph); break;
+        case CopyKind::kMipmaps: what = "mipmaps", work.mipmaps.picture(pw, ph); break;
     }
     if (!g_vk || !g_vk->address_report_requested()) return;
     char b[128];
@@ -354,7 +355,7 @@ void trace_submit(MlrMTLCommandBuffer* cb, uint64_t frame) {
     g_recent_submits[g_recent_submit_seq % g_recent_submits.size()] = {
         cb->submit_seq,
         "#" + std::to_string(cb->submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t),
-        cb->work, cb->pending_present != nullptr};
+        cb->parts.peek() ? cb->parts.peek()->work : submit_note::WorkNote{}, cb->pending_present != nullptr};
     SubmittedBreadcrumbs& sb = g_submit_bc[g_recent_submit_seq % g_submit_bc.size()];
     sb.submit_no = g_recent_submit_seq;
     sb.frame = frame;

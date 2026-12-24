@@ -20,6 +20,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
     // +0 like -[MTLCommandQueue commandBuffer]: the caller's pool owns the creation reference; from commit to
     // completion the completion queue holds one of its own (enqueue_completion).
     objc::set_object_dtor(cb, &cmd_buffer_dtor);
+    g_cb_alive.fetch_add(1, std::memory_order_relaxed);
     cb->open.tracked = true;  // counts as open from the first thing recorded into it (open_cmdbufs.hpp)
     objc::autorelease_object(cb);
     if (g_cb_trace_used.load(std::memory_order_relaxed) || g_breadcrumb_buf.buffer != VK_NULL_HANDLE) {
@@ -91,7 +92,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
         cb->cur_prim_restart = -1;
         cb->compute_finish_pending = false;
         cb->xfer_pending = false;
-        cb->xfer_ranges.clear();
+        if (XferRanges* x = cb->xfer.peek()) x->clear();
         cb->upload_image = VK_NULL_HANDLE;
         cb->upload_n = 0;
         if (cb->readback) cb->readback->clear();

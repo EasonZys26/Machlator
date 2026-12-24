@@ -19,6 +19,7 @@ TESTS = {
     "args_spare": ["tests/test_metal_logic/args_spare_test.cpp"],
     "begun_pipelines": ["tests/test_metal_logic/begun_pipelines_test.cpp"],
     "bake_skip": ["tests/test_metal_logic/bake_skip_test.cpp"],
+    "cmd_parts": ["tests/test_metal_logic/cmd_parts_test.cpp"],
     "compute_run": ["tests/test_metal_logic/compute_run_test.cpp"],
     "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "cpu_copy": ["tests/test_metal_logic/cpu_copy_test.cpp"],

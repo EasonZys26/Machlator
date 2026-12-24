@@ -83,7 +83,7 @@ void* adopt_cb_transient(MlrMTLCommandBuffer* cb, objc::ObjcObject* obj, bool re
         if (!legacy_record_paths()) {
             const uint32_t slot = cb->keep_n.fetch_add(1, std::memory_order_relaxed);
             if (slot < MlrMTLCommandBuffer::kKeepInline) {
-                cb->keep_inline[slot] = obj;
+                cb->parts.get().keep_inline[slot] = obj;
                 return returned_to_game ? objc::autorelease_object(obj) : obj;
             }
         }
@@ -325,16 +325,56 @@ void wait_for(MlrMTLCommandBuffer* cb);
 bool any_held();
 std::string take_stats();
 }  // namespace mtl_events
+// The objects `cb` kept alive in its own table (adopt_cb_transient) lose that reference: the GPU is done with the command
+// buffer, or it was never committed.
+void cb_release_kept(MlrMTLCommandBuffer* cb) {
+    const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
+    if (kept == 0) return;
+    objc::ObjcObject** const table = cb->parts.get().keep_inline;  // the one adopt_cb_transient wrote into
+    for (uint32_t i = 0; i < kept; ++i) {
+        if (objc::ObjcObject* k = table[i]) {
+            table[i] = nullptr;
+            objc::release_object(k);
+        }
+    }
+}
+
+// Command buffers alive, and those of them whose GPU work has completed: such a one is held by the game, or by a thread
+// without an autorelease pool, which keeps what it autoreleased until it ends (metal_runtime_cmd_parts.hpp). For the
+// "Command buffers" line of the log.
+std::atomic<int64_t> g_cb_alive{0}, g_cb_finished_alive{0};
+
+// Nothing records into `cb` any more: what only its recording needed goes (metal_runtime_cmd_parts.hpp). `finished`: the
+// GPU has completed it and its handlers have run (the completion thread, last thing before it lets the command buffer
+// go); false: the object is being destroyed. A call a program still makes on a finished command buffer finds new, empty
+// tables: pc_known says so for the push constants, the others count from zero already (upload_n after the run was
+// closed, args_ref_n and keep_n after the commit and the completion).
+void cb_recording_done(MlrMTLCommandBuffer* cb, bool finished) {
+    cb->pc_known = 0;
+    cb->parts.drop();
+    cb->xfer.drop();
+    cb->scratch.drop();
+    delete std::exchange(cb->readback, nullptr);  // made again by the next copy out of a texture, if one comes
+    // Empty since the commit; their memory is not the object's and would stay behind it (the object is freed as memory).
+    std::vector<MlrMTLBuffer*>().swap(cb->host_read_writes);
+    std::vector<MlrMTLCommandBuffer::StagingCheck>().swap(cb->staging_checks);
+    if (finished && !cb->finished_counted) {
+        cb->finished_counted = true;
+        g_cb_finished_alive.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void cmd_buffer_dtor(objc::ObjcObject* o) {
     // Phase 2 item 4 state kept in the object itself (all empty for a command buffer that completed: commit dropped its
     // args ring references, trace_submit took its trace, the completion thread released its inline keeps).
     auto* cb = static_cast<MlrMTLCommandBuffer*>(o);
+    g_cb_alive.fetch_sub(1, std::memory_order_relaxed);
+    if (cb->finished_counted) g_cb_finished_alive.fetch_sub(1, std::memory_order_relaxed);
     // Never committed: its pools, fence and acquire semaphore (a commit hands them to a RetiredCmdBatch and clears them).
     if (cb->cmd != VK_NULL_HANDLE || cb->pool != VK_NULL_HANDLE || cb->fence != VK_NULL_HANDLE ||
         cb->acquire_sem != VK_NULL_HANDLE || cb->render_done_sem != VK_NULL_HANDLE) {
         cb_drop_unsubmitted(cb);
     }
-    delete std::exchange(cb->readback, nullptr);
     mtl_events::drop(cb);
     cb_swapchain_use_ends(cb);  // never committed: surface_lost() does not wait for it (g_swap_direct_open)
     g_open_cbs.close(cb->open);
@@ -346,13 +386,8 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     rb_trace::post_forget(cb);
     args_release_refs(cb);
     (void)take_cb_trace(cb);
-    const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
-    for (uint32_t i = 0; i < kept; ++i) {
-        if (objc::ObjcObject* k = cb->keep_inline[i]) {
-            cb->keep_inline[i] = nullptr;
-            objc::release_object(k);
-        }
-    }
+    cb_release_kept(cb);
+    cb_recording_done(cb, /*finished=*/false);
     CbSyncInfo info;
     {
         std::lock_guard lock(g_cbsync_mtx);
@@ -1200,17 +1235,11 @@ void completion_thread_main() {
         }
         // The GPU is done with this command buffer: its encoders (and what else it kept alive) lose the reference
         // the command buffer held (adopt_cb_transient): first those it keeps inline (created first), then the rest.
-        if (pc.cb) {
-            const uint32_t kept =
-                std::min(pc.cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
-            for (uint32_t i = 0; i < kept; ++i) {
-                if (objc::ObjcObject* k = pc.cb->keep_inline[i]) {
-                    pc.cb->keep_inline[i] = nullptr;
-                    objc::release_object(k);
-                }
-            }
-        }
+        if (pc.cb) cb_release_kept(pc.cb);
         for (objc::ObjcObject* k : pc.sync.keep) objc::release_object(k);
+        // Nothing records into it any more and nobody reads its tables: they go now, not with the object, which a thread
+        // without an autorelease pool keeps until it ends.
+        if (pc.cb) cb_recording_done(pc.cb, /*finished=*/true);
         if (pc.cb) objc::release_object(pc.cb);
     }
 }

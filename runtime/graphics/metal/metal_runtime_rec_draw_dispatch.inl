@@ -317,7 +317,7 @@ bool draw_spareable_locked(MlrMTLRenderCommandEncoder* enc, uint64_t vcount, uin
     } else {
         vkCmdDrawIndirect(enc->rec->cmd, buf, off, 1, sizeof(args));
     }
-    enc->cmd_buf->scratch_draws.drawn(enc->bake_image, enc->bake_level, reinterpret_cast<uint32_t*>(host));
+    enc->cmd_buf->scratch.get().drawn(enc->bake_image, enc->bake_level, reinterpret_cast<uint32_t*>(host));
     g_stat_bake_draws.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -1679,7 +1679,7 @@ void flush_compute_writes_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_
     const bool compute = cb->compute_finish_pending, xfer = cb->xfer_pending;
     cb->compute_finish_pending = false;
     cb->xfer_pending = false;
-    cb->xfer_ranges.clear();
+    if (XferRanges* x = cb->xfer.peek()) x->clear();
     if (cb->cmd == VK_NULL_HANDLE) return;
     if (!xfer) {
         cenc_finish_dispatch(cb->cmd);
@@ -1712,8 +1712,8 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
                              nullptr, 0, nullptr);
         count_barrier(kBarXferIn);
         cb->xfer_pending = true;
-        cb->xfer_ranges.clear();
-    } else if (cb->xfer_ranges.takes(rd, wr)) {
+        if (XferRanges* x = cb->xfer.peek()) x->clear();
+    } else if (const XferRanges* x = cb->xfer.peek(); !x || x->takes(rd, wr)) {  // no table yet: an empty one
         hot_add(kHotXferBarriersSkipped);
     } else {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1722,9 +1722,9 @@ void xfer_begin_locked(MlrMTLCommandBuffer* cb, uint64_t rd_b, uint64_t rd_e, ui
         vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
         count_barrier(kBarXferBetween);
-        cb->xfer_ranges.clear();
+        if (XferRanges* x = cb->xfer.peek()) x->clear();
     }
-    cb->xfer_ranges.add(rd, wr);
+    cb->xfer.get().add(rd, wr);
 }
 
 // GPU address range of `size` bytes at `off` in a buffer; unknown address -> the whole address space (conflicts with
@@ -1860,7 +1860,7 @@ bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone) MLR_REQUIRES_S
     cb->cur_prim_restart = -1;
     cb->compute_finish_pending = false;  // the full barrier below orders the ended chunk before everything
     cb->xfer_pending = false;
-    cb->xfer_ranges.clear();
+    if (XferRanges* x = cb->xfer.peek()) x->clear();
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

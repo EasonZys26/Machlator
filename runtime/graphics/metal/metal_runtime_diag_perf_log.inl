@@ -1094,6 +1094,22 @@ void log_gpu_memory(long mem_avail) {
                  static_cast<unsigned long long>(g_args_freed.load(std::memory_order_relaxed)),
                  args_ring_lean() ? " (MACHLATOR_ARGS_RING_LEAN=1: a chunk beyond two goes after 600 frames unused)" : "");
     }
+    {
+        // Finished command buffers that are still alive: the game holds them, or a thread without an autorelease pool
+        // keeps them until it ends. Each is the object alone now; what its recording needed went when the GPU finished it.
+        const int64_t alive = g_cb_alive.load(std::memory_order_relaxed);
+        const int64_t finished = g_cb_finished_alive.load(std::memory_order_relaxed);
+        const uint64_t made = cmd_parts::g_counters.bytes_made.load(std::memory_order_relaxed);
+        const uint64_t freed = cmd_parts::g_counters.bytes_freed.load(std::memory_order_relaxed);
+        MLR_LOGI(kTag, "Command buffers: %lld alive, %lld of them finished and still held (by the game, or by a thread "
+                 "without an autorelease pool until it ends): %.1f MiB, %zu bytes each | recording tables outside the "
+                 "objects: %.1f MiB now, %.1f MiB freed in the run (%llu blocks)",
+                 static_cast<long long>(alive), static_cast<long long>(finished),
+                 static_cast<double>(finished > 0 ? finished : 0) * static_cast<double>(sizeof(MlrMTLCommandBuffer) + 32) / 1048576.0,
+                 sizeof(MlrMTLCommandBuffer), static_cast<double>(made - freed) / 1048576.0,
+                 static_cast<double>(freed) / 1048576.0,
+                 static_cast<unsigned long long>(cmd_parts::g_counters.freed.load(std::memory_order_relaxed)));
+    }
     if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
         MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles of the game's queues waited for "
                  "their turn, %.1f s in all (up to %u at once now)", dc.inside, dc.most,
