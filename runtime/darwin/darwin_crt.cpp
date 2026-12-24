@@ -2271,6 +2271,30 @@ void register_darwin_symbols(
     reg("_nextafter", static_cast<double (*)(double, double)>(&std::nextafter));
     reg("_frexpf", &std::frexpf);
     reg("___isfinited", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
+    reg("___isfinitef", +[](float x) -> int { return std::isfinite(x) ? 1 : 0; });
+    reg("___isfinitel", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
+    // Darwin <math.h> FP_* constants differ from glibc/Bionic (FP_NAN=1, FP_INFINITE=2, FP_ZERO=3, FP_NORMAL=4,
+    // FP_SUBNORMAL=5). Factorio's bundled number formatter calls ___fpclassifyd; unresolved, 0.0 formatted as
+    // "0e-2147483648" (e.g. parameter-0e-2147483648.png).
+    static constexpr auto darwin_fpclassify = [](int c) -> int {
+        switch (c) {
+            case FP_NAN: return 1;
+            case FP_INFINITE: return 2;
+            case FP_ZERO: return 3;
+            case FP_NORMAL: return 4;
+            case FP_SUBNORMAL: return 5;
+            default: return 0;
+        }
+    };
+    reg("___fpclassifyd", +[](double x) -> int { return darwin_fpclassify(std::fpclassify(x)); });
+    reg("___fpclassifyf", +[](float x) -> int { return darwin_fpclassify(std::fpclassify(x)); });
+    reg("___fpclassifyl", +[](double x) -> int { return darwin_fpclassify(std::fpclassify(x)); });  // Darwin arm64 long double = double
+    reg("___isnand", +[](double x) -> int { return std::isnan(x) ? 1 : 0; });
+    reg("___isnanf", +[](float x) -> int { return std::isnan(x) ? 1 : 0; });
+    reg("___isinfd", +[](double x) -> int { return std::isinf(x) ? 1 : 0; });
+    reg("___isinff", +[](float x) -> int { return std::isinf(x) ? 1 : 0; });
+    reg("___isnormald", +[](double x) -> int { return std::isnormal(x) ? 1 : 0; });
+    reg("___isnormalf", +[](float x) -> int { return std::isnormal(x) ? 1 : 0; });
     reg("_feclearexcept", &feclearexcept);
     reg("_feholdexcept", &feholdexcept);
     reg("_fetestexcept", &fetestexcept);
@@ -2342,6 +2366,7 @@ void register_darwin_symbols(
     // mbstate_t is 128 bytes on Darwin and 8 on Bionic: the guest's larger object holds Bionic's at its start.
     reg("_wctomb", &std::wctomb);
     reg("_mbtowc", &std::mbtowc);
+    reg("_mblen", &std::mblen);
     reg("_mbstowcs", &std::mbstowcs);
     reg("_wcrtomb", errno_synced<&std::wcrtomb, Fails::kMinusOne>);
     reg("_mbrtowc", errno_synced<&std::mbrtowc, Fails::kErrnoSet>);
@@ -2812,6 +2837,14 @@ void register_darwin_symbols(
     // _Unwind_Context and _Unwind_Exception only pass between these, all the host's (LLVM libunwind, as on a Mac).
     reg("__Unwind_Backtrace", &_Unwind_Backtrace);
     reg("__Unwind_GetIP", &_Unwind_GetIP);
+    // What a game's own libc++abi personality asks for while it looks for a landing pad, and its crash handler for a
+    // stack trace (Factorio: missing, the trace came out as 0xffffffffffffffff and no catch could match an exception).
+    reg("__Unwind_GetIPInfo", &_Unwind_GetIPInfo);
+    reg("__Unwind_GetLanguageSpecificData", &_Unwind_GetLanguageSpecificData);
+    reg("__Unwind_GetRegionStart", &_Unwind_GetRegionStart);
+    reg("__Unwind_GetGR", &_Unwind_GetGR);
+    reg("__Unwind_GetDataRelBase", &_Unwind_GetDataRelBase);
+    reg("__Unwind_GetTextRelBase", &_Unwind_GetTextRelBase);
     // What a JIT raising its errors through the unwinder imports (LuaJIT: Balatro's Lua.framework).
     reg("__Unwind_RaiseException", &_Unwind_RaiseException);
     reg("__Unwind_DeleteException", &_Unwind_DeleteException);
