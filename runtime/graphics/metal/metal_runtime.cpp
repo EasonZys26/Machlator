@@ -13,6 +13,7 @@
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_event_order.hpp"
+#include "metal_runtime_group_loops.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
 #include "metal_runtime_heap_faults.hpp"

@@ -1,5 +1,6 @@
 // Included by metal_runtime_pso_library.inl, before the compute pipelines are made: thread groups on Arm's Mali
-// (metal_runtime_group_rules.hpp says which rules and why), and groups larger than any device allows.
+// (metal_runtime_group_rules.hpp and metal_runtime_group_loops.hpp say which rules and why), and groups larger than any
+// device allows.
 //
 //   * Mali only: a kernel of which some threads could miss a barrier is compiled from a changed copy of its SPIR-V. The
 //     translated kernel on the disk stays as it is, so nothing changes for another GPU.
@@ -28,22 +29,27 @@ bool words_of(const MlrMTLFunction* fn, std::vector<uint32_t>& words) {
 
 // Looks at the barriers of `words` and changes them where a thread could miss one.
 Rule apply_rule(MlrMTLFunction* fn, std::vector<uint32_t>& words) {
-    const group_rules::Facts f = group_rules::even_barriers(words);
+    const group_rules::Held h = group_rules::hold_loops(words, narrow_lanes());
+    const group_rules::Facts f = group_rules::even_barriers(words);  // looks at nothing when a barrier is in a loop
     // The first return of every translated kernel is that of a whole group outside the dispatch (setup_grid_clip): all of
-    // its threads take it, which the rule allows. It is evened out as well: what the fault comes from is not known yet, and
-    // the next log is to say something about every kernel. Not worth a line, though.
+    // its threads take it, which the rule allows. It is evened out as well: one kernel that ends in the fault is known (a
+    // loop, metal_runtime_group_loops.hpp), whether it is the only sort is not. Not worth a line, though.
     const bool only_whole_groups = f.returns == 1 && f.added == f.barriers;
-    const Rule rule = !f.barriers ? kNoBarrier : f.looped ? kInLoop : f.added ? kChanged : kEven;
+    const Rule rule = !f.barriers ? kNoBarrier : h.changed() || f.added ? kChanged : f.looped && h.why_not ? kInLoop : kEven;
     if (fn->group_rule.exchange(rule, std::memory_order_relaxed) == kNotLooked && (rule == kInLoop || (rule == kChanged && !only_whole_groups))) {
         static std::atomic<uint32_t> s_logged{0};
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 64) {
-            if (rule == kChanged) {
+            if (h.changed()) {
+                MLR_LOGI(kTag, "Thread groups: %s (%s) has %u barriers in %u loops: in %u of them all threads stay until the last one "
+                         "is done, %u questions to a SIMD-group go through group memory",
+                         fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers, h.loops, h.held, h.ballots);
+            } else if (rule == kChanged) {
                 MLR_LOGI(kTag, "Thread groups: %s (%s) could end or go on without some of its %u barriers: %u added, so that "
                          "all threads of a group meet the same number (Mali loses the device otherwise)",
                          fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers, f.added);
             } else {
-                MLR_LOGI(kTag, "Thread groups: %s (%s) has a barrier in a loop (%u in all): left as it is",
-                         fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers);
+                MLR_LOGI(kTag, "Thread groups: %s (%s) has a barrier in a loop (%u in all): left as it is, %s",
+                         fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), f.barriers, h.why_not);
             }
         }
     }
@@ -201,7 +207,7 @@ void name_barrier_kernels(uint64_t seq) {
             if (rule == kNotLooked || rule == kNoBarrier) continue;
             if (++with > 24) continue;
             MLR_LOGE(kTag, "  with barriers: %s %s%s", tag.c_str(), fn_name_or(fn, "cs"),
-                     rule == kChanged ? " (evened out)" : rule == kInLoop ? " (a barrier in a loop)" : "");
+                     rule == kChanged ? " (changed: all threads come to each)" : rule == kInLoop ? " (a barrier in a loop)" : "");
             dump_shader_by_tag(tag, "a kernel with barriers, in the command buffer the GPU stopped in");
         }
         MLR_LOGE(kTag, "Command buffer #%llu: %zu kernels, %u of them with barriers. Fault 0x55 (INSTR_BARRIER_FAULT) is in one of "

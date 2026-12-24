@@ -4,7 +4,8 @@
 // 1. Every thread of a group has to come to every barrier. A thread that has returned already, or went round a barrier,
 //    ends the whole submission on a Mali: "INSTR_BARRIER_FAULT" (0x55), and the device is lost. The chips the games were
 //    written for wait for the threads that are left. even_barriers() gives each way through a kernel the same number of
-//    barriers: one that has fewer gets the missing ones where it joins the others or returns.
+//    barriers: one that has fewer gets the missing ones where it joins the others or returns. Barriers in a loop:
+//    metal_runtime_group_loops.hpp.
 // 2. A group has at most 512 threads there; Metal allows 1024, and RE Engine's WhitePointCS uses them. split_group() makes
 //    the kernel of one part of such a group: the same groups are then dispatched once for each part. Only for a kernel
 //    whose threads neither wait for each other nor share group memory; for the others there is no such way.
