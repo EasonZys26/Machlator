@@ -38,13 +38,14 @@ constexpr int kScanEveryTicks = 5;       // the thread list: the game starts and
 constexpr uint64_t kPlayingFrames = 5;   // frames in a second that mean "the game is running", not loading
 constexpr float kHotHeadroom = 0.95f;    // 1.0 = the phone throttles
 constexpr float kHotLimited = 0.90f;     // under a frame limit: from where the thermal guard sets one
-// The same for a clock raised for a GPU that waits for the CPU (MACHLATOR_CLOCK_STARVED). The forecast is the skin's
-// (1.0 = 50 C on the Odin 3), not the chip's: at 1.0-1.2 its GPU still ran at the full 1100 MHz in 23 of 27 busy windows,
-// and the chip was at 87 C at most in walks up to 1.32 (Cronos, 2026-12-22).
-constexpr float kHotStarved = 1.25f, kHotHold = 1.40f;  // of modes 1 and 2
+// The same for a clock raised for a GPU that waits for the CPU, in mode 2 of MACHLATOR_CLOCK_STARVED. The forecast is the
+// skin's (1.0 = 50 C on the Odin 3, a handheld with a fan), not the chip's: at 1.0-1.2 its GPU still ran at the full 1100 MHz
+// in 23 of 27 busy windows, and the chip was at 87 C at most in walks up to 1.32 (Cronos, 2026-12-22). A phone held in the
+// hand and without a fan is not to be taken there: mode 1 keeps the limits above.
+constexpr float kHotHold = 1.40f;
 // MACHLATOR_CLOCK_STARVED, off by default: 1 = a GPU that waits for the CPU may raise the clock as well, after a trial
 // (Cronos under a limit of 40: the worst second of a walk 38 fps with it, 31 and 36 without). 2 = without a trial, and
-// the clock stays ready for the next dip (BoostInput::hold).
+// the clock stays ready for the next dip (BoostInput::hold), also on a hot device: for one with a fan.
 int starved_mode() {
     static const int mode = [] {
         const char* v = std::getenv("MACHLATOR_CLOCK_STARVED");
@@ -523,7 +524,7 @@ private:
         if (starved_on()) in.starved_ms = static_cast<double>(starved) / n;
         in.hold = starved_mode() == 2;
         const bool for_gpu = boost_.starving() || (!boost_.active() && in.starved_ms >= BoostController::kStarved);
-        const float too_hot = for_gpu ? (in.hold ? kHotHold : kHotStarved) : paced > 0 ? kHotLimited : kHotHeadroom;
+        const float too_hot = for_gpu && in.hold ? kHotHold : paced > 0 ? kHotLimited : kHotHeadroom;
         in.hot = !std::isnan(heat) && heat >= too_hot;
         const BoostController::Event e = boost_.tick(in);
         g_target_ns.store(target, std::memory_order_relaxed);

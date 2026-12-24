@@ -45,7 +45,8 @@ public:
         by_default("MACHLATOR_VIS_MARK", "2");       // the engine only asks whether anything of a box was seen
         by_default("MACHLATOR_DRAW_MERGE", "1");     // the slices of its fog
         by_default("MACHLATOR_KEEP_MEMORY", "1");    // it makes and frees large textures all the time
-        by_default("MACHLATOR_CLOCK_STARVED", "2");  // the GPU waits for the CPU here
+        // The GPU waits for the CPU here. How far the measured device went in heat (2) is for one with a fan like it.
+        by_default("MACHLATOR_CLOCK_STARVED", ::strcasecmp(device::info().manufacturer.c_str(), "AYN") == 0 ? "2" : "1");
         // A heap made ahead is 256 MiB and more that nothing uses yet.
         const uint64_t memory = memory_mib();
         if (memory >= 14 * 1024) by_default("MACHLATOR_HEAP_RESERVE", "1");
