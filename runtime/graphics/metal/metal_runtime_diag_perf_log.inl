@@ -1086,6 +1086,14 @@ void log_gpu_memory(long mem_avail) {
                  static_cast<unsigned long long>(s_given.load(std::memory_order_relaxed) >> 20));
     }
 #endif
+    if (args_ring_lean() || g_args_made_recording.load(std::memory_order_relaxed) != 0) {
+        MLR_LOGI(kTag, "Args ring: %zu chunks now; in the run %llu made on a recording thread, %llu made ahead on a thread "
+                 "of their own, %llu freed%s", args_chunks,
+                 static_cast<unsigned long long>(g_args_made_recording.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_args_made_ahead.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_args_freed.load(std::memory_order_relaxed)),
+                 args_ring_lean() ? " (MACHLATOR_ARGS_RING_LEAN=1: a chunk beyond two goes after 600 frames unused)" : "");
+    }
     if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
         MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles of the game's queues waited for "
                  "their turn, %.1f s in all (up to %u at once now)", dc.inside, dc.most,
