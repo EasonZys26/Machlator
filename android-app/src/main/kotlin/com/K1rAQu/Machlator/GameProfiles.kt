@@ -118,6 +118,9 @@ object GameProfiles {
     /** Cyberpunk 2077 from any store (by bundle id): its profile's own Debug switches are offered. */
     fun isCyberpunk(bundleId: String): Boolean = bundleId.startsWith("com.cdprojektred.cyberpunk", ignoreCase = true)
 
+    /** Cronos: The New Dawn: with Turnip its profile (runtime/profiles/cronos) turns some of the Debug switches on. */
+    fun isCronos(bundleId: String): Boolean = bundleId.equals("com.bloober.Cronos", ignoreCase = true)
+
     /** Games whose hero walks after the cursor: the pad-as-mouse scheme starts as WALK (by bundle id). */
     fun walksAfterCursor(bundleId: String): Boolean = bundleId.startsWith("com.GGG.PathOfExile", ignoreCase = true)
 }

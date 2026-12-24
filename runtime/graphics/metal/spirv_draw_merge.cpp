@@ -12,7 +12,8 @@ using Words = std::vector<uint32_t>;
 
 enum : uint16_t {
     kExtInst = 12, kEntryPoint = 15, kTypeInt = 21, kTypeVector = 23, kTypeStruct = 30, kTypePointer = 32, kConstant = 43, kFunction = 54,
-    kFunctionEnd = 56, kFunctionCall = 57, kVariable = 59, kLoad = 61, kAccessChain = 65, kDecorate = 71,
+    kFunctionCall = 57, kVariable = 59, kLoad = 61, kStore = 62, kCopyMemory = 63, kCopyMemorySized = 64, kAccessChain = 65,
+    kInBoundsAccessChain = 66, kDecorate = 71,
     kMemberDecorate = 72, kConstruct = 80, kExtract = 81, kCopyObject = 83, kUConvert = 113, kConvertUToPtr = 120,
     kBitcast = 124, kIAdd = 128, kISub = 130, kIMul = 132, kSelect = 169, kULessThan = 176, kShiftRight = 194,
     kBitOr = 197, kBitAnd = 199, kLabel = 248,
@@ -35,7 +36,7 @@ struct Module {
     };
     const Words& w;
     std::vector<Inst> insts;
-    std::unordered_map<uint32_t, uint32_t> uints, ulongs;  // constant id -> value (ulongs: below 2^32)
+    std::unordered_map<uint32_t, uint32_t> uints, ulongs;  // constant id -> value (uints: int as well; ulongs: below 2^32)
     std::unordered_map<uint32_t, uint32_t> vec4s;          // id of a 4-component vector type -> component type
     std::unordered_map<uint32_t, Type2> pointers;          // id -> storage class, pointee
     uint32_t uint_t = 0, int_t = 0, ulong_t = 0;
@@ -60,7 +61,7 @@ struct Module {
             if (op == kTypeInt && wc == 4 && p[3] == 1 && p[2] == 32) int_t = p[1];
             if (op == kTypeVector && wc == 4 && p[3] == 4) vec4s[p[1]] = p[2];
             if (op == kTypePointer && wc == 4) pointers[p[1]] = {p[2], p[3]};
-            if (op == kConstant && wc == 4 && p[1] == uint_t) uints[p[2]] = p[3];
+            if (op == kConstant && wc == 4 && (p[1] == uint_t || p[1] == int_t)) uints[p[2]] = p[3];
             if (op == kConstant && wc == 5 && p[1] == ulong_t && p[4] == 0) ulongs[p[2]] = p[3];
             if (op == kVariable && wc >= 4 && p[3] == kPushConstant) {
                 if (push_var) return false;
@@ -75,17 +76,33 @@ struct Module {
     }
     // The push constant member an access chain names, or -1.
     int64_t push_member(const Inst& i) const {
-        if (i.op != kAccessChain || i.wc < 5 || at(i)[3] != push_var) return -1;
+        if (!is_chain(i.op) || i.wc < 5 || at(i)[3] != push_var) return -1;
         const auto c = uints.find(at(i)[4]);
         return c == uints.end() ? -2 : static_cast<int64_t>(c->second);
     }
-
+    static bool is_chain(uint16_t op) { return op == kAccessChain || op == kInBoundsAccessChain; }
+    // Does the instruction take one of these pointers as it is, not a part of what it points to? The ways SPIR-V has for a
+    // logical pointer; an access chain is not among them.
+    template <class Which>
+    bool takes(const Inst& i, Which&& which) const {
+        const uint32_t* p = at(i);
+        switch (i.op) {
+            case kLoad: case kCopyObject: return which(p[3]);
+            case kStore: case kCopyMemory: case kCopyMemorySized: return which(p[1]) || which(p[2]);
+            case kFunctionCall:
+                for (uint16_t k = 4; k < i.wc; ++k) {
+                    if (which(p[k])) return true;
+                }
+                return false;
+            default: return false;
+        }
+    }
 };
 
 // Instructions with no effect but their result. The rest keeps everything it names alive.
 bool pure(uint16_t op) {
     switch (op) {
-        case kLoad: case kAccessChain: case kConstruct: case kExtract: case kCopyObject: case kUConvert: case kConvertUToPtr:
+        case kLoad: case kAccessChain: case kInBoundsAccessChain: case kConstruct: case kExtract: case kCopyObject: case kUConvert: case kConvertUToPtr:
         case kBitcast: case kIAdd: case kISub: case kIMul: case kSelect: case kULessThan: case kShiftRight: case kBitOr:
         case kBitAnd: return true;
         default: return false;
@@ -116,6 +133,7 @@ uint32_t spirv_live_push_buffers(const Words& in, uint32_t first_member) {
     }
     uint32_t mask = 0;
     for (const auto& i : m.insts) {
+        if (m.takes(i, [&](uint32_t id) { return id == m.push_var; })) return 0xFF;  // the whole block
         const int64_t member = m.push_member(i);
         if (member == -1 || !live.count(m.at(i)[2])) continue;
         if (member == -2) return 0xFF;
@@ -132,6 +150,7 @@ bool spirv_make_draw_merge(const Words& in, uint32_t table_offset, uint32_t attr
     Module m(in);
     if (!m.parse()) return fail("no push constant block of the expected kind");
     std::unordered_set<uint32_t> located;  // variables decorated with the attribute's location, inputs or outputs
+    std::unordered_map<uint32_t, uint32_t> input_t;  // input variable -> its type
     uint32_t instance_var = 0, base_var = 0, members = 0, last_offset = 0, attr_var = 0, attr_t = 0;
     for (const auto& i : m.insts) {
         const uint32_t* p = m.at(i);
@@ -139,9 +158,12 @@ bool spirv_make_draw_merge(const Words& in, uint32_t table_offset, uint32_t attr
             if (p[3] == kInstanceIndex) instance_var = p[1];
             if (p[3] == kBaseInstance) base_var = p[1];
         }
-        if (i.op == kVariable && p[3] == kInput && located.count(p[2])) {
-            attr_var = p[2];
-            attr_t = m.pointers.count(p[1]) ? m.pointers[p[1]].b : 0;
+        if (i.op == kVariable && p[3] == kInput) {
+            input_t[p[2]] = m.pointers.count(p[1]) ? m.pointers[p[1]].b : 0;
+            if (located.count(p[2])) {
+                attr_var = p[2];
+                attr_t = input_t[p[2]];
+            }
         }
         if (i.op == kDecorate && i.wc == 4 && p[2] == kLocation && p[3] == attr_location) located.insert(p[1]);
         if (i.op == kTypeStruct && p[1] == m.push_struct) members = i.wc - 2;
@@ -151,6 +173,10 @@ bool spirv_make_draw_merge(const Words& in, uint32_t table_offset, uint32_t attr
         }
     }
     if (!instance_var || !base_var) return fail("no InstanceIndex or BaseInstance");
+    const uint32_t index_t = input_t[instance_var];
+    if (index_t == 0 || index_t != input_t[base_var] || (index_t != m.uint_t && index_t != m.int_t)) {
+        return fail("InstanceIndex and BaseInstance of different types");
+    }
     const bool attr_vec4 = m.vec4s.count(attr_t) != 0;  // missing components read as 0, 0, 1
     if (attr_vec4) attr_t = m.vec4s[attr_t];
     if (attr_location != kNoMergeAttr && (!attr_var || (attr_t != m.uint_t && attr_t != m.int_t))) {
@@ -174,23 +200,30 @@ bool spirv_make_draw_merge(const Words& in, uint32_t table_offset, uint32_t attr
         }
         const int64_t member = m.push_member(i);
         if (member == -2) return fail("push constants indexed dynamically");
+        if (m.takes(i, [&](uint32_t id) { return id == m.push_var; })) return fail("the push constants as a whole");
+        if (i.op != kLoad && m.takes(i, [&](uint32_t id) {
+                return id == instance_var || (attr_var && id == attr_var) || chain_args.count(id) || chain_b7.count(id);
+            })) {
+            return fail("a pointer to what is to be replaced is handed on");
+        }
         // The new values are made in the entry point; a helper function does not see them.
         if (function != entry && (member == kVsArgsMember || member == kBuffer7Member || (i.op == kLoad && (p[3] == instance_var || (attr_var && p[3] == attr_var))))) {
             return fail("a helper function reads what is to be replaced");
         }
         if (member == kVsArgsMember) chain_args.insert(p[2]);
         if (member == kBuffer7Member) chain_b7.insert(p[2]);
+        if (i.op == kLoad && (chain_args.count(p[3]) || chain_b7.count(p[3])) && p[1] != m.ulong_t) return fail("another push constant layout");
         if (i.op == kLoad && chain_args.count(p[3])) args.insert(p[2]);
         if (i.op == kLoad && chain_b7.count(p[3])) load_b7.insert(i.off);
         if (i.op == kLoad && p[3] == instance_var) load_instance.insert(i.off);
         if (i.op == kLoad && attr_var && p[3] == attr_var) load_attr.insert(i.off);
-        if (i.op == kAccessChain && attr_var && p[3] == attr_var) return fail("the per-draw attribute through a pointer");
-        if (i.op == kAccessChain && p[3] == instance_var) return fail("InstanceIndex through a pointer");
+        if (Module::is_chain(i.op) && attr_var && p[3] == attr_var) return fail("the per-draw attribute through a pointer");
+        if (Module::is_chain(i.op) && p[3] == instance_var) return fail("InstanceIndex through a pointer");
         // The table's address may only be used as address + constant: anything else could reach buffer 8's slot.
         for (uint16_t k = 1; k < i.wc; ++k) {
             if (i.op == kLoad && k == 2) continue;
-            if (i.op < kFunction || !args.count(p[k])) continue;
-            if (i.op == kExtract || i.op == kConstant) continue;  // literals
+            if (!args.count(p[k])) continue;  // what comes before the functions names none of them
+            if (i.op == kExtract) continue;   // literals
             const auto c = i.op == kIAdd && i.wc == 5 ? m.ulongs.find(p[k == 3 ? 4 : 3]) : m.ulongs.end();
             if (c == m.ulongs.end()) return fail("the argument table is not read at constant offsets");
             if (c->second == kBuffer8At) add_b8.insert(i.off);
@@ -233,8 +266,8 @@ bool spirv_make_draw_merge(const Words& in, uint32_t table_offset, uint32_t attr
             prologue_done = true;
             const uint32_t ii = bound++, bi = bound++, n = bound++, off = bound++, off64 = bound++, tp = bound++, table = bound++,
                            at_entry = bound++, ptr = bound++;
-            emit(out, kLoad, {m.uint_t, ii, instance_var});
-            emit(out, kLoad, {m.uint_t, bi, base_var});
+            emit(out, kLoad, {index_t, ii, instance_var});
+            emit(out, kLoad, {index_t, bi, base_var});
             emit(out, kISub, {m.uint_t, n, ii, bi});
             emit(out, kIMul, {m.uint_t, off, n, c_entry});
             emit(out, kUConvert, {m.ulong_t, off64, off});

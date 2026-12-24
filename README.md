@@ -51,7 +51,7 @@ and changes between versions.
 | No Man's Sky | Hello Games' own | **Supported** |
 | Valheim | Unity 6 | **Supported** |
 | RoboCop: Rogue City | Unreal Engine 5 | **Supported** |
-| Cronos: The New Dawn | Unreal Engine 5 | **Supported**, solid 30-40 FPS (AYN Odin 3, Turnip, 720p) |
+| Cronos: The New Dawn | Unreal Engine 5 | **Supported**: 30-40 FPS at 720p, measured by a contributor on an AYN Odin 3 (Adreno 830, 16 GB) with Turnip; not tried on other devices |
 | Dead Island 2 | Unreal Engine 4 | **Supported** |
 | Stray | Unreal Engine 4 | Experimental |
 | Palworld | Unreal Engine 5 | Experimental |
