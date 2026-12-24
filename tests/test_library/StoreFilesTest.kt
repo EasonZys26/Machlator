@@ -256,7 +256,7 @@ private fun choiceTests(root: File) {
     }
     val out = StoreDownload(store) { synchronized(lines) { lines += it } }.run(p, 8, { _, _, _ -> }, { false })
     check("a download takes the near servers", out == StoreDownload.Outcome.DONE && complete(p) && from.keys.all { it < 8 } && from.size == 8, from.keys.sorted())
-    check("... and says where its chunks came from", lines.any { "${p.files.sumOf { f -> f.chunks.size }} chunks" in it && "server 0" in it && "0 failed" in it }, lines.lastOrNull { "chunks," in it })
+    check("... and says where its chunks came from", lines.any { "${p.files.sumOf { f -> f.chunks.size }} chunks" in it && "0 failed: server " in it && "and 2 more" in it }, lines.lastOrNull { "chunks," in it })
 
     // The speed shown: a chunk of 1 MiB every four seconds is a quarter of a MiB a second, never 0.
     val speed = DownloadSpeed()
