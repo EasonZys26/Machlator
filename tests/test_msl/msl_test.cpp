@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "graphics/metal/metal_runtime_source_text.hpp"
 #include "core/logger.hpp"
 #include "engines/nxnative/nxnative_movies.hpp"
 #include "graphics/metal/constexpr_sampler.hpp"
@@ -1676,6 +1677,29 @@ kernel void patchKernel(
               std::string::npos);
 }
 
+// [[patch(triangle, 0)]] and [[patch(quad)]]: the number of control points is not given.
+TEST(MslTessellation, PatchWithoutCount) {
+    const auto source = [](const char* patch, const char* tc) {
+        return std::string(kPrelude) + "struct CP { float4 p [[attribute(0)]]; float4 c [[attribute(1)]]; };\n"
+               "struct In { patch_control_point<CP> gl_in; };\n"
+               "struct Out { float4 c [[user(locn0)]]; float4 p [[position]]; };\n"
+               "[[ " + patch + " ]] vertex Out main0(In patchIn [[stage_in]], " + tc + " t [[position_in_patch]]) {\n"
+               "    Out o;\n    uint n = patchIn.gl_in.size();\n    int last = int(n) - 1;\n"
+               "    o.c = patchIn.gl_in[last].c;\n    o.p = mix(patchIn.gl_in[0].p, patchIn.gl_in[last].p, t.x);\n    return o;\n}\n";
+    };
+    air::AirModule m;
+    for (const auto& [name, patch, tc, type, cps] :
+         {std::tuple{"patch_zero", "patch(triangle, 0)", "float3", 1u, 32u}, std::tuple{"patch_none", "patch(quad)", "float2", 2u, 32u},
+          std::tuple{"patch_four", "patch(quad, 4)", "float2", 2u, 4u}}) {
+        EXPECT_EQ(spirv(name, source(patch, tc)), "") << name;
+        ASSERT_EQ(compile_air(source(patch, tc), m), "") << name;
+        EXPECT_EQ(m.patch_type, type) << name;
+        EXPECT_EQ(m.patch_cps, cps) << name;
+    }
+    EXPECT_NE(compile_air(source("patch(triangle, 33)", "float3"), m).find("out of range"), std::string::npos);
+    EXPECT_NE(compile_air(source("patch(triangle, -1)", "float3"), m).find("out of range"), std::string::npos);
+}
+
 TEST(MslTessellation, PostTessellationVertexFunction) {
     const std::string src = std::string(kPrelude) + kTessCommon + R"(
 constant bool has_base_vertex_instance [[ function_constant(4) ]];
@@ -2916,6 +2940,81 @@ kernel void k(threadgroup float4* a [[threadgroup(0)]], threadgroup uint* b [[th
         if (words[i] == (4u << 16 | 71u) && words[i + 2] == 1u && words[i + 3] >= 40u && words[i + 3] < 56u) ids |= 1u << (words[i + 3] - 40u);
     }
     EXPECT_EQ(ids, 9u);
+}
+
+// The parameter's number is also a block's number in a function with enough blocks: the branches to that block stay as
+// they are. 100 conditions give the function more blocks than it has values before its body; the switch makes the
+// translator check every target (without one a wrong target gave SPIR-V that is not valid).
+// One copy of a library's source serves all its functions: each gets the bytes it would have been given with its own copy.
+TEST(MslTranslated, OneSourceForAllFunctions) {
+    // A packing of runs of equal bytes stands in for zlib: the class only needs one that gives the text back.
+    msl::TextPacking runs;
+    runs.pack = [](const void* from, size_t size, void* to, size_t room) -> size_t {
+        const auto* in = static_cast<const uint8_t*>(from);
+        auto* out = static_cast<uint8_t*>(to);
+        size_t n = 0;
+        for (size_t i = 0; i < size;) {
+            size_t k = 1;
+            while (i + k < size && k < 255 && in[i + k] == in[i]) ++k;
+            if (n + 2 > room) return 0;
+            out[n++] = static_cast<uint8_t>(k);
+            out[n++] = in[i];
+            i += k;
+        }
+        return n;
+    };
+    runs.unpack = [](const void* from, size_t size, void* to, size_t result) {
+        const auto* in = static_cast<const uint8_t*>(from);
+        auto* out = static_cast<uint8_t*>(to);
+        size_t n = 0;
+        for (size_t i = 0; i + 1 < size; i += 2) {
+            if (n + in[i] > result) return false;
+            std::memset(out + n, in[i + 1], in[i]);
+            n += in[i];
+        }
+        return n == result;
+    };
+    msl::MslOptions opts;
+    opts.defines = {{"WIDE", "1"}, {"NAME", "x"}};
+    const std::string body = "kernel void first() {}\nkernel void second() {}\n";
+    const std::string repeating = body + std::string(20000, ' ');  // gets smaller
+    std::string uneven = body;                                     // does not
+    for (int i = 0; i < 1000; ++i) uneven += "//" + std::to_string(i) + "\n";
+    MetallibFunction attrs;
+    attrs.name = "second";
+    attrs.stage = ShaderStage::Compute;
+    attrs.stage_in_attrs.push_back({3, 6, 1});
+    for (const std::string& source : {repeating, uneven, body}) {
+        for (const msl::TextPacking& packing : {runs, msl::TextPacking{}}) {
+            const msl::SourceText text(source, opts, packing);
+            EXPECT_EQ(text.text_bytes(), source.size());
+            if (packing.pack && source == repeating) EXPECT_LT(text.kept_bytes(), source.size() / 10);
+            else EXPECT_EQ(text.kept_bytes(), source.size());
+            MetallibFunction own, shared;
+            msl::make_msl_function(source, opts, {"second", ShaderStage::Compute}, own);
+            ASSERT_TRUE(text.function(attrs, shared));
+            EXPECT_EQ(shared.bitcode, own.bitcode);
+            EXPECT_EQ(shared.hash, own.hash);
+            EXPECT_EQ(shared.name, own.name);
+            EXPECT_EQ(shared.stage, own.stage);
+            ASSERT_EQ(shared.stage_in_attrs.size(), 1u);
+            EXPECT_EQ(shared.stage_in_attrs[0].location, 3);
+        }
+    }
+}
+
+TEST(MslTranslated, ThreadgroupParameterAndBranches) {
+    for (const bool with_switch : {true, false}) {
+        std::string body = "    float4 v = a[i ^ 1u];\n";
+        if (with_switch) body += "    switch (o[0]) { case 1u: v.x = 2.0; break; case 5u: v.y = 3.0; break; default: v.z = 1.0; }\n";
+        for (int k = 0; k < 100; ++k) body += "    if (v.x > float(o[" + std::to_string(k) + "])) { v.y += v.x; o[" + std::to_string(k) + "] = i; }\n";
+        const std::string src = std::string(kPrelude) +
+                                "kernel void k(threadgroup float4* a [[threadgroup(0)]], device uint* o [[buffer(1)]], "
+                                "uint i [[thread_index_in_threadgroup]]) {\n    a[i] = float4(i);\n"
+                                "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" + body +
+                                "    o[i] = uint(v.y + (*a).x);\n}\n";
+        EXPECT_EQ(spirv(with_switch ? "threadgroup_parameter_switch" : "threadgroup_parameter_ifs", src), "");
+    }
 }
 
 TEST(MslTranslated, MethodsAndOptnone) {

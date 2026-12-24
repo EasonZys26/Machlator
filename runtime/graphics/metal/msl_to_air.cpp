@@ -5021,6 +5021,9 @@ LV Compiler::eval_place(const Expr& e) {
                     return lv_of(convert(rv(*e.kids[1]), t_vec(SK::Float, 2), e.loc));
                 }
                 if (b.k == LV::Handle) return lv_of(mesh_call(b, callee.name, e));
+                if (b.k == LV::PatchCP && callee.name == "size" && e.kids.size() == 1) {  // patch_control_point<T>::size()
+                    return lv_of({c_i32(m_.patch_cps), t_scalar(SK::UInt)});
+                }
                 if ((b.k == LV::Mem || b.k == LV::RV) && b.swz.empty() && ty(b.t).k == MType::Struct) {
                     if (const FunctionDecl* f = find_method(b.t, callee.name, e.kids.size() - 1)) return method_call(b, *f, e);
                 }
@@ -5843,12 +5846,14 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
         } else if (a.name == "max_total_threadgroups_per_mesh_grid" && stage == ShaderStage::Object) {
         } else if (a.name == "patch" && stage == ShaderStage::Vertex) {
             // [[patch(triangle|quad, N)]]: a post-tessellation vertex function (lowered as TessellationEvaluation).
-            const std::string kind = a.args.size() == 2 && a.args[0]->kind == Expr::Ident ? a.args[0]->name.str() : "";
+            // N may be left out; SPIRV-Cross writes 0 when it does not know it (two domain shaders of Elden Ring). The
+            // inputs are then arrays of the most a patch has, and only draws with patches of that size are made.
+            const std::string kind = (a.args.size() == 1 || a.args.size() == 2) && a.args[0]->kind == Expr::Ident ? a.args[0]->name.str() : "";
             if (kind != "triangle" && kind != "quad") fail(a.loc, "patch() takes triangle or quad and a control-point count");
-            const int n = const_int(*a.args[1], "control-point count");
-            if (n < 1 || n > 32) fail(a.loc, "control-point count out of range");
+            const int n = a.args.size() == 2 ? const_int(*a.args[1], "control-point count") : 0;
+            if (n < 0 || n > 32) fail(a.loc, "control-point count out of range");
             m_.patch_type = kind == "triangle" ? 1u : 2u;
-            m_.patch_cps = static_cast<uint32_t>(n);
+            m_.patch_cps = n != 0 ? static_cast<uint32_t>(n) : 32u;
         } else {
             fail(a.loc, "function attribute [[" + a.name + "]] is not supported");
         }

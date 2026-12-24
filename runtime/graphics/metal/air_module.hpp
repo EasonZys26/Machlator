@@ -112,6 +112,11 @@ struct AirInst {
     SmallVec<uint32_t, 2> indices;  // extractval/insertval
     std::vector<std::pair<int64_t, uint32_t>> phi_incoming;  // (signed val/rel, bb)
     std::vector<std::pair<uint64_t, uint32_t>> switch_cases;
+    // Not every argument is a value: a branch and a switch name blocks by number, and a block may have the number of the
+    // value a pass is looking for.
+    bool names_block(size_t arg) const {
+        return (rec_code == 11 /* BR */ && arg < 2) || (rec_code == 12 /* SWITCH */ && arg == 1);
+    }
 };
 
 struct AirParamMeta {

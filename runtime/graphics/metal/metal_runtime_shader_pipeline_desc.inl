@@ -505,8 +505,14 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
 }
 
 // The library's function `f` with its bitcode: `f` itself, or, for a library whose file is mapped (MlrMTLLibrary::file),
-// a copy in `tmp` with the bytes read from the file. Empty bitcode when the range lies outside the file.
+// a copy in `tmp` with the bytes read from the file. Empty bitcode when the range lies outside the file. A function of a
+// library made from Metal source (MlrMTLLibrary::source_text) is made from the text in `tmp` too.
 const MetallibFunction& function_with_bitcode(const MlrMTLLibrary* lib, const MetallibFunction& f, MetallibFunction& tmp) {
+    if (lib->source_text && f.bitcode.empty()) {
+        if (lib->source_text->function(f, tmp)) return tmp;
+        MLR_LOGE(kTag, "The kept source of function '%s' cannot be unpacked", f.name.c_str());
+        return f;
+    }
     if (!lib->file || !f.bitcode.empty() || f.bitcode_size == 0) return f;
     tmp = f;
     if (f.bitcode_offset <= lib->file->size && f.bitcode_size <= lib->file->size - f.bitcode_offset) {

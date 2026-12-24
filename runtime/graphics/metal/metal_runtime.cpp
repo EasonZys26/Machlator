@@ -10,6 +10,7 @@
 #include "metal_runtime_msl_known.hpp"
 #include "metal_runtime_recent_functions.hpp"
 #include "metal_runtime_shaders_ahead.hpp"
+#include "metal_runtime_source_text.hpp"
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"

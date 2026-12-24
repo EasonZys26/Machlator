@@ -414,7 +414,7 @@ void AirLowering::threadgroup_params_to_globals() {
         bool mixed = false, used = false;
         for (const AirInst& in : mod.insts) {
             for (size_t k = 0; k < in.args.size(); ++k) {
-                if (in.args[k] != param) continue;
+                if (in.names_block(k) || in.args[k] != param) continue;
                 used = true;
                 if (in.rec_code != 43 /* GEP */ || k != 0) continue;
                 mixed = mixed || (elem != ~0u && elem != in.explicit_type);
@@ -488,7 +488,9 @@ void AirLowering::threadgroup_params_to_globals() {
                 return first;
             };
             for (size_t k = 0; k < in.args.size(); ++k) {
-                if (in.args[k] == param) in.args[k] = whole();
+                // Not a branch to the block of that number: until 2026-12-24 its target became the pointer's number, and a
+                // kernel with enough blocks was refused (11 hull shaders of Elden Ring, which NxNative runs as kernels).
+                if (!in.names_block(k) && in.args[k] == param) in.args[k] = whole();
             }
             for (auto& inc : in.phi_incoming) {
                 if (inc.first == static_cast<int64_t>(param)) inc.first = whole();

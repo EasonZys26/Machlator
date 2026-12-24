@@ -1272,12 +1272,8 @@ void canonical_reads(AirModule& m) {
     for (AirInst& in : m.insts) {
         const bool call = in.rec_code == 34 && in.callee_val_idx < m.values.size();
         if (!call || in.args.size() < 5 || !samplers.contains(in.args[1])) {
-            // Not every argument is a value: a branch and a switch name blocks by number, and a function with enough blocks
-            // has one with the sampler's number (18 of Zelda's upscaling kernels were refused for that).
-            const auto block = [&](size_t i) {
-                return (in.rec_code == 11 /* BR */ && i < 2) || (in.rec_code == 12 /* SWITCH */ && i == 1);
-            };
-            for (size_t i = 0; i < in.args.size(); ++i) all = all && (block(i) || !samplers.contains(in.args[i]));
+            // A block with the sampler's number is no use of it (18 of Zelda's upscaling kernels were refused for that).
+            for (size_t i = 0; i < in.args.size(); ++i) all = all && (in.names_block(i) || !samplers.contains(in.args[i]));
             if (in.explicit_type < m.types.size() && m.types[in.explicit_type].kind == AirType::Pointer) {
                 for (const auto& [from, bb] : in.phi_incoming) all = all && !samplers.contains(static_cast<uint32_t>(from));
             }

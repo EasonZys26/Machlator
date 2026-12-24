@@ -2816,8 +2816,7 @@ bool AirLowering::only_compared_with_zero(const AirInst& inst) const {
             if (in.first == static_cast<int64_t>(inst.val_idx)) return false;
         }
         for (size_t i = 0; i < u.args.size(); ++i) {
-            const bool block = (u.rec_code == 11 /* BR */ && i < 2) || (u.rec_code == 12 /* SWITCH */ && i == 1);
-            if (block || u.args[i] != inst.val_idx) continue;
+            if (u.names_block(i) || u.args[i] != inst.val_idx) continue;
             const bool eq = u.rec_code == 28 /* CMP2 */ && (u.op_kind == 32 /* eq */ || u.op_kind == 33 /* ne */);
             if (!eq || u.args.size() < 2 || !zero(u.args[1 - i])) return false;
         }

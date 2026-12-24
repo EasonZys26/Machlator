@@ -583,17 +583,22 @@ bool source_argument_buffer(const MetallibFunction& fn, uint32_t index, air::Air
     return true;
 }
 
+// The texts of the libraries made from source, all of the run (msl::SourceText): as the game gave them and as they are kept.
+std::atomic<uint64_t> g_msl_text_bytes{0}, g_msl_text_kept{0};
 void log_msl_stats() {
     const uint64_t libs = g_msl_libraries.load(std::memory_order_relaxed);
     const uint64_t errs = g_msl_errors.load(std::memory_order_relaxed);
     if (libs == 0 && errs == 0) return;
     const uint64_t known = g_msl_known_libraries.load(std::memory_order_relaxed);
     MLR_LOGI(kTag, "MSL: %llu libraries compiled in %.0f ms, %llu known from earlier runs, %llu functions, %llu of them made of "
-             "what the library's compile gave, %llu left until the game asks for them, %llu errors", static_cast<unsigned long long>(libs - known),
+             "what the library's compile gave, %llu left until the game asks for them, %llu errors; sources of %llu MiB kept in %llu MiB",
+             static_cast<unsigned long long>(libs - known),
              static_cast<double>(g_msl_check_ns.load(std::memory_order_relaxed)) * 1e-6, static_cast<unsigned long long>(known),
              static_cast<unsigned long long>(g_msl_functions.load(std::memory_order_relaxed)),
              static_cast<unsigned long long>(msl::checked_functions_used()),
-             static_cast<unsigned long long>(g_msl_put_off.load(std::memory_order_relaxed)), static_cast<unsigned long long>(errs));
+             static_cast<unsigned long long>(g_msl_put_off.load(std::memory_order_relaxed)), static_cast<unsigned long long>(errs),
+             static_cast<unsigned long long>(g_msl_text_bytes.load(std::memory_order_relaxed) >> 20),
+             static_cast<unsigned long long>(g_msl_text_kept.load(std::memory_order_relaxed) >> 20));
 }
 
 // MTLCompileOptions.preprocessorMacros (an NSDictionary of NSString -> NSString / NSNumber) -> defines.
@@ -688,8 +693,42 @@ void note_function_taken(MlrMTLLibrary* lib, const MetallibFunction& f) {
     g_entry_habit.take(lib->source_entries, static_cast<size_t>(&f - lib->parsed.functions.data()), lib->entries_taken);
 }
 
+// Android's libz.so, a public NDK library, opened by name as for the pipeline book (mvk_direct.cpp).
+const msl::TextPacking& text_packing() {
+    static int (*s_pack)(uint8_t*, unsigned long*, const uint8_t*, unsigned long, int) = nullptr;
+    static int (*s_unpack)(uint8_t*, unsigned long*, const uint8_t*, unsigned long) = nullptr;
+    static const msl::TextPacking s_packing = [] {
+        msl::TextPacking p;
+        if (void* lib = ::dlopen("libz.so", RTLD_NOW)) {
+            s_pack = reinterpret_cast<decltype(s_pack)>(::dlsym(lib, "compress2"));
+            s_unpack = reinterpret_cast<decltype(s_unpack)>(::dlsym(lib, "uncompress"));
+        }
+        if (!s_pack || !s_unpack) {
+            MLR_LOGW(kTag, "libz.so cannot be opened: the sources of the game's libraries are kept unpacked");
+            return p;
+        }
+        p.pack = [](const void* from, size_t size, void* to, size_t room) -> size_t {
+            unsigned long n = room;
+            return s_pack(static_cast<uint8_t*>(to), &n, static_cast<const uint8_t*>(from), size, 1) == 0 ? n : 0;
+        };
+        p.unpack = [](const void* from, size_t size, void* to, size_t result) {
+            unsigned long n = result;
+            return s_unpack(static_cast<uint8_t*>(to), &n, static_cast<const uint8_t*>(from), size) == 0 && n == result;
+        };
+        return p;
+    }();
+    return s_packing;
+}
+
+// The library's one copy of its source. Its functions keep their names, stages and attributes only.
+void keep_source_text(MlrMTLLibrary* lib, const std::string& source, const msl::MslOptions& opts) {
+    lib->source_text = std::make_unique<const msl::SourceText>(source, opts, text_packing());
+    g_msl_text_bytes.fetch_add(lib->source_text->text_bytes(), std::memory_order_relaxed);
+    g_msl_text_kept.fetch_add(lib->source_text->kept_bytes(), std::memory_order_relaxed);
+}
+
 // A library made from MSL source: its entry points are compiled once here (an error gives nil and an NSError, as
-// Metal does; check_source), and the library keeps one packed function per entry point (msl::make_msl_function), compiled to
+// Metal does; check_source), and the library keeps the source once (keep_source_text). A function is compiled to
 // SPIR-V by newFunctionWithName: through the shader disk cache. A source an earlier run compiled is not compiled here again
 // (g_known_sources), and what the compile gave serves the function when it is made soon (msl::keep_checked_function).
 MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** error) {
@@ -703,10 +742,12 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
             auto* lib = alloc_mtl_library();
             for (msl::KnownFunction& f : functions) {
                 MetallibFunction fn;
-                msl::make_msl_function(source, opts, f.entry, fn);
+                fn.name = std::move(f.entry.name);
+                fn.stage = f.entry.stage;
                 fn.stage_in_attrs = std::move(f.stage_in_attrs);
                 lib->parsed.functions.push_back(std::move(fn));
             }
+            keep_source_text(lib, source, opts);
             note_source_entries(lib);
             g_msl_functions.fetch_add(functions.size(), std::memory_order_relaxed);
             g_msl_known_libraries.fetch_add(1, std::memory_order_relaxed);
@@ -767,9 +808,12 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
     }
     keep_known_library(key, checked);
     for (size_t i = 0; i < entries.size(); ++i) {
-        checked.functions[i].stage_in_attrs = std::move(checked.stage_in_attrs[i]);
-        lib->parsed.functions.push_back(std::move(checked.functions[i]));
+        MetallibFunction& fn = checked.functions[i];
+        fn.stage_in_attrs = std::move(checked.stage_in_attrs[i]);
+        std::vector<uint8_t>().swap(fn.bitcode);
+        lib->parsed.functions.push_back(std::move(fn));
     }
+    keep_source_text(lib, source, opts);
     note_source_entries(lib);
     g_msl_functions.fetch_add(entries.size(), std::memory_order_relaxed);
     const uint64_t n = g_msl_libraries.fetch_add(1, std::memory_order_relaxed) + 1;
