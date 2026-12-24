@@ -43,6 +43,7 @@ TESTS = {
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
     "map_packer": ["tests/test_metal_logic/map_packer_test.cpp"],
+    "lazy_code": ["tests/test_metal_logic/lazy_code_test.cpp"],        # the loader's
     "memory_names": ["tests/test_metal_logic/memory_names_test.cpp"],  # the memory report's
     "memory_views": ["tests/test_metal_logic/memory_views_test.cpp"],
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],

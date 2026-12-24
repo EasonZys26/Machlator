@@ -18,6 +18,7 @@
 
 #include "../core/logger.hpp"
 #include "../game/game_runner.hpp"  // report_fault: the runtime's crash report for a guest-handled fatal signal
+#include "../loader/lazy_code.hpp"
 
 extern "C" bool darwin_is_jit_address(uintptr_t addr);  // darwin_memory.cpp
 
@@ -57,6 +58,14 @@ void darwin_sigset_to_linux(uint32_t dmask, sigset_t* lset) {
             int ls = darwin_sig_to_linux(s);
             if (ls > 0 && ls < 64) sigaddset(lset, ls);
         }
+    }
+    // A game may block every signal on a thread (sigfillset), or in a handler's mask. With code that comes at its first
+    // use (loader/lazy_code.hpp) each such use is a fault on the thread that runs it, and a fault while SIGSEGV is
+    // blocked ends the process at once, without a report. So the fault signals are never among those a game blocks then;
+    // it cannot tell, since a fault it had blocked would have ended it on a Mac as well.
+    if (loader::lazy_code::wanted()) {
+        sigdelset(lset, SIGSEGV);
+        sigdelset(lset, SIGBUS);
     }
 }
 

@@ -22,6 +22,7 @@
 #include "../core/controller_use.hpp"
 #include "../core/boot_phase.hpp"
 #include "../core/logger.hpp"
+#include "lazy_code.hpp"
 
 namespace machlator::loader {
 namespace {
@@ -752,10 +753,56 @@ bool map_linkedit_from_file(const ParsedImage& parsed, const ParsedSegment& s, u
     return true;
 }
 
+// MACHLATOR_LAZY_CODE=1 (lazy_code.hpp): the whole chunks inside the __text section of segment `s` (__TEXT, whose
+// bytes go to `dst`) are read from the file when they are first used. [skip_lo, skip_hi): the bytes of the segment the
+// caller then does not copy; empty = it copies all, as ever. False: the range could not be put back (out_error).
+bool text_at_first_use(LoadedImage& img, const ParsedSegment& s, uint8_t* dst, size_t ps, size_t& skip_lo,
+                       size_t& skip_hi, std::string& out_error) {
+    skip_lo = skip_hi = 0;
+    if (!lazy_code::wanted()) return true;
+    const ParsedImage& p = img.parsed;
+    const ParsedSection* sec = p.find_section("__TEXT", "__text");
+    const int fd = p.file.fd();
+    // The section's bytes must lie in the segment's file part, where its address says.
+    if (!sec || fd < 0 || sec->addr < s.vmaddr || sec->size == 0 || sec->addr + sec->size > s.vmaddr + s.filesize ||
+        sec->offset != s.fileoff + (sec->addr - s.vmaddr)) {
+        return true;
+    }
+    const size_t chunk = lazy_code::chunk_size(ps);
+    const uintptr_t first = reinterpret_cast<uintptr_t>(dst) + static_cast<uintptr_t>(sec->addr - s.vmaddr);
+    const uintptr_t lo = align_up(first, chunk);
+    const uintptr_t hi = align_down(first + static_cast<uintptr_t>(sec->size), chunk);
+    if (hi <= lo || hi - lo < lazy_code::kLeastBytes) return true;
+    const uint64_t file_off = p.slice_offset + s.fileoff + (lo - reinterpret_cast<uintptr_t>(dst));
+    switch (lazy_code::add(lo, hi - lo, fd, file_off, ps)) {
+        case lazy_code::Added::kLazy:
+            skip_lo = lo - reinterpret_cast<uintptr_t>(dst);
+            skip_hi = hi - reinterpret_cast<uintptr_t>(dst);
+            img.lazy_lo = lo;
+            img.lazy_hi = hi;
+            MLR_LOGI(kTag, "%s: %.1f of the %.1f MiB of __TEXT are read from the file when they are first used "
+                     "(MACHLATOR_LAZY_CODE=1; %zu KiB at a time), the rest is copied",
+                     p.path.c_str(), static_cast<double>(hi - lo) / 1048576.0, static_cast<double>(s.filesize) / 1048576.0,
+                     chunk / 1024);
+            return true;
+        case lazy_code::Added::kCopy:
+            MLR_LOGW(kTag, "%s: MACHLATOR_LAZY_CODE=1, but its code could not be set up for reading at first use (errno "
+                     "%d, or more than %d images have such code): copied as ever", p.path.c_str(), errno,
+                     lazy_code::kMostRegions);
+            return true;
+        case lazy_code::Added::kBroken:
+            out_error = "__TEXT: mapping its code for reading at first use failed and anonymous pages could not be put "
+                        "back (errno " + std::to_string(errno) + ")";
+            return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 LoadedImage::~LoadedImage() {
     if (span_start != 0 && span_size > 0) {
+        lazy_code::remove(span_start, span_size);
         if (keep_span_mapped) {
             MLR_LOGW(kTag, "%s: failed while being bound; its %zu KiB stay mapped (the symbol tables hold views of "
                      "its export names)", parsed.path.c_str(), span_size / 1024);
@@ -876,7 +923,8 @@ std::unique_ptr<LoadedImage> map_macho_image(
     img->base = img->span_start + static_cast<uintptr_t>(text_vm - min_vm);
     img->slide = static_cast<intptr_t>(img->span_start) - static_cast<intptr_t>(min_vm);
 
-    // __TEXT stays a copy in anonymous memory: Android allows no PROT_EXEC on a mapping of a file in shared storage.
+    // __TEXT stays a copy in anonymous memory: Android allows no PROT_EXEC on a mapping of a file in shared storage
+    // (with MACHLATOR_LAZY_CODE=1 the larger part of it comes at its first use: text_at_first_use).
     // The __DATA segments are written by the fixups. __LINKEDIT is mapped from the file (map_linkedit_from_file).
     const uint8_t* slice = img->parsed.slice_data();
     const uint8_t* mapped_linkedit = nullptr;
@@ -906,7 +954,12 @@ std::unique_ptr<LoadedImage> map_macho_image(
                 img->memory.linkedit_size += static_cast<size_t>(s.filesize);
                 img->memory.linkedit_file_backed += from_file;
             }
-            if (s.filesize > from_file) {
+            size_t skip_lo = 0, skip_hi = 0;
+            if (s.segname == "__TEXT" && !text_at_first_use(*img, s, dst, ps, skip_lo, skip_hi, out_error)) return nullptr;
+            if (skip_hi > skip_lo) {
+                std::memcpy(dst, slice + s.fileoff, skip_lo);
+                std::memcpy(dst + skip_hi, slice + s.fileoff + skip_hi, static_cast<size_t>(s.filesize) - skip_hi);
+            } else if (s.filesize > from_file) {
                 std::memcpy(dst + from_file, slice + s.fileoff + from_file, static_cast<size_t>(s.filesize) - from_file);
             }
         }
@@ -953,12 +1006,20 @@ std::unique_ptr<LoadedImage> map_macho_image(
     // Enforce final W^X segment protections
     for (const auto& ms : img->mapped_segments) {
         int prot = to_posix_prot(ms.initprot);
-        if (mprotect(reinterpret_cast<void*>(ms.start), ms.size, prot) != 0) {
-            out_error = "mprotect final failed for segment " + ms.segname;
-            return nullptr;
-        }
-        if (prot & PROT_EXEC) {
-            __builtin___clear_cache(reinterpret_cast<char*>(ms.start), reinterpret_cast<char*>(ms.start + ms.size));
+        // Code that comes at its first use keeps the protection it has (none, until then): only what lies around it
+        // in the segment gets the segment's. Opening it here would show zeros where nothing was read yet.
+        const uintptr_t seg_end = ms.start + ms.size;
+        const bool lazy = img->lazy_hi > img->lazy_lo && img->lazy_lo >= ms.start && img->lazy_hi <= seg_end;
+        const uintptr_t parts[2][2] = {{ms.start, lazy ? img->lazy_lo : seg_end}, {lazy ? img->lazy_hi : seg_end, seg_end}};
+        for (const auto& part : parts) {
+            if (part[1] <= part[0]) continue;
+            if (mprotect(reinterpret_cast<void*>(part[0]), part[1] - part[0], prot) != 0) {
+                out_error = "mprotect final failed for segment " + ms.segname;
+                return nullptr;
+            }
+            if (prot & PROT_EXEC) {
+                __builtin___clear_cache(reinterpret_cast<char*>(part[0]), reinterpret_cast<char*>(part[1]));
+            }
         }
     }
 
