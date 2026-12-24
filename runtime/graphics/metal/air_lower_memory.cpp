@@ -1296,7 +1296,11 @@ bool AirLowering::usable_here(uint32_t vid) const {
 bool AirLowering::field_guard(const AirInst& inst) {
     if (!field_checks_known) {
         field_checks_known = true;
-        if (!(translator_ab() & kTranslatorAbOwnChecks)) field_checks = FieldChecks(mod).find();
+        if (!(translator_ab() & kTranslatorAbOwnChecks)) {
+            // A vertex the game decodes itself lies in its buffer as a whole; a kernel's neighbours are a plain list.
+            const bool runs = (translator_ab() & kTranslatorAbJoinedRuns) != 0 && fn.stage == ShaderStage::Vertex;
+            field_checks = FieldChecks(mod).find(runs ? kJoinedRunWords : 0u);
+        }
     }
     const auto it = field_checks.find(inst.val_idx);
     if (it == field_checks.end()) return false;

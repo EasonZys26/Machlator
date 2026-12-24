@@ -2104,6 +2104,10 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     if (const char* v = std::getenv("MACHLATOR_FIELD_CHECKS"); v && std::strcmp(v, "0") == 0) {
         mdo.translator_ab |= gfx::metal::kTranslatorAbOwnChecks;
     }
+    // The same place, a speed test: a vertex function's neighbouring words of a buffer share one bounds check.
+    if (const char* v = std::getenv("MACHLATOR_JOINED_READS"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbJoinedRuns;
+    }
     // The same place: not-a-number and the infinities count in shaders. nxnative_module.cpp sets it for its apps.
     if (const char* v = std::getenv("MACHLATOR_HONEST_NAN"); v && std::strcmp(v, "1") == 0) {
         mdo.translator_ab |= gfx::metal::kTranslatorAbHonestNan;

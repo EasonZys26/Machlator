@@ -16,6 +16,15 @@
 // "Element" = what the word number is counted from is a sum of terms with constant factors, and their greatest common divisor g
 // is known: words with the same (number / g) are in one element of g words. Where no factor is known (an offset the shader has
 // read somewhere) nothing is joined: such words may be neighbours in a plain list, whose last ones may well be missing.
+//
+// Runs (find(run), kTranslatorAbJoinedRuns, vertex functions only, off by default): there such words do share a check when
+// they are read in one block and their numbers follow each other, at most `run` of them. That is how a game that decodes its
+// vertices itself reads them from a raw buffer (Assassin's Creed Shadows: a switch over vertex formats, each word of a
+// position, a normal, a packed colour behind its own check), and a vertex lies in its buffer as a whole. Once the check is
+// one, the words are constant offsets of one address and the driver reads the run at once: offline Turnip (Adreno 830), the
+// game's 36 dumped vertex functions, 40692 -> 36314 instructions and 1952 -> 1219 memory reads. The difference is the one
+// above: of a run that the buffer's end cuts, the words that are there read as 0 too. Kernels keep a check a word: their
+// lists are the plain ones (a neighbour that is missing is no reason to lose the word before it), and they gain 1 %.
 #pragma once
 
 #include <algorithm>
@@ -51,8 +60,9 @@ class FieldChecks {
 public:
     explicit FieldChecks(const AirModule& m) : mod_(m) {}
 
-    // By the value of the select. A check that shares its element with no other is a group of its own.
-    std::unordered_map<uint32_t, FieldCheck> find() {
+    // By the value of the select. A check that shares its element with no other is a group of its own. `run`: words without a
+    // known element that follow each other in one block share a check, at most that many of them (0, 1: none do).
+    std::unordered_map<uint32_t, FieldCheck> find(uint32_t run = 0) {
         struct Found {
             const AirInst* select;
             FieldCheck c;
@@ -75,6 +85,19 @@ public:
         zeros_.assign(mod_.values.size(), kUnknown);
         factor_.assign(mod_.values.size(), 0);
         std::map<std::vector<uint32_t>, std::vector<Found>> groups;
+        std::map<std::vector<uint32_t>, std::vector<Found>> lists;  // words counted from one value in one block (`run`)
+        const auto alone = [&](Found f) {  // no element is known: the word by itself
+            f.c.base = f.c.index;
+            f.c.base_bytes = false;
+            f.c.field = 0;
+            uint32_t c = 0;
+            if (const AirInst* d = def(f.c.index); d != nullptr && d->rec_code == 2 /* BINOP */ && d->op_kind == 8 /* lshr */ &&
+                                                   d->args.size() >= 2 && constant(d->args[1], c) && c == 2) {
+                f.c.base = d->args[0];
+                f.c.base_bytes = true;
+            }
+            groups[{same(f.c.buffer, 0), same(f.c.words, 0), same(f.c.index, 0), 2u, 0u}].push_back(f);
+        };
         for (const AirInst* s : selects) {
             Found f{s, {}};
             f.c.buffer = s->args[0];
@@ -86,25 +109,39 @@ public:
             f.c.index = cmp->args[0];
             f.c.words = cmp->args[1];
             uint32_t at = 0, g = 0;
-            if (split(f.c.index, f.c.base, f.c.base_bytes, at)) {
+            const bool counted = split(f.c.index, f.c.base, f.c.base_bytes, at);
+            if (counted) {
                 g = factor(f.c.base, 0);
                 if (f.c.base_bytes) g = (g & 3u) != 0 ? 0 : g / 4;
             }
             f.c.field = at;  // from `base`, until the group is known
-            if (g < 2) {     // no element is known: the word by itself
-                f.c.base = f.c.index;
-                f.c.base_bytes = false;
-                f.c.field = 0;
-                uint32_t c = 0;
-                if (const AirInst* d = def(f.c.index); d != nullptr && d->rec_code == 2 /* BINOP */ && d->op_kind == 8 /* lshr */ &&
-                                                       d->args.size() >= 2 && constant(d->args[1], c) && c == 2) {
-                    f.c.base = d->args[0];
-                    f.c.base_bytes = true;
+            if (g < 2) {
+                if (run > 1 && counted) {
+                    lists[{same(f.c.buffer, 0), same(f.c.words, 0), same(f.c.base, 0), f.c.base_bytes ? 1u : 0u, s->bb_idx}].push_back(f);
+                } else {
+                    alone(f);
                 }
-                groups[{same(f.c.buffer, 0), same(f.c.words, 0), same(f.c.index, 0), 2u, 0u}].push_back(f);
                 continue;
             }
             groups[{same(f.c.buffer, 0), same(f.c.words, 0), same(f.c.base, 0), f.c.base_bytes ? 1u : 0u, at / g}].push_back(f);
+        }
+        // Each list in the order of its words: neighbours make a run, a word with no neighbour stays by itself. The key of a
+        // run is one element longer than any other, so it meets no group above.
+        uint32_t runs = 0;
+        for (auto& [key, l] : lists) {
+            std::stable_sort(l.begin(), l.end(), [](const Found& a, const Found& b) { return a.c.field < b.c.field; });
+            for (size_t i = 0; i < l.size();) {
+                size_t j = i;
+                while (j + 1 < l.size() && l[j + 1].c.field - l[j].c.field <= 1 && l[j + 1].c.field - l[i].c.field < run) ++j;
+                if (l[j].c.field == l[i].c.field) {
+                    for (size_t q = i; q <= j; ++q) alone(l[q]);
+                } else {
+                    std::vector<uint32_t> k = key;
+                    k.push_back(runs++);
+                    for (size_t q = i; q <= j; ++q) groups[k].push_back(l[q]);
+                }
+                i = j + 1;
+            }
         }
         uint32_t number = 0;
         for (auto& [_, g] : groups) {

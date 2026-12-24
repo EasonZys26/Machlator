@@ -275,12 +275,20 @@ constexpr uint32_t kTranslatorAbOwnChecks = 512u;
 //     packed by nxnative, whose shaders are a console's and are compiled as Relaxed; MACHLATOR_HONEST_NAN=0 turns it off, =1
 //     turns it on for any game. Left out where the device does not vouch for it (float_controls_preserve).
 constexpr uint32_t kTranslatorAbHonestNan = 1024u;
+//   kTranslatorAbJoinedRuns (2026-12-24, launcher Debug, Runtime switches, MACHLATOR_JOINED_READS=1; off by default): a trial,
+//     not a fix. In a vertex function, words of a buffer that Metal's shader converter reads one behind the other, each
+//     behind a bounds check of its own, share one check for a run of up to kJoinedRunWords (air_field_checks.hpp); the
+//     driver then reads a run at once. Assassin's Creed Shadows decodes its vertices so: its vertex functions on the PC's
+//     Turnip, 10.8 % fewer instructions and 37.6 % fewer memory reads. A run that the buffer's end cuts reads as 0 whole.
+//     Which is faster on a phone has not been measured. Nothing changes without the shader converter's checks.
+constexpr uint32_t kTranslatorAbJoinedRuns = 2048u;
+constexpr uint32_t kJoinedRunWords = 4;  // what one read takes; longer runs gave no more (offline, 2026-12-24)
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
                                             kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar |
                                             kTranslatorAbRowLoads | kTranslatorAbSingleSample |
                                             kTranslatorAbOwnChecks |
-                                            kTranslatorAbHonestNan;
+                                            kTranslatorAbHonestNan | kTranslatorAbJoinedRuns;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
 // The float widths (bits 16 and 32) for which the device keeps NaN, the infinities and the sign of zero when a shader asks

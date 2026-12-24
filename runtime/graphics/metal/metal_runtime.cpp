@@ -689,6 +689,11 @@ void set_debug_options(const MetalDebugOptions& opts) {
     if (opts.translator_ab & kTranslatorAbOwnChecks) {
         MLR_LOGW(kTag, "Shaders check every field of a buffer's element by itself, as they are written (MACHLATOR_FIELD_CHECKS=0)");
     }
+    if (opts.translator_ab & kTranslatorAbJoinedRuns) {
+        MLR_LOGW(kTag, "Vertex shaders check a run of up to %u neighbouring words of a buffer once, not each word "
+                 "(MACHLATOR_JOINED_READS=1)%s", kJoinedRunWords,
+                 (opts.translator_ab & kTranslatorAbOwnChecks) ? "; without effect while MACHLATOR_FIELD_CHECKS=0" : "");
+    }
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
     g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);
