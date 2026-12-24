@@ -101,6 +101,7 @@ void register_av_object_classes(objc::ObjcClass*) {}
 }  // namespace frameworks::av
 }  // namespace machlator
 extern "C" int dladdr(const void*, Dl_info*) { return 0; }
+extern "C" void* dlopen(const char*, int) { return nullptr; }  // a static program has none
 extern "C" int darwin_stat(const char* path, machlator::darwin::DarwinStat* out) {
     struct stat st{};
     if (::stat(path, &st) != 0) return -1;
@@ -1832,8 +1833,7 @@ static void test_steered_rumble() {
     fw::set_haptics_sink(nullptr);
 }
 
-// -[NSData initWithBytesNoCopy:length:freeWhenDone:] (frameworks_core.cpp): Factorio's image loader makes its NSData
-// this way; before the selector existed it answered nil and the loader's width / height stayed uninitialized.
+// -[NSData initWithBytesNoCopy:length:freeWhenDone:]: how Factorio's picture loader starts.
 static void test_nsdata_no_copy() {
     uint8_t bytes[] = {0x89, 'P', 'N', 'G', 1, 2, 3};
     void* d = msg(msg(cls("NSData"), "alloc"), "initWithBytesNoCopy:length:freeWhenDone:", bytes, size_t{sizeof(bytes)}, false);
@@ -1849,13 +1849,9 @@ static void test_nsdata_no_copy() {
     CHECK(empty != nullptr && msg<uint64_t>(empty, "length") == 0);
 }
 
-// +[NSBitmapImageRep imageRepWithData:] and -bitmapData (image_decode.hpp): a PNG is decoded to its pixels, the way
-// AppKit does and Factorio's sprite and image loading needs.
-static void test_bitmap_decode() {
-    if (!fw::img::detail::png_api().ok()) {
-        std::printf("libpng16.so.16 not found: bitmap decode checks skipped\n");
-        return;
-    }
+// +[NSBitmapImageRep imageRepWithData:] and -bitmapData. This program is linked without a loader, so the system's decoders
+// (image_decode.cpp) are not there: the pixels are zeros in the size the rep told before, and the rep tells the same after.
+static void test_bitmap_data() {
     // 2x2 RGBA: red, green (50% alpha) / blue, white (transparent).
     static const uint8_t kPng[] = {
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
@@ -1863,24 +1859,26 @@ static void test_bitmap_decode() {
         0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x08, 0x1b, 0x18, 0x80, 0x34, 0x08, 0x30, 0x00,
         0x00, 0x43, 0xd3, 0x08, 0x79, 0xc9, 0x15, 0x1c, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
         0x60, 0x82};
+    objc::AutoreleasePoolScope pool;
     void* d = msg(cls("NSData"), "dataWithBytes:length:", kPng, size_t{sizeof(kPng)});
     void* rep = msg(cls("NSBitmapImageRep"), "imageRepWithData:", d);
     CHECK(rep != nullptr);
     if (!rep) return;
-    CHECK(msg<int64_t>(rep, "pixelsWide") == 2 && msg<int64_t>(rep, "pixelsHigh") == 2);
-    CHECK(msg<int64_t>(rep, "samplesPerPixel") == 4 && msg<int64_t>(rep, "bitsPerPixel") == 32);
-    CHECK(msg<int64_t>(rep, "bytesPerRow") == 8);
+    const auto layout_told = [&] {
+        CHECK(msg<int64_t>(rep, "pixelsWide") == 2 && msg<int64_t>(rep, "pixelsHigh") == 2);
+        CHECK(msg<int64_t>(rep, "samplesPerPixel") == 4 && msg<int64_t>(rep, "bitsPerSample") == 8);
+        CHECK(msg<int64_t>(rep, "bitsPerPixel") == 32 && msg<int64_t>(rep, "bytesPerRow") == 8);
+    };
+    layout_told();
     const uint8_t* px = static_cast<const uint8_t*>(msg<void*>(rep, "bitmapData"));
-    CHECK(px != nullptr);
-    if (px) {
-        const uint8_t want[16] = {255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 0};
-        CHECK(std::memcmp(px, want, sizeof(want)) == 0);
-    }
+    static const uint8_t kDecoded[16] = {255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 0}, kNone[16] = {};
+    CHECK(px && std::memcmp(px, fw::img::can_decode_png() ? kDecoded : kNone, 16) == 0);
+    layout_told();
+    CHECK(msg<void*>(rep, "bitmapData") == px);
+    CHECK(msg(rep, "bitmapImageRepByRetaggingWithColorSpace:", nullptr) == rep);
 }
 
-// +[NSBitmapImageRep imageRepWithData:] hands the rep to the caller's pool (the class is pool-managed, as in AppKit):
-// Factorio loads each of its 8808 sprites in a pool of its own and copies -bitmapData out; before this every rep kept
-// its decoded pixels for good.
+// A rep goes with the pool it was made in, unless somebody holds it: an NSImage does.
 static void test_bitmap_pool() {
     // PNG signature and IHDR of a 2x2 RGBA image: enough for +imageRepWithData: to make a rep.
     static const uint8_t kHeader[] = {
@@ -1895,6 +1893,15 @@ static void test_bitmap_pool() {
         if (rep) CHECK(msg<int64_t>(rep, "pixelsWide") == 2 && msg<int64_t>(rep, "pixelsHigh") == 2);
     }
     CHECK(live_objects() == before);  // the rep went with the pool
+    void* image = nullptr;
+    void* held = nullptr;
+    {
+        objc::AutoreleasePoolScope pool;
+        image = msg(msg(cls("NSImage"), "alloc"), "initWithData:", d);
+        held = msg(msg(image, "representations"), "objectAtIndex:", uint64_t{0});
+    }
+    CHECK(held && msg<int64_t>(held, "pixelsWide") == 2);
+    msg<void>(image, "release");
 }
 
 int main(int argc, char** argv) {
@@ -1938,7 +1945,7 @@ int main(int argc, char** argv) {
     test_steered_rumble();
     g_log.clear();
     test_forms();
-    test_bitmap_decode();
+    test_bitmap_data();
     test_bitmap_pool();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     std::fflush(stdout);

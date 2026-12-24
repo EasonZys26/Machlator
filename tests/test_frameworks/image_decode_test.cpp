@@ -1,11 +1,11 @@
-// runtime/frameworks/image_decode.hpp on a PC: PNG and JPEG bytes to pixels - the formats AppKit's
-// NSBitmapImageRep -bitmapData is asked for (Factorio decodes its sprites, icons and background image through it).
-// Built and run by run_small_pieces_test.py. The fixtures are tiny images made for this test.
+// runtime/frameworks/image_decode.cpp on a PC (its Linux side: libpng16 and libjpeg). Built and run by
+// run_small_pieces_test.py. The pictures are tiny ones made for this test.
 
 #include "../../runtime/frameworks/image_decode.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 using namespace machlator::frameworks::img;
@@ -27,7 +27,7 @@ static const uint8_t kPngRgba[] = {
     0x15, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
     0x1f, 0x08, 0x1b, 0x18, 0x80, 0x34, 0x08, 0x30, 0x00, 0x00, 0x43, 0xd3,
     0x08, 0x79, 0xc9, 0x15, 0x1c, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};  // 78 bytes
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
 static const uint8_t kPngRgb[] = {
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -36,7 +36,7 @@ static const uint8_t kPngRgb[] = {
     0x16, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xe0, 0x12, 0x91, 0xd3,
     0x30, 0xb2, 0x61, 0x70, 0x0b, 0x88, 0x4a, 0xc9, 0xab, 0x00, 0x00, 0x0f,
     0x18, 0x03, 0x0d, 0xbb, 0x65, 0xa0, 0x53, 0x00, 0x00, 0x00, 0x00, 0x49,
-    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};  // 79 bytes
+    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
 static const uint8_t kPngPalTrns[] = {
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -47,7 +47,7 @@ static const uint8_t kPngPalTrns[] = {
     0x80, 0x08, 0x0f, 0xb3, 0x6a, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
     0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0x04, 0x42, 0x00, 0x00, 0x0c, 0x00,
     0x03, 0x2b, 0x63, 0xcb, 0x50, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
-    0x44, 0xae, 0x42, 0x60, 0x82};  // 101 bytes
+    0x44, 0xae, 0x42, 0x60, 0x82};
 
 static const uint8_t kPngPal[] = {
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -57,7 +57,7 @@ static const uint8_t kPngPal[] = {
     0xa1, 0xfd, 0x8e, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
     0x9c, 0x63, 0x60, 0x60, 0x04, 0x42, 0x00, 0x00, 0x0c, 0x00, 0x03, 0x2b,
     0x63, 0xcb, 0x50, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
-    0x42, 0x60, 0x82};  // 87 bytes
+    0x42, 0x60, 0x82};
 
 static const uint8_t kPngGray1[] = {
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -65,7 +65,7 @@ static const uint8_t kPngGray1[] = {
     0x01, 0x00, 0x00, 0x00, 0x00, 0x57, 0xd3, 0x40, 0xce, 0x00, 0x00, 0x00,
     0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x58, 0xc0, 0x10, 0x00,
     0x00, 0x02, 0x34, 0x00, 0xf1, 0x16, 0x04, 0xb2, 0x3f, 0x00, 0x00, 0x00,
-    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};  // 69 bytes
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
 static const uint8_t kPngGa[] = {
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -74,7 +74,7 @@ static const uint8_t kPngGa[] = {
     0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x38, 0xf1, 0x3f, 0xa5,
     0x81, 0xc1, 0xe8, 0x3f, 0x03, 0x03, 0x00, 0x18, 0x8b, 0x03, 0xdd, 0xec,
     0x52, 0x39, 0x37, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
-    0x42, 0x60, 0x82};  // 75 bytes
+    0x42, 0x60, 0x82};
 
 static const uint8_t kPngAdam7[] = {
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -87,7 +87,7 @@ static const uint8_t kPngAdam7[] = {
     0xe2, 0x2e, 0xf4, 0xd5, 0x34, 0x37, 0xe1, 0x28, 0xb1, 0x19, 0x2b, 0xb0,
     0x8b, 0xf3, 0x2a, 0xf9, 0x54, 0xa4, 0x86, 0x9f, 0x7e, 0x5c, 0xf0, 0x24,
     0x91, 0x14, 0xfd, 0x74, 0x8b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
-    0x44, 0xae, 0x42, 0x60, 0x82};  // 125 bytes
+    0x44, 0xae, 0x42, 0x60, 0x82};
 
 static const uint8_t kJpeg[] = {
     0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
@@ -147,113 +147,176 @@ static const uint8_t kJpeg[] = {
     0xbe, 0x23, 0x9c, 0xa9, 0x67, 0x38, 0xba, 0x74, 0xdd, 0xa2, 0xaa, 0xd4,
     0x49, 0x2d, 0x12, 0x4a, 0x4e, 0xc9, 0x2e, 0xc6, 0x8b, 0x03, 0x85, 0xac,
     0xbd, 0xad, 0x5a, 0x51, 0x94, 0xa5, 0xab, 0x6d, 0x26, 0xdb, 0x7a, 0xb6,
-    0xdb, 0x5a, 0xb7, 0xd5, 0x9f, 0xff, 0xd9};  // 691 bytes
+    0xdb, 0x5a, 0xb7, 0xd5, 0x9f, 0xff, 0xd9};
 
-struct Expected {
-    uint32_t width, height, samples;
-    const char* format;
-    std::vector<uint8_t> pixels;
+static const uint8_t kPngRgb16[] = {  // 2x1, 16 bits a sample
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+    0x10, 0x02, 0x00, 0x00, 0x00, 0x2b, 0xd0, 0x34, 0x9e, 0x00, 0x00, 0x00,
+    0x15, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x60, 0x68, 0x68,
+    0xf8, 0xff, 0xdf, 0xc1, 0x81, 0x91, 0xf1, 0xdf, 0x3f, 0x00, 0x1e, 0x3f,
+    0x05, 0x7d, 0xe0, 0x34, 0x71, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 };
 
-static void check_pixels(const uint8_t* data, size_t size, const Expected& e, const char* name) {
-    DecodedImage img;
-    std::string why;
-    const bool ok = decode_image(data, size, &img, &why);
-    if (!ok) {
-        std::printf("FAILED %s: %s\n", name, why.c_str());
-        ++g_failed;
-        return;
+static const uint8_t kPngGreyKey[] = {  // 2x1 grey, the value 7 is transparent
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x00, 0x00, 0x00, 0x00, 0xd1, 0x49, 0x20, 0x56, 0x00, 0x00, 0x00,
+    0x02, 0x74, 0x52, 0x4e, 0x53, 0x00, 0x07, 0xe8, 0xf7, 0x58, 0x9b, 0x00,
+    0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x3f,
+    0x01, 0x00, 0x00, 0xd9, 0x00, 0xd0, 0x44, 0x02, 0x55, 0xdb, 0x00, 0x00,
+    0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+};
+
+static const uint8_t kPngBomb[] = {  // 60000x60000 by its header, a few pixels in the file
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0xea, 0x60, 0x00, 0x00, 0xea, 0x60,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x80, 0xd2, 0x75, 0x42, 0x00, 0x00, 0x00,
+    0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0xa0, 0x10, 0x00,
+    0x00, 0x00, 0x41, 0x00, 0x01, 0x28, 0x75, 0x33, 0xce, 0x00, 0x00, 0x00,
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+};
+
+struct Picture {
+    const char* name;
+    const uint8_t* file;
+    size_t size;
+    PixelLayout layout;
+    std::vector<uint8_t> pixels;
+};
+#define PNG(p) #p, p, sizeof(p)
+
+static std::vector<Picture> pictures() {
+    std::vector<uint8_t> adam7;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            for (int v : {x * 60 + 10, y * 60 + 20, (x + y) * 40, 255}) adam7.push_back(static_cast<uint8_t>(v));
+        }
     }
-    ++g_checks;
-    if (!img.ok() || img.width != e.width || img.height != e.height || img.samples_per_pixel != e.samples ||
-        std::strcmp(img.format, e.format) != 0) {
-        std::printf("FAILED %s: %s %ux%u spp=%u (want %s %ux%u spp=%u)\n", name, img.format, img.width, img.height,
-                    img.samples_per_pixel, e.format, e.width, e.height, e.samples);
-        ++g_failed;
-        return;
-    }
-    ++g_checks;
-    if (img.pixels != e.pixels) {
-        std::printf("FAILED %s: pixel bytes differ\n", name);
-        ++g_failed;
-    }
+    return {
+        {PNG(kPngRgba), {2, 2, 4, 8}, {255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 0}},
+        {PNG(kPngRgb), {2, 2, 3, 8}, {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120}},
+        {PNG(kPngPalTrns), {2, 2, 4, 8}, {255, 0, 0, 255, 0, 0, 255, 128, 0, 0, 255, 128, 255, 0, 0, 255}},
+        {PNG(kPngPal), {2, 2, 3, 8}, {255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0}},
+        {PNG(kPngGray1), {4, 2, 1, 8}, {255, 0, 255, 0, 0, 255, 0, 255}},
+        {PNG(kPngGa), {2, 2, 2, 8}, {200, 255, 100, 128, 50, 255, 0, 0}},
+        {PNG(kPngGreyKey), {2, 1, 2, 8}, {7, 0, 200, 255}},
+        {PNG(kPngAdam7), {4, 4, 4, 8}, adam7},
+    };
 }
 
-static Expected ex(uint32_t w, uint32_t h, uint32_t spp, const char* fmt, std::initializer_list<uint8_t> px) {
-    return Expected{w, h, spp, fmt, std::vector<uint8_t>(px)};
+static bool same(const PixelLayout& a, const PixelLayout& b) {
+    return a.width == b.width && a.height == b.height && a.samples == b.samples && a.bits == b.bits;
+}
+
+// A copy of exactly `n` bytes, so that a read past the end is seen (the test is built with the address sanitizer).
+static Pixels decode_copy(const uint8_t* file, size_t n, const PixelLayout& want, std::string* why) {
+    const std::vector<uint8_t> copy(file, file + n);
+    return decode_image(copy.data(), n, want, why);
 }
 
 static void test_png() {
-    if (!detail::png_api().ok()) {
-        std::printf("libpng16.so.16 not found: PNG checks skipped\n");
+    std::string why;
+    PixelLayout l;
+    for (const Picture& p : pictures()) {
+        CHECK(read_png_layout(p.file, p.size, &l) && same(l, p.layout));
+        if (!can_decode_png()) continue;
+        const Pixels px = decode_copy(p.file, p.size, p.layout, &why);
+        if (!px) std::printf("%s: %s\n", p.name, why.c_str());
+        CHECK(px && std::memcmp(px.get(), p.pixels.data(), p.pixels.size()) == 0);
+    }
+    // 16 bits a sample stay 16 bits, as the header said. The system decoders give 8 of them.
+    CHECK(read_png_layout(kPngRgb16, sizeof(kPngRgb16), &l) && same(l, {2, 1, 3, 16}) && l.bytes() == 12);
+    if (!can_decode_png()) {
+        std::printf("no libpng16.so.16: no PNG was decoded\n");
         return;
     }
-    // 2x2 RGBA (type 6).
-    check_pixels(kPngRgba, sizeof(kPngRgba), ex(2, 2, 4, "PNG", {255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 0}), "rgba");
-    // 2x2 RGB (type 2).
-    check_pixels(kPngRgb, sizeof(kPngRgb), ex(2, 2, 3, "PNG", {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120}), "rgb");
-    // 2x2 palette (type 3) with tRNS: expanded to RGBA (entry 1 is 50% alpha).
-    check_pixels(kPngPalTrns, sizeof(kPngPalTrns),
-                 ex(2, 2, 4, "PNG", {255, 0, 0, 255, 0, 0, 255, 128, 0, 0, 255, 128, 255, 0, 0, 255}), "pal+tRNS");
-    // 2x2 palette without tRNS: expanded to RGB.
-    check_pixels(kPngPal, sizeof(kPngPal), ex(2, 2, 3, "PNG", {255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0}), "pal");
-    // 4x2 1-bit grey (type 0, bit depth 1): expanded to 8-bit.
-    check_pixels(kPngGray1, sizeof(kPngGray1), ex(4, 2, 1, "PNG", {255, 0, 255, 0, 0, 255, 0, 255}), "gray1");
-    // 2x2 grey + alpha (type 4).
-    check_pixels(kPngGa, sizeof(kPngGa), ex(2, 2, 2, "PNG", {200, 255, 100, 128, 50, 255, 0, 0}), "gray+alpha");
-    // 4x4 RGBA, Adam7 interlaced: pixel(x,y) = (x*60+10, y*60+20, (x+y)*40, 255).
-    std::vector<uint8_t> adam7;
-    for (uint32_t y = 0; y < 4; ++y)
-        for (uint32_t x = 0; x < 4; ++x) {
-            adam7.push_back(static_cast<uint8_t>(x * 60 + 10));
-            adam7.push_back(static_cast<uint8_t>(y * 60 + 20));
-            adam7.push_back(static_cast<uint8_t>((x + y) * 40));
-            adam7.push_back(255);
+    const Pixels wide = decode_copy(kPngRgb16, sizeof(kPngRgb16), l, &why);
+    CHECK(wide != nullptr);
+    if (wide) {
+        uint16_t v[6];
+        std::memcpy(v, wide.get(), sizeof(v));
+        std::printf("16 bits: %04x %04x %04x %04x %04x %04x\n", v[0], v[1], v[2], v[3], v[4], v[5]);
+        CHECK(v[0] == 0 && v[1] == 0x8080 && v[2] == 0xffff && v[3] == 0x4040 && v[4] == 0x0101 && v[5] == 0xfefe);
+    }
+    // Not in another size than was told.
+    CHECK(!decode_copy(kPngRgba, sizeof(kPngRgba), {2, 3, 4, 8}, &why));
+}
+
+static void test_damaged() {
+    std::string why;
+    PixelLayout l;
+    const uint8_t garbage[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    CHECK(!read_png_layout(garbage, sizeof(garbage), &l) && !read_png_layout(nullptr, 40, &l));
+    CHECK(!decode_image(garbage, sizeof(garbage), {2, 2, 4, 8}, &why) && !why.empty());
+    CHECK(!decode_image(nullptr, 10, {2, 2, 4, 8}, &why));
+    for (const PixelLayout& bad : {PixelLayout{0, 2, 4, 8}, PixelLayout{70000, 2, 4, 8}, PixelLayout{2, 2, 5, 8}, PixelLayout{2, 2, 0, 8},
+                                   PixelLayout{2, 2, 4, 0}, PixelLayout{2, 2, 4, 12}}) {
+        CHECK(!decode_image(kPngRgba, sizeof(kPngRgba), bad, &why));
+    }
+    CHECK(read_png_layout(kPngBomb, sizeof(kPngBomb), &l) && same(l, {60000, 60000, 4, 8}));
+    CHECK(!decode_copy(kPngBomb, sizeof(kPngBomb), l, &why));
+    // Cut at every length, and with every byte changed: an answer, whatever it is, and nothing read or written outside.
+    int whole = 0, changed = 0;
+    for (const Picture& p : pictures()) {
+        for (size_t n = 0; n < p.size; ++n) {
+            const std::vector<uint8_t> cut(p.file, p.file + n);
+            if (read_png_layout(cut.data(), n, &l)) whole += decode_copy(cut.data(), n, l, &why) != nullptr;
+            std::vector<uint8_t> other(p.file, p.file + p.size);
+            other[n] ^= 0x55;
+            if (read_png_layout(other.data(), other.size(), &l)) changed += decode_copy(other.data(), other.size(), l, &why) != nullptr;
         }
-    check_pixels(kPngAdam7, sizeof(kPngAdam7), Expected{4, 4, 4, "PNG", adam7}, "adam7");
+    }
+    std::printf("damaged files: %d cut and %d changed ones gave a picture\n", whole, changed);
 }
 
 static void test_jpeg() {
-    if (detail::jpeg_lib().version == 0) {
-        std::printf("libjpeg.so.62 / libjpeg.so.8 not found: JPEG checks skipped\n");
+    if (!can_decode_jpeg()) {
+        std::printf("no libjpeg.so.62 or libjpeg.so.8: no JPEG was decoded\n");
         return;
     }
-    // 2x2 RGB: red, green / blue, yellow. Lossy: check size, channels and the colour of each corner.
-    DecodedImage img;
+    // 2x2: red, green / blue, yellow. Not exact in a JPEG.
     std::string why;
-    const bool ok = decode_image(kJpeg, sizeof(kJpeg), &img, &why);
-    if (!ok) {
-        std::printf("FAILED jpeg: %s\n", why.c_str());
-        ++g_failed;
-        return;
+    const Pixels px = decode_copy(kJpeg, sizeof(kJpeg), {2, 2, 3, 8}, &why);
+    if (!px) std::printf("jpeg: %s\n", why.c_str());
+    CHECK(px != nullptr);
+    if (px) {
+        const auto at = [&](int x, int y, int c) { return px.get()[(y * 2 + x) * 3 + c]; };
+        CHECK(at(0, 0, 0) > 200 && at(0, 0, 1) < 60 && at(0, 0, 2) < 60);
+        CHECK(at(1, 0, 0) < 80 && at(1, 0, 1) > 200 && at(1, 0, 2) < 60);
+        CHECK(at(0, 1, 0) < 80 && at(0, 1, 1) < 80 && at(0, 1, 2) > 200);
+        CHECK(at(1, 1, 0) > 150 && at(1, 1, 1) > 200 && at(1, 1, 2) < 100);
     }
-    CHECK(img.ok() && img.width == 2 && img.height == 2 && img.samples_per_pixel == 3);
-    CHECK(std::strcmp(img.format, "JPEG") == 0);
-    if (!img.ok() || img.width != 2 || img.height != 2 || img.samples_per_pixel != 3) return;
-    auto at = [&](uint32_t x, uint32_t y, int c) { return img.pixels[(y * 2 + x) * 3 + c]; };
-    CHECK(at(0, 0, 0) > 200 && at(0, 0, 1) < 60 && at(0, 0, 2) < 60);    // red
-    CHECK(at(1, 0, 0) < 80 && at(1, 0, 1) > 200 && at(1, 0, 2) < 60);     // green
-    CHECK(at(0, 1, 0) < 80 && at(0, 1, 1) < 80 && at(0, 1, 2) > 200);     // blue
-    CHECK(at(1, 1, 0) > 150 && at(1, 1, 1) > 200 && at(1, 1, 2) < 100);   // yellow
+    CHECK(!decode_copy(kJpeg, sizeof(kJpeg), {2, 4, 3, 8}, &why) && !decode_copy(kJpeg, sizeof(kJpeg), {2, 2, 1, 8}, &why));
+    for (size_t n = 2; n < sizeof(kJpeg); ++n) decode_copy(kJpeg, n, {2, 2, 3, 8}, &why);
 }
 
-static void test_rejects() {
-    DecodedImage img;
-    std::string why;
-    const uint8_t garbage[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    CHECK(!decode_image(garbage, sizeof(garbage), &img, &why));
-    CHECK(!decode_image(garbage, 0, &img, &why));
-    CHECK(!decode_image(nullptr, 10, &img, &why));
-    if (detail::png_api().ok()) {
-        // The signature and IHDR of the RGBA fixture, and nothing else: libpng reports the missing pixel data.
-        CHECK(!decode_image(kPngRgba, 33, &img, &why));
-    }
+// What Android's decoder gives (always RGBA) in the layout the header was read as.
+static void test_layouts() {
+    const uint8_t rgba[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const auto in = [&](uint32_t samples, uint32_t bits) {
+        Pixels px(static_cast<uint8_t*>(std::malloc(sizeof(rgba))));
+        std::memcpy(px.get(), rgba, sizeof(rgba));
+        const PixelLayout want{3, 1, samples, bits};
+        px = to_layout(std::move(px), 4, want);
+        return std::vector<uint8_t>(px.get(), px.get() + want.bytes());
+    };
+    using Bytes = std::vector<uint8_t>;
+    CHECK(in(4, 8) == Bytes(rgba, rgba + sizeof(rgba)));
+    CHECK((in(3, 8) == Bytes{1, 2, 3, 5, 6, 7, 9, 10, 11}));
+    CHECK((in(2, 8) == Bytes{1, 4, 5, 8, 9, 12}));
+    CHECK((in(1, 8) == Bytes{1, 5, 9}));
+    CHECK((in(2, 16) == Bytes{1, 1, 4, 4, 5, 5, 8, 8, 9, 9, 12, 12}));
+    CHECK((in(3, 16) == Bytes{1, 1, 2, 2, 3, 3, 5, 5, 6, 6, 7, 7, 9, 9, 10, 10, 11, 11}));
+    CHECK(!to_layout(nullptr, 4, {3, 1, 3, 8}));
 }
 
 int main() {
     test_png();
+    test_damaged();
     test_jpeg();
-    test_rejects();
+    test_layouts();
     std::printf("image_decode: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

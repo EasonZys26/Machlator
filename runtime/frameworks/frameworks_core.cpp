@@ -1797,9 +1797,8 @@ size_t nsdata_length(CFDataObj* self, objc::SEL) {
 }
 // -initWithBytesNoCopy:length:freeWhenDone: and -initWithBytesNoCopy:length:. The bytes are copied, as with
 // +dataWithBytesNoCopy:length:freeWhenDone:; a buffer handed over to be freed is left alone (it may come from the
-// game's own allocator, which free() must not see). Factorio (ColorBitmapMetal's PNG loader, 0.5.93 log 18:12) calls
-// the 4-argument form on a fresh NSData: without it the selector answered nil, the image loader skipped writing its
-// width / height, and the garbage dimensions became a 7.7 GiB MTLBuffer request that OOM-killed the device.
+// game's own allocator, which free() must not see). Factorio's picture loader starts with it; answered with nil, the loader
+// left its width and height unset, and the game asked for a buffer of 7.7 GiB.
 void* nsdata_init_no_copy(CFDataObj* self, const void* bytes, size_t len) {
     if (!self) return nullptr;
     new (&self->bytes) std::vector<uint8_t>();

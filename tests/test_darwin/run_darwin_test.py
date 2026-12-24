@@ -104,6 +104,7 @@ def main() -> int:
         ROOT / "runtime" / "frameworks" / "steam_input.cpp",
         ROOT / "runtime" / "frameworks" / "video_toolbox.cpp",
         ROOT / "runtime" / "frameworks" / "zip_extract.cpp",
+        ROOT / "runtime" / "frameworks" / "image_decode.cpp",
         ROOT / "runtime" / "frameworks" / "av_media.cpp",
         ROOT / "runtime" / "frameworks" / "av_objects.cpp",
     ]

@@ -1,16 +1,11 @@
 #pragma once
 
-// Allocation budget guard (VkContext::alloc_memory, Metal new_mtl_buffer / new_texture_plain).
+// When a request for GPU memory is refused before the driver is asked (VkContext::alloc_memory, create_buffer). GPU memory is
+// the machine's RAM here, and one request with a size nobody meant (Factorio 2.1.28: 7.7 GiB from a width and height that
+// were never set) can end the game and, on a Linux handheld, its compositor and Steam with it. Metal and Vulkan have an answer
+// for that: nil, VK_ERROR_OUT_OF_DEVICE_MEMORY.
 //
-// On handhelds and phones GPU memory is host RAM, and a shared buffer is shmem/dma-buf that the kernel cannot swap.
-// One oversized request from a game - a bug (uninitialized dimensions), a probe of the device's limits, or a desktop
-// workload sized for a larger machine - otherwise takes the whole device into the OOM killer, along with the
-// compositor and Steam. Metal and Vulkan have a defined answer for that (nil / VK_ERROR_OUT_OF_DEVICE_MEMORY); these
-// rules decide when to give it before the kernel is in trouble. Game-agnostic: the thresholds come from the driver's
-// own limits and the machine's RAM, with MACHLATOR_MEM_RESERVE_MIB / MACHLATOR_MAX_GPU_MEM_MIB /
-// MACHLATOR_ALLOW_HUGE_ALLOC as escape hatches.
-//
-// Header only and without Vulkan: built and tested on a PC by tests/test_metal_logic/run_metal_logic_test.py.
+// Header only and without Vulkan: tests/test_metal_logic/alloc_guard_test.cpp.
 
 #include <algorithm>
 #include <cstdint>
@@ -18,69 +13,48 @@
 
 namespace machlator::gfx::vk {
 
-struct AllocBudgetInput {
-    uint64_t request_bytes = 0;
-    uint64_t max_alloc_bytes = 0;     // the driver's maxMemoryAllocationSize (0 = unknown)
-    uint64_t device_total_bytes = 0;  // VkContext::memory_stats().device_total()
-    uint64_t ram_total_bytes = 0;     // /proc/meminfo MemTotal (0 = unknown)
-    uint64_t ram_avail_bytes = 0;     // /proc/meminfo MemAvailable (0 = not read: headroom rule not applied)
-    uint64_t reserve_bytes = 0;       // headroom that stays free for the compositor, Steam and the rest of the OS
-    uint64_t hard_gpu_cap_bytes = 0;  // cap on device_total + request (0 = ram_total - reserve)
-    bool allow_huge_single = false;   // MACHLATOR_ALLOW_HUGE_ALLOC=1: a single request may exceed half of the RAM
+struct AllocLimits {
+    uint64_t driver_max = 0;  // the driver's maxMemoryAllocationSize; 0 = not known
+    uint64_t ram = 0;         // the machine's RAM; 0 = not known
+    uint64_t reserve = 0;     // RAM that stays free for the rest of the system; 0 = the driver alone decides
 };
 
 enum class AllocRefuse : uint8_t {
     kAllow = 0,
-    kOverDriverLimit,       // above the driver's maxMemoryAllocationSize
-    kOverSingleAllocShare,  // above half of the device's RAM in one request
-    kOverGpuCap,            // device memory + request above the device cap (RAM - reserve)
-    kUnderRamHeadroom,      // request + reserve above MemAvailable
+    kNeverFits,   // a size nobody meant: alloc_never_fits
+    kOverRam,     // all GPU memory together would leave less than the reserve of the RAM
+    kNoHeadroom,  // the system would be left with less than the reserve
 };
 
-constexpr uint64_t kDefaultAllocReserveMin = 512ULL << 20;
-constexpr uint64_t kDefaultAllocReserveMax = 1536ULL << 20;
+// One buffer or texture no driver makes: above the driver's own limit for an allocation, and above 4 GiB, Turnip's limit. Not
+// above a lower limit alone: Qualcomm's driver says 1 GiB, and may give more than it promises.
+inline bool alloc_never_fits(const AllocLimits& l, uint64_t bytes) { return bytes > std::max<uint64_t>(l.driver_max, 4ULL << 30); }
 
-// The OS headroom that stays free: RAM / 8, between 512 MiB and 1.5 GiB (an 8 GB phone: 1 GiB; a 15 GB handheld:
-// 1.5 GiB).
-inline uint64_t default_alloc_reserve(uint64_t ram_total_bytes) {
-    if (ram_total_bytes == 0) return kDefaultAllocReserveMin;
-    return std::clamp<uint64_t>(ram_total_bytes / 8, kDefaultAllocReserveMin, kDefaultAllocReserveMax);
-}
-
-inline AllocRefuse check_alloc_budget(const AllocBudgetInput& in) {
-    if (in.max_alloc_bytes != 0 && in.request_bytes > in.max_alloc_bytes) return AllocRefuse::kOverDriverLimit;
-    if (!in.allow_huge_single && in.ram_total_bytes != 0 && in.request_bytes > in.ram_total_bytes / 2) {
-        return AllocRefuse::kOverSingleAllocShare;
-    }
-    const uint64_t hard_cap = in.hard_gpu_cap_bytes != 0
-                                  ? in.hard_gpu_cap_bytes
-                                  : (in.ram_total_bytes > in.reserve_bytes ? in.ram_total_bytes - in.reserve_bytes : 0);
-    if (hard_cap != 0 && in.device_total_bytes + in.request_bytes > hard_cap) return AllocRefuse::kOverGpuCap;
-    if (in.ram_avail_bytes != 0 &&
-        (in.ram_avail_bytes <= in.reserve_bytes || in.request_bytes > in.ram_avail_bytes - in.reserve_bytes)) {
-        return AllocRefuse::kUnderRamHeadroom;
-    }
+// `one`: the memory of one buffer or texture. Not a heap's, which holds many, may be of any size, and has another way out when
+// the driver says no. `gpu_total`: GPU memory the process holds. `available`: the kernel's MemAvailable, 0 = not looked at.
+inline AllocRefuse check_alloc(const AllocLimits& l, uint64_t bytes, bool one, uint64_t gpu_total, uint64_t available) {
+    if (one && alloc_never_fits(l, bytes)) return AllocRefuse::kNeverFits;
+    if (l.reserve == 0) return AllocRefuse::kAllow;
+    if (l.ram > l.reserve && gpu_total + bytes > l.ram - l.reserve) return AllocRefuse::kOverRam;
+    if (available != 0 && (available <= l.reserve || bytes > available - l.reserve)) return AllocRefuse::kNoHeadroom;
     return AllocRefuse::kAllow;
 }
 
-inline const char* alloc_refuse_reason(AllocRefuse r) {
-    switch (r) {
-        case AllocRefuse::kAllow: return "allowed";
-        case AllocRefuse::kOverDriverLimit: return "over the driver's maxMemoryAllocationSize";
-        case AllocRefuse::kOverSingleAllocShare: return "over half of the device's RAM";
-        case AllocRefuse::kOverGpuCap: return "over the device's GPU memory cap";
-        case AllocRefuse::kUnderRamHeadroom: return "under the RAM headroom reserved for the system";
-    }
-    return "refused";
+// The reserve without MACHLATOR_MEM_RESERVE_MIB: an eighth of the RAM, 512 MiB to 1.5 GiB. None on Android: a heavy game runs
+// with less than that available all the time there (the system ends other apps and packs memory as it needs it), and a texture
+// refused ends most games.
+inline uint64_t default_alloc_reserve(uint64_t ram, bool android) {
+    if (android || ram == 0) return 0;
+    return std::clamp<uint64_t>(ram / 8, 512ULL << 20, 1536ULL << 20);
 }
 
-// A MACHLATOR_*_MIB variable: a non-negative number of MiB. False: not set or not a number.
-inline bool parse_env_mib(const char* value, uint64_t& out_bytes) {
-    if (!value || !*value) return false;
+// A variable that holds a number of MiB. false: not set or not a number.
+inline bool parse_mib(const char* value, uint64_t& bytes) {
+    if (!value || *value < '0' || *value > '9') return false;
     char* end = nullptr;
-    const long long mib = std::strtoll(value, &end, 10);
-    if (end == value || (end && *end != '\0') || mib < 0) return false;
-    out_bytes = static_cast<uint64_t>(mib) << 20;
+    const unsigned long long mib = std::strtoull(value, &end, 10);
+    if (*end != '\0' || mib > (UINT64_MAX >> 20)) return false;
+    bytes = uint64_t{mib} << 20;
     return true;
 }
 

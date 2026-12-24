@@ -2306,11 +2306,9 @@ void register_darwin_symbols(
     reg("_nextafter", static_cast<double (*)(double, double)>(&std::nextafter));
     reg("_frexpf", &std::frexpf);
     reg("___isfinited", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
-    reg("___isfinitef", +[](float x) -> int { return std::isfinite(x) ? 1 : 0; });
     reg("___isfinitel", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
-    // Darwin <math.h> FP_* constants differ from glibc/Bionic (FP_NAN=1, FP_INFINITE=2, FP_ZERO=3, FP_NORMAL=4,
-    // FP_SUBNORMAL=5). Factorio's bundled number formatter calls ___fpclassifyd; unresolved, 0.0 formatted as
-    // "0e-2147483648" (e.g. parameter-0e-2147483648.png).
+    // The FP_* numbers of Darwin's <math.h> are not those of Bionic and glibc. Factorio writes numbers as text with
+    // ___fpclassifyd: without it 0 became "0e-2147483648", also in names of files.
     static constexpr auto darwin_fpclassify = [](int c) -> int {
         switch (c) {
             case FP_NAN: return 1;
@@ -2323,7 +2321,7 @@ void register_darwin_symbols(
     };
     reg("___fpclassifyd", +[](double x) -> int { return darwin_fpclassify(std::fpclassify(x)); });
     reg("___fpclassifyf", +[](float x) -> int { return darwin_fpclassify(std::fpclassify(x)); });
-    reg("___fpclassifyl", +[](double x) -> int { return darwin_fpclassify(std::fpclassify(x)); });  // Darwin arm64 long double = double
+    reg("___fpclassifyl", +[](double x) -> int { return darwin_fpclassify(std::fpclassify(x)); });  // a Mac's long double is a double
     reg("___isnand", +[](double x) -> int { return std::isnan(x) ? 1 : 0; });
     reg("___isnanf", +[](float x) -> int { return std::isnan(x) ? 1 : 0; });
     reg("___isinfd", +[](double x) -> int { return std::isinf(x) ? 1 : 0; });
@@ -2872,8 +2870,8 @@ void register_darwin_symbols(
     // _Unwind_Context and _Unwind_Exception only pass between these, all the host's (LLVM libunwind, as on a Mac).
     reg("__Unwind_Backtrace", &_Unwind_Backtrace);
     reg("__Unwind_GetIP", &_Unwind_GetIP);
-    // What a game's own libc++abi personality asks for while it looks for a landing pad, and its crash handler for a
-    // stack trace (Factorio: missing, the trace came out as 0xffffffffffffffff and no catch could match an exception).
+    // What a program's own C++ library asks for while it looks for who catches an exception, and its crash handler for a
+    // list of calls. Factorio has both: without these no catch was found.
     reg("__Unwind_GetIPInfo", &_Unwind_GetIPInfo);
     reg("__Unwind_GetLanguageSpecificData", &_Unwind_GetLanguageSpecificData);
     reg("__Unwind_GetRegionStart", &_Unwind_GetRegionStart);
