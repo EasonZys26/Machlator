@@ -107,6 +107,7 @@
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../frameworks/vsync_pacer.hpp"
 #include "../../media/game_recorder.hpp"
+#include "../../media/recorder_time.hpp"
 #include "../framegen/lsfg_host.hpp"
 #include "../fsr4lite/fsr4lite_host.hpp"
 #include "../mvk/late_pipelines.hpp"
