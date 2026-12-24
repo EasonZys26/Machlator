@@ -61,6 +61,14 @@ bool is_translated(const RecentFunction& f) {
     return ::access(shader_cache_entry(static_cast<ShaderStage>(f.stage), f.key).c_str(), F_OK) == 0;
 }
 
+// A function that was begun here and left no shader (the translator refuses it, throws or takes the process with it, or the
+// storage is full) is the game's to ask for from then on: it cost every start its time, or the start itself. The mark lies in
+// the shader cache, which another translator empties, so that one tries it again.
+std::string tried_mark(const RecentFunction& f) {
+    return shader_cache_entry(static_cast<ShaderStage>(f.stage), f.key) + ".tried";
+}
+bool nothing_to_do(const RecentFunction& f) { return is_translated(f) || ::access(tried_mark(f).c_str(), F_OK) == 0; }
+
 // What the game's newLibraryWithSource: asks first: is the source of this function known (g_known_sources)? What the check
 // compiles of it is this function, and serves its translation (msl::keep_checked_function).
 void learn_source_of(const MetallibFunction& fn) {
@@ -84,14 +92,21 @@ void learn_source_of(const MetallibFunction& fn) {
 // False = it cannot be translated, or is not in the library any more.
 bool translate_again(const RecentFunction& f) {
     bool ok = false;
+    const std::string mark = tried_mark(f);
+    if (FILE* m = std::fopen(mark.c_str(), "w")) std::fclose(m);
     msl::on_compile_stack([&f, &ok] {
-        MetallibFunction fn;
-        if (!psolib_load_fn(g_debug_opts.pso_library_dir, f.key, fn) || static_cast<uint32_t>(fn.stage) != f.stage) return;
-        learn_source_of(fn);
-        std::vector<uint32_t> spirv;
-        std::string err;
-        ok = translate_air_to_spirv(fn, spirv, err, nullptr);
+        try {
+            MetallibFunction fn;
+            if (!psolib_load_fn(g_debug_opts.pso_library_dir, f.key, fn) || static_cast<uint32_t>(fn.stage) != f.stage) return;
+            learn_source_of(fn);
+            std::vector<uint32_t> spirv;
+            std::string err;
+            ok = translate_air_to_spirv(fn, spirv, err, nullptr);
+        } catch (const std::exception& e) {
+            MLR_LOGW(kTag, "Shaders of the last runs: function %016llx: %s", static_cast<unsigned long long>(f.key), e.what());
+        }
     });
+    if (is_translated(f)) std::remove(mark.c_str());
     return ok;
 }
 
@@ -116,7 +131,7 @@ void translate_recent_shaders(bool game_follows) {
     if (shader_audit_enabled() || shader_cache_entry(ShaderStage::Vertex, 1).empty()) return;
     std::vector<RecentFunction> todo = g_recent_functions.earlier();
     const size_t listed = todo.size();
-    std::erase_if(todo, &is_translated);
+    std::erase_if(todo, &nothing_to_do);
     if (todo.empty()) return;
     const int64_t t0 = steady_now_ns();
     MLR_LOGI(kTag, "Shaders of the last runs: %zu of %zu are not in the shader cache: translated before the start%s", todo.size(), listed,

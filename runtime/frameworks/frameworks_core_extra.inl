@@ -1632,7 +1632,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
       +[](void* self, SEL, uint8_t* b, uint64_t n, uint64_t enc, bool free_when_done) -> void* {
           std::string out;
           if (!decode_bytes(b, n, enc, &out)) out.assign(reinterpret_cast<const char*>(b), b ? n : 0);
-          if (free_when_done) std::free(b);
+          if (free_when_done) darwin::free_keeping_readable(b);
           return str_init(self, out);
       });
     M(s, "initWithCharacters:length:", +[](void* self, SEL, const char16_t* c, uint64_t n) -> void* {

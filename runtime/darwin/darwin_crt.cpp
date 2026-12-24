@@ -133,15 +133,36 @@ void run_process_end_hook() {
     if (auto* hook = g_process_end_hook.load()) hook();
 }
 
+// Bytes this process has given to write calls so far; 0 where the kernel does not count them.
+static uint64_t bytes_written() {
+    uint64_t n = 0;
+    if (FILE* f = std::fopen("/proc/self/io", "r")) {
+        char line[96];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "wchar:", 6) == 0) n = std::strtoull(line + 6, nullptr, 10);
+        }
+        std::fclose(f);
+    }
+    return n;
+}
+
 void guest_exit(int code) {
     // A handler may wait for a thread that never answers: the picture stands still, and the launcher takes the process for
-    // a running game for ever. A Mac's player would force it to quit; here the process ends by itself.
+    // a running game for ever. A Mac's player would force it to quit; here the process ends by itself. Not while it still
+    // writes (a large save on slow storage; more than the log does), for two minutes at most.
     static std::atomic<bool> watched{false}, handled{false};
     if (!watched.exchange(true)) {
         std::thread([code] {
             std::this_thread::sleep_for(std::chrono::seconds(20));
+            int waited = 20;
+            for (uint64_t had = bytes_written(), has = 0; waited < 120 && !handled.load(); had = has) {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                waited += 5;
+                has = bytes_written();
+                if (has - had < 64 * 1024) break;
+            }
             if (handled.load()) return;  // what follows them (the saves on their way to Steam Cloud) takes its own time
-            MLR_LOGW("MLR_CRT", "exit(%d): its handlers did not come back within 20 s, the process ends without them", code);
+            MLR_LOGW("MLR_CRT", "exit(%d): its handlers did not come back within %d s, the process ends without them", code, waited);
             machlator::flush_log();
             ::_exit(code);
         }).detach();

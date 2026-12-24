@@ -5762,8 +5762,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sec, "_CSSM_GetAPIMemoryFunctions", +[](uint64_t, void** funcs) -> uint32_t {
         if (!funcs) return static_cast<uint32_t>(-50);  // errSecParam
         funcs[0] = reinterpret_cast<void*>(+[](size_t n, void*) -> void* { return std::malloc(n); });
-        funcs[1] = reinterpret_cast<void*>(+[](void* p, void*) { std::free(p); });
-        funcs[2] = reinterpret_cast<void*>(+[](void* p, size_t n, void*) -> void* { return std::realloc(p, n); });
+        funcs[1] = reinterpret_cast<void*>(+[](void* p, void*) { darwin::free_keeping_readable(p); });
+        funcs[2] = reinterpret_cast<void*>(+[](void* p, size_t n, void*) -> void* { return darwin::realloc_keeping_readable(p, n); });
         funcs[3] = reinterpret_cast<void*>(+[](uint32_t num, size_t n, void*) -> void* { return std::calloc(num, n); });
         funcs[4] = nullptr;  // AllocRef
         return 0;

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <unordered_map>
 
+#include "../darwin/freed_memory.hpp"
 #include "../core/logger.hpp"
 #include "../media/game_recorder.hpp"
 #include "../objc/objc_runtime.hpp"
@@ -1757,7 +1758,7 @@ void* make_block_buffer(uint8_t* memory, size_t offset, size_t data_length, bool
     auto* b = objc::make_object<BlockBufferObj>(g_bb_cls);
     objc::set_object_dtor(b, +[](objc::ObjcObject* x) {
         auto* o = static_cast<BlockBufferObj*>(x);
-        std::free(o->memory_free);
+        darwin::free_keeping_readable(o->memory_free);
         o->~BlockBufferObj();
     });
     b->coded = true;
