@@ -479,6 +479,7 @@ std::atomic<VkPipelineStageFlags> g_mesh_stages{0};
 struct FullCompileTicket;  // metal_runtime_pso_gpl.inl
 struct GfxBuild;           // metal_runtime_pso_build.inl
 struct PsoVariant;         // metal_runtime_rec_cmd_buffer.inl
+namespace draw_merge { struct PsoState; }  // metal_runtime_rec_draw_merge.inl
 struct MlrMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;  // g_fetch_pipeline_layout when `fetch`
@@ -509,6 +510,8 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     bool tess = false;
     TessPipelineConfig tess_cfg{};
     uint32_t tess_cp_index_type = 0;  // MTLTessellationControlPointIndexType: 0 none, 1 UInt16, 2 UInt32
+    // MACHLATOR_DRAW_MERGE: what its draws need to be merged; null = not looked at yet. Freed by the dtor.
+    std::atomic<draw_merge::PsoState*> merge{nullptr};
     // A mesh pipeline: no vertex_fn, `main` stays empty, only drawMesh... draws with it. Freed by the dtor.
     meshdesc::Pipeline* mesh = nullptr;
 };

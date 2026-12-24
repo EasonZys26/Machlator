@@ -652,6 +652,7 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
 // without this one so far, and it stays so for them). MTLRenderStages: Vertex 1, Fragment 2, Tile 4, Object 8, Mesh
 // 16; MTLBarrierScope: Buffers 1, Textures 2, RenderTargets 4.
 void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint64_t after, uint64_t before) {
+    if (enc) ++enc->draw_seq;  // no draw behind it joins a run in front of it (draw_merge)
     const VkPipelineStageFlags mesh = g_mesh_stages.load(std::memory_order_relaxed);
     if (g_made.load(std::memory_order_relaxed) == 0 && mesh == 0) return;
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;

@@ -74,6 +74,8 @@ inline void ubo_slot_set_ring(UboSlot* slots, uint64_t idx, VkBuffer vb, uint64_
 // buffer holds its encoders until then). Each pass reserves (and resets) its own range of the pool.
 struct VisQueryPool {
     VkQueryPool pool = VK_NULL_HANDLE;
+    vk::VkAllocatedBuffer marks{};  // MACHLATOR_VIS_MARK: eight bytes for each query, written by the draws themselves
+    bool marks_failed = false;
 };
 inline constexpr uint32_t kVisPoolQueries = 8192;  // the slots: vis_slots.hpp
 
@@ -90,6 +92,9 @@ struct BufferAt {
     bool holds(uint64_t addr, uint64_t len) const { return buf != VK_NULL_HANDLE && addr >= base && len <= size && addr - base <= size - len; }
 };
 struct PushConstantsData;  // metal_runtime_core_state.inl
+namespace draw_merge {
+struct Runs;  // metal_runtime_rec_draw_merge.inl
+}
 namespace gbuf_log {
 struct DrawRec;  // metal_runtime_diag_draw_stats.inl
 }
@@ -297,6 +302,13 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint32_t vis_active_mode = 0;
     bool vis_lacks_draw = false;
     uint64_t vis_active_off = 0;
+    // MACHLATOR_VIS_MARK (metal_runtime_rec_vis_mark.inl): what answers the open slot (vis_mark::How; zero: its query, begun
+    // with it), and the marking pipeline picked for the draw that is about to be recorded.
+    uint8_t vis_how = 0;
+    VkPipeline vis_mark_pipe = VK_NULL_HANDLE;
+    // MACHLATOR_DRAW_MERGE (metal_runtime_rec_draw_merge.inl). draw_seq: goes up with every draw and barrier recorded.
+    uint32_t draw_seq = 0;
+    draw_merge::Runs* merge_runs = nullptr;
     // Vertex source statistics of this encoder's draws (count_vertex_source), added to the run-wide counters when the
     // encoder ends: a draw only touches its own encoder.
     uint32_t vsrc_draws_vin = 0, vsrc_draws_pulled = 0;

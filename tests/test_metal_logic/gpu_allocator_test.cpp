@@ -245,8 +245,55 @@ static void buffers(uint64_t seed) {
     s.report("buffers", 20);  // 26 with those of 0.5.86
 }
 
+// MACHLATOR_KEEP_MEMORY=1 (keep_more_): what is kept, what a trim leaves (nothing), and that without it nothing changes.
+static void keep_more() {
+    constexpr uint64_t kMiB = 1ull << 20;
+    const auto mem = [](uint64_t n) { return reinterpret_cast<VkDeviceMemory>(0x100000 + n); };
+    const auto image = [&](Sim& s, uint64_t n, uint64_t mib) { s.a.release_image_memory(mem(n), mib * kMiB, 0, VkContext::kAllocImage); };
+    VkDeviceMemory m = nullptr;
+    VkDeviceSize b = 0;
+    {
+        Sim s;
+        s.a.kept_.set_cap(kKeptCap, kKeptMost);
+        image(s, 1, 20);
+        CHECK(!s.a.reuse_image_memory(0, 20 * kMiB, 25 * kMiB, m, b) && s.a.queued_.size() == 1 && s.a.kept_images_.count() == 0);
+        s.put(s.get(4 * kMiB));
+        for (int i = 0; i < 40; ++i) s.step(500'000'000);
+        CHECK(s.ctx.made == 1 && s.ctx.now == 0 && s.a.kept_.count() == 0);  // the empty block went back to the driver
+        CHECK(s.a.low_water(*s.a.pools_[GpuAllocator::kOptimal][0][0]) == kLimits[GpuAllocator::kOptimal].low_water);
+    }
+    Sim s;
+    s.a.keep_more_ = true;
+    s.a.kept_.set_cap(kMoreCap, kMoreMost);
+    s.a.kept_images_.set_cap(kMoreImagesCap, kMoreImagesMost, kMoreImagePiece);
+    image(s, 1, 20);
+    image(s, 2, 43);
+    image(s, 3, 64);  // too large for it
+    CHECK(s.a.kept_images_.count() == 2 && s.a.queued_.size() == 1 && s.a.kept_.count() == 0);
+    CHECK(!s.a.reuse_image_memory(0, 10 * kMiB, 12 * kMiB, m, b) && !s.a.reuse_image_memory(1, 20 * kMiB, 25 * kMiB, m, b));
+    CHECK(s.a.reuse_image_memory(0, 18 * kMiB, 22 * kMiB, m, b) && m == mem(1) && b == 20 * kMiB);
+    for (uint64_t i = 0; i < 60; ++i) image(s, 10 + i, 30);
+    CHECK(s.a.kept_images_.bytes() <= kMoreImagesMost);
+    // An empty block of a pool nobody asks any more stays for the next one, and is counted as given back and made.
+    s.put(s.get(4 * kMiB));
+    for (int i = 0; i < 40; ++i) s.step(500'000'000);
+    const uint64_t made = s.ctx.made;
+    CHECK(made != 0 && s.ctx.now == 0 && s.a.kept_.count() == made);
+    s.get(4 * kMiB);
+    CHECK(s.ctx.made == made && s.ctx.now == kLimits[GpuAllocator::kOptimal].block && s.a.kept_.count() == made - 1);
+    // A trim as reserve_main does it: the two stores first, then the empty blocks, whose memory must not go back into them.
+    for (auto& [id, r] : s.live) s.a.release(r.handle);
+    s.live.clear();
+    std::vector<KeptMemory::Piece> gone;
+    s.a.kept_.clear(gone);
+    s.a.kept_images_.clear(gone);
+    s.a.tick(true);
+    CHECK(s.ctx.now == 0 && s.a.kept_.count() == 0 && s.a.kept_images_.count() == 0);
+}
+
 int main() {
     book_keeping();
+    keep_more();
     for (uint64_t seed : {1, 2, 3}) {
         streaming(seed);
         long_load(seed);

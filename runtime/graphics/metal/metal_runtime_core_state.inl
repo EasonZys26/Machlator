@@ -463,11 +463,37 @@ bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     return v && *v && std::strcmp(v, "0") != 0;
 }
-const bool g_no_depth = env_flag("MACHLATOR_NO_DEPTH");
-const bool g_no_blend = env_flag("MACHLATOR_NO_BLEND");
+// The same, asked when it is first needed: the player's own variables are set when a game is started (game_runner.cpp), long
+// after this library was loaded, so a global that reads them in its initializer never sees one of them. Up to 0.6.4 the three
+// switches below did, and their boxes changed nothing.
+class EnvSwitch {
+public:
+    explicit constexpr EnvSwitch(const char* name) : name_(name) {}
+    // 0: off; its number, or 1 for a word.
+    uint32_t value() const {
+        uint32_t v = seen_.load(std::memory_order_relaxed);
+        if (__builtin_expect(v == kUnread, 0)) {
+            v = env_flag(name_) ? std::max(1u, static_cast<uint32_t>(std::strtoul(std::getenv(name_), nullptr, 10))) : 0;
+            seen_.store(v, std::memory_order_relaxed);
+        }
+        return v;
+    }
+    explicit operator bool() const { return value() != 0; }
+
+private:
+    static constexpr uint32_t kUnread = UINT32_MAX;
+    const char* name_;
+    mutable std::atomic<uint32_t> seen_{kUnread};
+};
+const EnvSwitch g_no_depth{"MACHLATOR_NO_DEPTH"};
+const EnvSwitch g_no_blend{"MACHLATOR_NO_BLEND"};
 // MACHLATOR_SWAP_CLEAR=magenta (diagnostic, 2026-12-17): the swapchain pass's clear is forced magenta. Read once,
 // not per attachment - it is read for every colour attachment of every swapchain pass otherwise.
-const bool g_swap_clear_magenta = env_flag("MACHLATOR_SWAP_CLEAR");
+const EnvSwitch g_swap_clear_magenta{"MACHLATOR_SWAP_CLEAR"};
+// Occlusion results marked by the fragment shader (metal_runtime_rec_vis_mark.inl) and runs of small draws made one
+// (metal_runtime_rec_draw_merge.inl). Both off by default.
+const EnvSwitch g_vis_mark{"MACHLATOR_VIS_MARK"};
+const EnvSwitch g_draw_merge{"MACHLATOR_DRAW_MERGE"};
 // Depth state of the swapchain draws since the last 10 s report: (compare function & 7) * 2 + write. A game whose
 // picture never appears while its draws do is usually a compare function its geometry cannot pass (and the log's first
 // five draws only ever showed the fullscreen ones, which run with the test off).
@@ -749,6 +775,25 @@ inline uint32_t pc_push_bytes() {
     return g_rbuf_on ? static_cast<uint32_t>(sizeof(PushConstantsData))
                      : static_cast<uint32_t>(offsetof(PushConstantsData, views_a));
 }
+
+// Two addresses behind the block, for the two switches whose shaders want one more: the table of a run of merged draws and
+// the slot a draw marks. The push range of the shared layouts is part of every pipeline's key in the driver's cache, so it
+// grows only with one of the switches on.
+constexpr uint32_t kPcMergeTableAt = 232, kPcVisSlotAt = 248, kPcEndWithTail = 256;
+static_assert(sizeof(PushConstantsData) <= kPcMergeTableAt);
+bool pc_tail_on() {
+    static const bool s_on = [] {
+        if (!g_vis_mark && !g_draw_merge) return false;
+        VkPhysicalDeviceProperties pdp{};
+        vkGetPhysicalDeviceProperties(g_vk->physical_device(), &pdp);
+        const bool room = pdp.limits.maxPushConstantsSize >= kPcEndWithTail;
+        MLR_LOGW(kTag, "Occlusion marks (MACHLATOR_VIS_MARK) %u, merged draws (MACHLATOR_DRAW_MERGE) %u%s", g_vis_mark.value(),
+                 g_draw_merge.value(), room ? "" : ": both off, this driver has no room for their push constants");
+        return room;
+    }();
+    return s_on;
+}
+uint32_t shared_push_range() { return pc_tail_on() ? kPcEndWithTail : static_cast<uint32_t>(sizeof(PushConstantsData)); }
 
 // Push constants a draw or dispatch repeats are not sent again (2026-12-15). Games give many draws in a row the same
 // arguments: RE Village pushed ~10-11k blocks a frame, 77-80 % of them the same bytes as the push before (the "Vulkan
@@ -1130,6 +1175,10 @@ void push_shared_constants_locked(MlrMTLCommandBuffer* cb, const PushConstantsDa
     std::memcpy(cb->pc_sent, &pc, size);
     if (size > cb->pc_known) cb->pc_known = size;
     ts->add(ts->hot[kHotPcSent], 1);
+}
+// One of the two addresses behind the block. No copy of it is kept.
+void push_tail_locked(MlrMTLCommandBuffer* cb, uint32_t at, uint64_t address) {
+    (g_pc_send ? g_pc_send : vkCmdPushConstants)(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, at, sizeof(address), &address);
 }
 std::atomic<bool> g_fb_fetch_on{false};
 // VK_EXT_rasterization_order_attachment_access (rasterizationOrderColorAttachmentAccess): fetch pipelines read what

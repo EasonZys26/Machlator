@@ -639,9 +639,17 @@ void enc_draw_indexed_impl(
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
         !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE || idx_count == 0 || inst_count == 0) return;
     if (bg3fx::skip_draw(enc) || scene_detail::skip_draw(enc, idx_count * inst_count)) return;
-    if (!draw_pipeline(enc, {.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
-                             .base_instance = base_inst, .base_vertex = base_vertex, .indices = idx_buf, .index_type = idx_type,
-                             .indices_at = idx_off})) return;
+    const DrawCall call{.kind = DrawCall::kIndexed, .prim = prim, .count = idx_count, .instances = inst_count,
+                        .base_instance = base_inst, .base_vertex = base_vertex, .indices = idx_buf, .index_type = idx_type,
+                        .indices_at = idx_off};
+    if (draw_merge::on() && draw_merge::join(enc, call)) {
+        ++enc->prof_draws;
+        enc->prof_verts += idx_count;
+        ++enc->prof_inst;
+        count_vertex_source(enc, idx_count);
+        return;
+    }
+    if (!draw_pipeline(enc, call)) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
     if (ready) {
@@ -657,6 +665,8 @@ void enc_draw_indexed_impl(
     const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
     VkPipeline by_class = VK_NULL_HANDLE;
     if (!class_pipeline(enc, prim, no_raster, by_class)) return;
+    draw_merge::First run;  // of merged draws, with this one as its first
+    if (draw_merge::on() && ready) run = draw_merge::begin(enc, call, by_class);
     {
         RecGuard rg(enc->rec);
         if (ready) {
@@ -670,7 +680,9 @@ void enc_draw_indexed_impl(
             frame_probe::dp_note_data(enc, idx_buf->vk_buf.buffer, idx_off, vk_it == VK_INDEX_TYPE_UINT16, idx_count, base_vertex);
             frame_probe::dp_draw_begin(enc, "drawIndexed", idx_count * std::max<uint64_t>(1, inst_count));
         }
-        if (__builtin_expect(g_split_threshold != 0 && idx_count > g_split_threshold, 0)) {
+        if (__builtin_expect(run.host != nullptr, 0)) {
+            draw_merge::record_locked(enc, run, call);
+        } else if (__builtin_expect(g_split_threshold != 0 && idx_count > g_split_threshold, 0)) {
             draw_indexed_split_locked(enc, prim, no_raster, static_cast<uint32_t>(idx_count),
                                       static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
                                       static_cast<int32_t>(base_vertex), static_cast<uint32_t>(base_inst));
@@ -893,18 +905,17 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
 // draws of all of them), the pool's reset range exhausted, no pool -- is still written "visible" (Boolean 1,
 // Counting 65536 samples): it only costs culling, never a missing object. So is one a draw was left out of
 // (vis_draw_left_out).
-MlrMTLRenderCommandEncoder* vis_owner(MlrMTLRenderCommandEncoder* enc) {
-    return enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
-}
+// With MACHLATOR_VIS_MARK the draws under a slot write it themselves where they can (metal_runtime_rec_vis_mark.inl).
 
 // Ends the query active in enc->rec->cmd (inside the pass), under enc->rec's recording lock.
 void vis_end_active_locked(MlrMTLRenderCommandEncoder* enc) {
     if (!enc->vis_active) return;
     MlrMTLRenderCommandEncoder* owner = vis_owner(enc);
-    if (enc->rec && enc->rec->cmd != VK_NULL_HANDLE && owner->vis_pool) {
+    if (enc->rec && enc->rec->cmd != VK_NULL_HANDLE && owner->vis_pool && enc->vis_how == vis_mark::kQuery) {
         vkCmdEndQuery(enc->rec->cmd, owner->vis_pool->pool, enc->vis_active - 1);
     }
     enc->vis_active = 0;
+    enc->vis_how = vis_mark::kQuery;
 }
 
 // Diagnostics (2026-12-07, Palworld: a run had no "Occlusion queries" line at all; nothing said whether the game asked
@@ -987,21 +998,21 @@ void enc_set_visibility_result_mode(MlrMTLRenderCommandEncoder* enc, objc::SEL, 
         const bool shared_target = enc->parallel_child && enc->rec == enc->cmd_buf;
         if (owner->vis_pool && i < owner->vis_reset && !shared_target) q = owner->vis_base + i;
     }
+    const bool by_draws = q != kVisNoQuery && vis_mark::on() && vis_mark::slot_address(owner->vis_pool, q) != 0;
     if (q != kVisNoQuery) {
-        const VkQueryControlFlags fl =
-            mode == 2 /* Counting */ && g_vk->occlusion_precise_enabled() ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
-        vkCmdBeginQuery(enc->rec->cmd, owner->vis_pool->pool, q, fl);
         enc->vis_active = q + 1;
         enc->vis_active_off = offset;
         enc->vis_active_mode = static_cast<uint32_t>(mode);
         enc->vis_lacks_draw = false;
+        enc->vis_how = by_draws ? vis_mark::kUndecided : vis_mark::kQuery;
+        if (!by_draws) vis_mark::begin_query_locked(enc);
         vis_stats::begun.fetch_add(1, std::memory_order_relaxed);
     } else {
         vis_stats::no_query.fetch_add(1, std::memory_order_relaxed);
     }
     std::lock_guard lock(g_vis_mtx);
     if (!owner->vis_slots) owner->vis_slots = new std::vector<VisQuery>();
-    owner->vis_slots->push_back({offset, static_cast<uint32_t>(mode), q});
+    owner->vis_slots->push_back({offset, static_cast<uint32_t>(mode), q, by_draws});
 }
 
 std::atomic<uint64_t> g_vis_stat_passes{0}, g_vis_stat_copied{0}, g_vis_stat_visible{0};
@@ -1028,6 +1039,8 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            // What the pass's draws marked is copied like the queries' results.
+            if (p && p->marks.buffer != VK_NULL_HANDLE) mb.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb,
                                  0, nullptr, 0, nullptr);
         }
@@ -1062,16 +1075,17 @@ void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
         // Runs of consecutive queries into consecutive slots (UE4 hands out slots in order) take one copy each.
         std::sort(single.begin(), single.end(), [](const VisQuery& x, const VisQuery& y) { return x.query < y.query; });
         for (size_t i = 0; i < single.size();) {
-            size_t j = i + 1;
-            while (j < single.size() && single[j].query == single[j - 1].query + 1 &&
-                   single[j].offset == single[j - 1].offset + 8) {
-                ++j;
+            const size_t n = vis_run(single, i);
+            if (single[i].marked) {
+                const VkBufferCopy bc{VkDeviceSize{8} * single[i].query, single[i].offset, VkDeviceSize{8} * n};
+                vkCmdCopyBuffer(cmd, p->marks.buffer, b->vk_buf.buffer, 1, &bc);
+            } else {
+                vkCmdCopyQueryPoolResults(cmd, p->pool, single[i].query, static_cast<uint32_t>(n), b->vk_buf.buffer,
+                                          single[i].offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
             }
-            vkCmdCopyQueryPoolResults(cmd, p->pool, single[i].query, static_cast<uint32_t>(j - i), b->vk_buf.buffer,
-                                      single[i].offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            copied += static_cast<uint32_t>(j - i);
+            copied += static_cast<uint32_t>(n);
             ++copies;
-            i = j;
+            i += n;
         }
         if (copied || visible) {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1142,6 +1156,8 @@ void vis_check_on_complete(MlrMTLCommandBuffer* cb, bool read) {
 // One line per perf window (10 s): what happened to the game's occlusion queries. Printed also when there were none,
 // so a log says "the game asked for no occlusion query" in words.
 void vis_stats_line(double secs) {
+    vis_mark::stats_line(secs);
+    draw_merge::stats_line(secs);
     using namespace vis_stats;
     static uint64_t p_calls = 0, p_bool = 0, p_count = 0, p_dis = 0, p_nobuf = 0, p_out = 0, p_begun = 0, p_noq = 0,
                     p_lacking = 0, p_copied = 0, p_visible = 0, p_zero = 0, p_nonzero = 0, p_unmapped = 0, p_frames = 0;

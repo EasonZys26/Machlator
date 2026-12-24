@@ -382,7 +382,7 @@ bool ensure_bindless_infra() {
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_ALL;
     pcr.offset = 0;
-    pcr.size = sizeof(PushConstantsData);
+    pcr.size = shared_push_range();
     {
         VkPhysicalDeviceProperties pdp{};
         vkGetPhysicalDeviceProperties(g_vk->physical_device(), &pdp);

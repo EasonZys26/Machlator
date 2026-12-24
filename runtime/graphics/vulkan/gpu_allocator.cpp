@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -38,6 +39,40 @@ constexpr int64_t kTickNs = 500'000'000LL;          // the reserve thread looks 
 constexpr VkDeviceSize kKeptCap = 96ULL << 20;
 constexpr VkDeviceSize kKeptMost = 256ULL << 20;  // the cap grows up to here for a game that needs it
 constexpr int64_t kKeptNs = 1'500'000'000LL;
+
+// MACHLATOR_KEEP_MEMORY=1 (Cronos: The New Dawn with Turnip on a 16 GiB phone; off for every other game): more is kept,
+// and for a minute. The game streams textures of 16-43 MiB in both directions at every zone line, and each of them stood
+// for 13-25 ms of vkAllocateMemory on a game thread; empty pool blocks went back seconds before the next zone wanted them.
+// Pools in use also hold more free space, so a burst that eats several blocks in one frame finds them ready.
+// All of it together is at most kMoreMost + kMoreImagesMost, and it goes back at once, with the usual limits in force
+// again, when the phone has less than kKeepLeastMib to give (MemAvailable) or asks for memory (trim).
+constexpr VkDeviceSize kMoreCap = 128ULL << 20, kMoreMost = 384ULL << 20;
+constexpr VkDeviceSize kMoreImagesCap = 192ULL << 20, kMoreImagesMost = 448ULL << 20, kMoreImagePiece = 48ULL << 20;
+constexpr int64_t kMoreNs = 60'000'000'000LL;
+constexpr VkDeviceSize kMoreLowWater[2] = {20ULL << 20, 40ULL << 20};  // kLinear, kOptimal
+constexpr long kKeepLeastMib = 1536, kKeepAgainMib = 2560;
+constexpr int64_t kMemoryLookNs = 1'000'000'000LL;
+
+bool keep_more_wanted() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_KEEP_MEMORY");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+// MemAvailable in MiB, -1 = not known.
+long memory_available_mib() {
+    std::FILE* f = std::fopen("/proc/meminfo", "re");
+    if (!f) return -1;
+    char line[128];
+    long kib = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "MemAvailable: %ld", &kib) == 1) break;
+    }
+    std::fclose(f);
+    return kib < 0 ? -1 : kib >> 10;
+}
 
 // TLSF classes: below 4 KiB one class per 256 B granule (first level 0), above that 16 classes per power of two.
 constexpr unsigned kSlLog = 4;
@@ -298,7 +333,9 @@ void GpuAllocator::shutdown() {
     std::vector<KeptMemory::Piece> gone;
     {
         std::lock_guard lk(kept_mtx_);
+        keep_more_.store(false, std::memory_order_relaxed);
         kept_.clear(gone);
+        kept_images_.clear(gone);
     }
     for (const KeptMemory::Piece& p : gone) {
         ctx_.free_device_memory(reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer);
@@ -353,7 +390,13 @@ std::unique_ptr<GpuAllocator::Block> GpuAllocator::make_block(Pool& p) {
     auto b = std::make_unique<Block>();
     b->pool = &p;
     b->size = p.lim.block;
-    if (!ctx_.allocate_pool_block(b->size, p.type, b->mem)) return nullptr;
+    // A block that was emptied a moment ago (nothing here takes new memory for zero: see the header).
+    VkDeviceSize kept_bytes = 0;
+    if (keep_more_.load(std::memory_order_relaxed) && reuse_buffer_memory(p.type, b->size, b->size, b->mem, kept_bytes)) {
+        ctx_.note_pool_block(b->size, true);
+    } else if (!ctx_.allocate_pool_block(b->size, p.type, b->mem)) {
+        return nullptr;
+    }
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = b->size;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -435,12 +478,21 @@ void GpuAllocator::add_block_locked(Pool& p, std::unique_ptr<Block> b) MLR_NO_TH
     p.blocks.push_back(std::move(b));
 }
 
-void GpuAllocator::destroy_block(std::unique_ptr<Block> b) {
+void GpuAllocator::destroy_block(std::unique_ptr<Block> b, bool keep) {
     if (!b) return;
     VkDevice dev = ctx_.device();
     if (b->whole != VK_NULL_HANDLE) vkDestroyBuffer(dev, b->whole, nullptr);
     if (b->map) vkUnmapMemory(dev, b->mem);
+    if (keep && b->pool && keep_more_.load(std::memory_order_relaxed)) {
+        ctx_.note_pool_block(b->size, false);
+        release_buffer_memory(b->mem, b->size, b->pool->type, VkContext::kAllocPool);
+        return;
+    }
     ctx_.free_pool_block(b->mem, b->size, b->map != nullptr);
+}
+
+VkDeviceSize GpuAllocator::low_water(const Pool& p) const {
+    return keep_more_.load(std::memory_order_relaxed) ? kMoreLowWater[p.kind] : p.lim.low_water;
 }
 
 bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkMemoryRequirements& req,
@@ -469,7 +521,7 @@ bool GpuAllocator::allocate(Kind kind, uint32_t mem_type, bool mapped, const VkM
         out.offset = n->off;
         out.size = n->size;
         out.mapped = b->map ? static_cast<uint8_t*>(b->map) + n->off : nullptr;
-        wake = p.free_bytes < p.lim.low_water;
+        wake = p.free_bytes < low_water(p);
     };
     {
         std::lock_guard lk(p.mtx);
@@ -600,7 +652,7 @@ void GpuAllocator::release_buffer_memory(VkDeviceMemory mem, VkDeviceSize bytes,
         std::lock_guard lk(kept_mtx_);
         kept_.keep({reinterpret_cast<uint64_t>(mem), bytes, mem_type, now_ns()}, gone);
     }
-    free_kept(gone);
+    free_kept(gone, VkContext::kAllocBuffer);
 }
 
 bool GpuAllocator::reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
@@ -615,9 +667,69 @@ bool GpuAllocator::reuse_buffer_memory(uint32_t mem_type, VkDeviceSize need, VkD
     return true;
 }
 
-void GpuAllocator::free_kept(const std::vector<KeptMemory::Piece>& gone) {
+void GpuAllocator::release_image_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint32_t mem_type, uint8_t kind) {
+    if (mem == VK_NULL_HANDLE) return;
+    std::vector<KeptMemory::Piece> gone;
+    {
+        std::lock_guard lk(kept_mtx_);
+        const KeptMemory::Piece p{reinterpret_cast<uint64_t>(mem), bytes, mem_type, now_ns()};
+        if (keep_more_.load(std::memory_order_relaxed) && mem_type < kMaxTypes) {
+            kept_images_.keep(p, gone);
+        } else {
+            gone.push_back(p);
+        }
+    }
+    free_kept(gone, kind);
+}
+
+bool GpuAllocator::reuse_image_memory(uint32_t mem_type, VkDeviceSize need, VkDeviceSize most, VkDeviceMemory& mem,
+                                      VkDeviceSize& bytes) {
+    if (!keep_more_.load(std::memory_order_relaxed)) return false;
+    std::lock_guard lk(kept_mtx_);
+    KeptMemory::Piece p;
+    if (!kept_images_.take(mem_type, need, most, p)) return false;
+    mem = reinterpret_cast<VkDeviceMemory>(p.mem);
+    bytes = p.bytes;
+    ++w_reused_;
+    w_reused_bytes_ += p.bytes;
+    return true;
+}
+
+void GpuAllocator::free_kept(const std::vector<KeptMemory::Piece>& gone, uint8_t kind) {
     for (const KeptMemory::Piece& p : gone) {
-        queue_free(reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer);
+        queue_free(reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, kind);
+    }
+}
+
+// Is there memory to keep more of it (keep_more_)? What was kept goes with the answer "no".
+void GpuAllocator::look_at_memory() {
+    if (!keep_more_wanted()) return;
+    const int64_t now = now_ns();
+    if (memory_looked_ns_ != 0 && now - memory_looked_ns_ < kMemoryLookNs) return;
+    memory_looked_ns_ = now;
+    const long left = memory_available_mib();
+    const bool was = keep_more_.load(std::memory_order_relaxed);
+    const bool more = left >= (was ? kKeepLeastMib : kKeepAgainMib);
+    if (more == was) return;
+    std::vector<KeptMemory::Piece> gone, gone_images;
+    {
+        std::lock_guard lk(kept_mtx_);
+        if (more) {
+            kept_.set_cap(kMoreCap, kMoreMost);
+            kept_images_.set_cap(kMoreImagesCap, kMoreImagesMost, kMoreImagePiece);
+        } else {
+            kept_.clear(gone);
+            kept_images_.clear(gone_images);
+            kept_.set_cap(kKeptCap, kKeptMost);
+        }
+        keep_more_.store(more, std::memory_order_relaxed);
+    }
+    free_kept(gone, VkContext::kAllocBuffer);
+    free_kept(gone_images, VkContext::kAllocImage);
+    static uint32_t s_n = 0;  // this thread alone
+    if (++s_n <= 8 || (s_n & (s_n - 1)) == 0) {
+        MLR_LOGI(kTag, "GPU allocator: memory of released textures and empty blocks is %s (MACHLATOR_KEEP_MEMORY=1; "
+                 "MemAvailable %ld MiB, #%u)", more ? "kept for a minute" : "no longer kept", left, s_n);
     }
 }
 
@@ -663,20 +775,26 @@ void GpuAllocator::reserve_main() {
             trim_all = trim_requested_;
             trim_requested_ = false;
         }
+        look_at_memory();
         {
-            std::vector<KeptMemory::Piece> gone;
+            std::vector<KeptMemory::Piece> gone, gone_images;
             {
                 std::lock_guard lk(kept_mtx_);
                 if (trim_all) {
                     kept_.clear(gone);
+                    kept_images_.clear(gone_images);
                 } else {
-                    kept_.expire(now_ns() - kKeptNs, gone);
+                    kept_.expire(now_ns() - (keep_more_.load(std::memory_order_relaxed) ? kMoreNs : kKeptNs), gone);
+                    kept_images_.expire(now_ns() - kMoreNs, gone_images);
                 }
             }
-            if (!gone.empty()) {
+            if (!gone.empty() || !gone_images.empty()) {
                 std::lock_guard lk(free_mtx_);  // this thread frees them right below: no wake-up
                 for (const KeptMemory::Piece& p : gone) {
                     queued_.push_back({reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocBuffer});
+                }
+                for (const KeptMemory::Piece& p : gone_images) {
+                    queued_.push_back({reinterpret_cast<VkDeviceMemory>(p.mem), p.bytes, VkContext::kAllocImage});
                 }
             }
         }
@@ -698,13 +816,13 @@ void GpuAllocator::tick(bool trim_all) {
                 {
                     std::lock_guard lk(p.mtx);
                     const bool active = p.last_alloc_ns != 0 && now - p.last_alloc_ns < kActiveNs;
-                    grow = !trim_all && active && !p.disabled && p.free_bytes < p.lim.low_water;
+                    grow = !trim_all && active && !p.disabled && p.free_bytes < low_water(p);
                 }
                 if (grow) {
                     std::lock_guard g(p.grow_mtx);
                     {
                         std::lock_guard lk(p.mtx);  // a game thread may have grown it meanwhile
-                        grow = !p.disabled && p.free_bytes < p.lim.low_water;
+                        grow = !p.disabled && p.free_bytes < low_water(p);
                     }
                     std::unique_ptr<Block> b = grow ? make_block(p) : nullptr;
                     std::lock_guard lk(p.mtx);
@@ -722,7 +840,7 @@ void GpuAllocator::tick(bool trim_all) {
                         if (!trim_all) {
                             if (now - b->empty_since_ns < kIdleBlockNs) continue;
                             // A pool in use keeps its low-water mark of free space.
-                            if (active && p.free_bytes - (b->size - b->fence_bytes) < p.lim.low_water) continue;
+                            if (active && p.free_bytes - (b->size - b->fence_bytes) < low_water(p)) continue;
                         }
                         for (Node* n = b->first; n;) {
                             Node* next = n->next_phys;
@@ -738,7 +856,7 @@ void GpuAllocator::tick(bool trim_all) {
                     }
                     if (!gone.empty()) std::erase(p.blocks, nullptr);  // keeps the order of the others
                 }
-                for (auto& b : gone) destroy_block(std::move(b));
+                for (auto& b : gone) destroy_block(std::move(b), /*keep=*/!trim_all);
             }
         }
     }
@@ -805,8 +923,8 @@ GpuAllocator::Stats GpuAllocator::take_window() {
     s.queued_free_ns = w_queued_free_ns_.exchange(0, std::memory_order_relaxed);
     {
         std::lock_guard lk(kept_mtx_);
-        s.kept = kept_.count();
-        s.kept_bytes = kept_.bytes();
+        s.kept = kept_.count() + kept_images_.count();
+        s.kept_bytes = kept_.bytes() + kept_images_.bytes();
         s.reused = w_reused_;
         s.reused_bytes = w_reused_bytes_;
         w_reused_ = w_reused_bytes_ = 0;

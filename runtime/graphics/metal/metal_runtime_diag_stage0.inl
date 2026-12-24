@@ -143,6 +143,7 @@ void note_cmdbuf_done(const MlrMTLCommandBuffer* cb, int64_t done_ns, bool ran_o
             pace_sum = game;
         }
     }
+    if (game > pace_sum) machlator::darwin::placement::note_gpu_starved(game - pace_sum);
     const uint64_t lock_at_call = cb->lock_wait_at_commit_ns;
     std::lock_guard lk(g_gap_mtx);
     GapStats& g = g_gap;

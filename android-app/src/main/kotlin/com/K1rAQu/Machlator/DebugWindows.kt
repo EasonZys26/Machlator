@@ -21,6 +21,12 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         RuntimeVars.windowsRewired(File(contents, "Resources/Data/Managed").list().orEmpty().toList())
     }
 
+    /** Cronos with Turnip: its profile (runtime/profiles/cronos) sets the switches made with [forCronos] by itself. */
+    private val cronosWithTurnip: Boolean get() = GameProfiles.isCronos(setup.game.bundleId) && setup.driver()?.isMesa == true
+
+    private fun forCronos(name: String, value: String, hint: String, itself: Boolean = cronosWithTurnip, why: Int = R.string.switch_on_with_turnip) =
+        if (itself) RuntimeSwitch(name, "0", str(why) + " " + hint, onByDefault = true) else RuntimeSwitch(name, value, hint)
+
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
         str(R.string.saves) to listOf(
             RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", str(R.string.on_by_default_the_game_s), onByDefault = true),
@@ -36,7 +42,8 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             },
             RuntimeSwitch("MACHLATOR_TURNIP_NO_OVERLAP", "1", str(R.string.a_test_for_games_that_lose)),
             RuntimeSwitch("MACHLATOR_TURNIP_ONE_WAVE", "1", str(R.string.the_stricter_form_of_the_test)),
-            RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "0", str(R.string.on_by_default_turnip_adreno_8xx), onByDefault = true),
+            if (cronosWithTurnip) RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "1", str(R.string.switch_helper_tex_off))
+            else RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "0", str(R.string.on_by_default_turnip_adreno_8xx), onByDefault = true),
             RuntimeSwitch("MACHLATOR_TURNIP_NO_SCALAR_ALU", "1", str(R.string.a_test_for_games_that_lose_2)),
             RuntimeSwitch("MACHLATOR_TURNIP_LOOP_UBO", "1", str(R.string.a_speed_test_for_turnip_len)),
             RuntimeSwitch("MACHLATOR_OCCLUSION_QUERIES", "0", str(R.string.on_by_default_the_graphics_chip), onByDefault = true),
@@ -44,9 +51,11 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_TEXBUF_CHECK", "1", str(R.string.turnip_shaders_check_the_range_of)),
             RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", str(R.string.the_game_s_compute_work_runs)),
             RuntimeSwitch("MACHLATOR_ROW_LOADS", "1", str(R.string.switch_row_loads)),
-            RuntimeSwitch("MACHLATOR_VOLUMES_DIRECT", "1", str(R.string.switch_volumes_direct)),
+            forCronos("MACHLATOR_VOLUMES_DIRECT", "1", str(R.string.switch_volumes_direct), why = R.string.switch_on_with_turnip_830),
             RuntimeSwitch("MACHLATOR_ZONE_BLOCKS", "0", str(R.string.switch_zone_blocks)),
             RuntimeSwitch("MACHLATOR_JOIN_PASSES", "1", str(R.string.switch_join_passes)),
+            forCronos("MACHLATOR_VIS_MARK", "1", str(R.string.switch_vis_mark)),
+            forCronos("MACHLATOR_DRAW_MERGE", "1", str(R.string.switch_draw_merge)),
             RuntimeSwitch("MACHLATOR_PASS_OVERLAP", "1", str(R.string.switch_pass_overlap)),
             RuntimeSwitch("MACHLATOR_COMPRESS_MIPS", "1", str(R.string.switch_compress_mips)),
             RuntimeSwitch("MACHLATOR_MALI_CONST_HOIST", "0", str(R.string.switch_mali_const_hoist)),
@@ -87,6 +96,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_MEMORY_TWICE", "0", str(R.string.switch_memory_twice), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MEM_RESERVE_MIB", "1024", str(R.string.switch_mem_reserve)),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", str(R.string.every_30_s_logs_how_much)),
+            forCronos("MACHLATOR_KEEP_MEMORY", "1", str(R.string.switch_keep_memory)),
+            // The profile asks for as much memory as here (cronos_profile.cpp).
+            forCronos("MACHLATOR_HEAP_RESERVE", "1", str(R.string.switch_heap_reserve), cronosWithTurnip && GameSetup.DEVICE_RAM_MB >= 14 * 1024),
             RuntimeSwitch(RuntimeVars.SPARSE_HEAPS, "1", str(R.string.experimental_the_game_s_placement_heaps)),
             RuntimeSwitch("MACHLATOR_SPARSE_KEEP", "1", str(R.string.only_with_machlator_sparse_heaps_memory)),
             RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", str(R.string.only_with_machlator_sparse_heaps_every)))
@@ -94,7 +106,8 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             .filter { it.name != RuntimeVars.SPARSE_HEAPS || !GameProfiles.hasMemoryProfile(setup.game.bundleId) },
         str(R.string.processor) to listOf(
             RuntimeSwitch("MACHLATOR_FSR4_NPU_LOG", "2", str(R.string.fsr_4_lite_on_the_npu)),
-            RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", str(R.string.a_game_thread_that_waits_for))),
+            RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", str(R.string.a_game_thread_that_waits_for)),
+            forCronos("MACHLATOR_CLOCK_STARVED", "1", str(R.string.switch_clock_starved))),
         str(R.string.gamepad) to listOf(
             RuntimeSwitch(RuntimeVars.PAD_XINPUT_ORDER, if (padAsOnWindows) "0" else "1",
                 str(if (padAsOnWindows) R.string.switch_pad_xinput_order_own else R.string.switch_pad_xinput_order), onByDefault = padAsOnWindows)),

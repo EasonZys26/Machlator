@@ -3096,8 +3096,16 @@ bool VkContext::allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDevi
 void VkContext::free_pool_block(VkDeviceMemory mem, VkDeviceSize size, bool /*mapped: unmapped by the caller*/) {
     if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
     free_memory(mem, size, kAllocPool);
-    mem_pool_blocks_.fetch_sub(std::min<uint64_t>(size, mem_pool_blocks_.load(std::memory_order_relaxed)),
-                               std::memory_order_relaxed);
+    note_pool_block(size, false);
+}
+
+void VkContext::note_pool_block(VkDeviceSize size, bool made) {
+    if (made) {
+        mem_pool_blocks_.fetch_add(size, std::memory_order_relaxed);
+    } else {
+        mem_pool_blocks_.fetch_sub(std::min<uint64_t>(size, mem_pool_blocks_.load(std::memory_order_relaxed)),
+                                   std::memory_order_relaxed);
+    }
 }
 
 void VkContext::free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind) {
@@ -3567,7 +3575,8 @@ bool VkContext::create_image(
     const MemoryPlacer* placer,
     bool force_3d,
     VkFormat extra_view_format,
-    uint32_t samples) {
+    uint32_t samples,
+    bool reuse_memory) {
     const bool is_3d = depth > 1 || force_3d;
     if (is_3d) depth = std::max(1u, depth);
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -3775,7 +3784,36 @@ bool VkContext::create_image(
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = mem_type;
-        if (alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+        // The memory of a released image of about this size, when there is one and a buffer can lie over it to zero it.
+        reuse_memory = reuse_memory && allocator_ && mem_type != UINT32_MAX && !requires_dedicated &&
+                       (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0;
+        out_img.memory = VK_NULL_HANDLE;
+        out_img.to_zero = VK_NULL_HANDLE;
+        out_img.memory_bytes = req.size;
+        out_img.mem_type = reuse_memory ? mem_type : UINT32_MAX;
+        if (reuse_memory && allocator_->reuse_image_memory(mem_type, req.size, req.size + req.size / 4, out_img.memory,
+                                                           out_img.memory_bytes)) {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = req.size;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VkMemoryRequirements breq{};
+            bool ok = vkCreateBuffer(device_, &bci, nullptr, &out_img.to_zero) == VK_SUCCESS;
+            if (ok) {
+                vkGetBufferMemoryRequirements(device_, out_img.to_zero, &breq);
+                ok = (breq.memoryTypeBits & (1u << mem_type)) != 0 && breq.size <= out_img.memory_bytes &&
+                     vkBindBufferMemory(device_, out_img.to_zero, out_img.memory, 0) == VK_SUCCESS;
+                if (!ok) vkDestroyBuffer(device_, out_img.to_zero, nullptr);
+            }
+            if (!ok) {
+                allocator_->queue_free(out_img.memory, out_img.memory_bytes, kAllocImage);
+                out_img.memory = VK_NULL_HANDLE;
+                out_img.memory_bytes = req.size;
+                out_img.to_zero = VK_NULL_HANDLE;
+                out_img.mem_type = UINT32_MAX;  // no use to the next one either
+            }
+        }
+        if (out_img.memory == VK_NULL_HANDLE && alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+            out_img.memory = VK_NULL_HANDLE;
             vkDestroyImage(device_, out_img.image, nullptr);
             out_img.image = VK_NULL_HANDLE;
             return false;
@@ -3783,7 +3821,9 @@ bool VkContext::create_image(
         if (const VkResult br = vkBindImageMemory(device_, out_img.image, out_img.memory, 0); br != VK_SUCCESS) {
             MLR_LOGE(kTag, "create_image: vkBindImageMemory failed (VkResult %d, %llu bytes)", static_cast<int>(br),
                      static_cast<unsigned long long>(req.size));
-            free_memory(out_img.memory, req.size, kAllocImage);
+            if (out_img.to_zero != VK_NULL_HANDLE) vkDestroyBuffer(device_, out_img.to_zero, nullptr);
+            out_img.to_zero = VK_NULL_HANDLE;
+            free_memory(out_img.memory, out_img.memory_bytes, kAllocImage);
             out_img.memory = VK_NULL_HANDLE;
             vkDestroyImage(device_, out_img.image, nullptr);
             out_img.image = VK_NULL_HANDLE;
@@ -4158,6 +4198,10 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
         vkDestroyImage(device_, img.image, nullptr);
         img.image = VK_NULL_HANDLE;
     }
+    if (img.to_zero != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device_, img.to_zero, nullptr);
+        img.to_zero = VK_NULL_HANDLE;
+    }
     if (img.suballoc != 0) {
         if (allocator_) allocator_->release(img.suballoc);
         if (img.alloc_bytes != 0) {
@@ -4168,13 +4212,15 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
         img.suballoc = 0;
     }
     if (img.memory != VK_NULL_HANDLE) {
-        const VkDeviceSize freed_bytes = img.alloc_bytes;
+        const VkDeviceSize freed_bytes = std::max(img.alloc_bytes, img.memory_bytes);
         if (img.alloc_bytes != 0) {
             mem_images_.fetch_sub(img.alloc_bytes, std::memory_order_relaxed);
             img.alloc_bytes = 0;
         }
         // On the allocator's thread when it runs: vkFreeMemory of a large image takes milliseconds.
-        if (allocator_) {
+        if (allocator_ && img.mem_type != UINT32_MAX) {
+            allocator_->release_image_memory(img.memory, freed_bytes, img.mem_type, kAllocImage);  // may stay for the next one
+        } else if (allocator_) {
             allocator_->queue_free(img.memory, freed_bytes, kAllocImage);
         } else {
             free_memory(img.memory, freed_bytes, kAllocImage);
