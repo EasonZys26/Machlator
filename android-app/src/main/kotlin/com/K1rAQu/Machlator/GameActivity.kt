@@ -1130,6 +1130,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             Process.killProcess(Process.myPid())
             return
         }
+        GameClosing.forgetClosed(this)
         front = this
         // This screen comes up on the picture the launcher already shows (the same LoadingView): no animation of its
         // coming up, whoever starts it, or that picture is seen appearing a second time over itself.

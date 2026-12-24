@@ -93,6 +93,36 @@ static void simple() {
     z.give(a);
 }
 
+// A block that became GPU memory keeps its pages: it is never handed out as zeroed, nor counted as given back.
+static uintptr_t g_gpu_lo = 0, g_gpu_hi = 0;
+static void gpu_memory() {
+    static LargeBlocks z;
+    CHECK(z.open(size_t{1} << 30));
+    machlator::core::g_memory_keep_hook.store(+[](const void* p, size_t n) {
+        const auto at = reinterpret_cast<uintptr_t>(p);
+        return at < g_gpu_hi && at + n > g_gpu_lo;
+    });
+    constexpr size_t kBig = size_t{4} << 20;  // above what is kept anyway
+    bool clean = false;
+    char* a = static_cast<char*>(z.take(kBig, &clean));
+    void* const wall = z.take(65536);
+    CHECK(a && clean && wall);
+    std::memset(a, 9, kBig);
+    g_gpu_lo = reinterpret_cast<uintptr_t>(a) + (2u << 20);
+    g_gpu_hi = g_gpu_lo + 65536;
+    z.give(a);
+    CHECK(a[2u << 20] == 9 && z.stats().kept_bytes >= kBig && z.trim() == 0);
+    CHECK(z.take(kBig, &clean) == a && !clean);
+    CHECK(z.resize(a, 1u << 20) && a[2u << 20] == 9);  // the end that a shrink leaves
+    char* const rest = static_cast<char*>(z.take(3u << 20, &clean));
+    CHECK(rest == a + (1u << 20) && !clean);
+    z.give(rest);
+    g_gpu_lo = g_gpu_hi = 0;  // the Metal buffer is gone: ordinary memory again
+    CHECK(z.trim() > 0 && z.stats().kept_bytes == 0);
+    CHECK(z.take(3u << 20, &clean) == rest && clean && rest[1u << 20] == 0);
+    machlator::core::g_memory_keep_hook.store(nullptr);
+}
+
 // What the game did: many blocks. malloc needs two or three mappings for each on a phone; here they need none.
 static void many() {
     static LargeBlocks z;
@@ -193,6 +223,7 @@ static void worker(unsigned seed, int rounds) {
 
 int main() {
     simple();
+    gpu_memory();
     many();
     memory_goes_back();
     CHECK(g_z.open(size_t{8} << 30));

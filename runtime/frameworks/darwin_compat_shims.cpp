@@ -5054,7 +5054,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     });
     reg(sys, "_malloc_get_zone_name", +[](DarwinMallocZone* z) -> const char* { return z ? z->zone_name : nullptr; });
     // malloc_zone_statistics(zone, stats): malloc_statistics_t {blocks_in_use (u32), size_in_use, max_size_in_use,
-    // size_allocated}. Every zone here is the process heap, so each answers for the heap (zone NULL = all zones).
+    // size_allocated}. Every zone here is the process heap, so each answers for the heap (zone NULL = all zones), with the
+    // large blocks of zones, which malloc does not know (freed_memory.hpp).
     reg(sys, "_malloc_zone_statistics", +[](DarwinMallocZone*, void* stats) {
         if (!stats) return;
         struct MallocStatistics {
@@ -5065,6 +5066,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         s.blocks_in_use = static_cast<uint32_t>(mi.ordblks + mi.hblks);
         s.size_in_use = static_cast<size_t>(mi.uordblks) + static_cast<size_t>(mi.hblkhd);
         s.size_allocated = static_cast<size_t>(mi.arena) + static_cast<size_t>(mi.hblkhd);
+        const darwin::ZoneBlocks large = darwin::zone_blocks_stats();
+        s.blocks_in_use += static_cast<uint32_t>(large.blocks);
+        s.size_in_use += static_cast<size_t>(large.bytes);
+        s.size_allocated += static_cast<size_t>(large.bytes);
         static std::atomic<size_t> s_max{0};
         size_t prev = s_max.load();
         while (s.size_in_use > prev && !s_max.compare_exchange_weak(prev, s.size_in_use)) {}

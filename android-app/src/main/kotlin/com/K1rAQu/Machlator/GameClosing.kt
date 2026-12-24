@@ -56,6 +56,11 @@ object GameClosing {
     fun closedByPlayer(ctx: Context, pid: Int): Boolean =
         runCatching { File(ctx.filesDir, CLOSED).readText().trim().toInt() }.getOrNull() == pid
 
+    /** Called as a game's process begins: a record of its own number is of an earlier process that had it. */
+    fun forgetClosed(ctx: Context) {
+        if (closedByPlayer(ctx, android.os.Process.myPid())) runCatching { File(ctx.filesDir, CLOSED).delete() }
+    }
+
     /** Over the launcher: a game's process is there and nothing says that it is ending. "Close it" ends it at once. */
     private fun askToClose(activity: Activity, ui: UiKit, text: Int, then: () -> Unit) {
         val box = ui.panel()

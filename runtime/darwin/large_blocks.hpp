@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../core/memory_fault_hook.hpp"
+
 // Large blocks of a program's own malloc zone (malloc_create_zone), cut from one stretch of address space.
 //
 // Android's allocator gives every block above 64 KiB a mapping of its own with an empty page on both sides: two or three
@@ -118,7 +120,7 @@ public:
         const size_t backed = usable(u->bytes);
         const bool keep = backed <= (size_t{1} << 20) && __atomic_load_n(&stats_.kept_bytes, __ATOMIC_RELAXED) + backed <= kKeep;
         // To the end of its last unit: behind the block may be bytes of one that lay there before.
-        const bool gone = !keep && ::madvise(p, static_cast<size_t>(run) << kUnitShift, MADV_DONTNEED) == 0;
+        const bool gone = !keep && clear(p, static_cast<size_t>(run) << kUnitShift);
         pthread_mutex_lock(&m_);
         if (table_[at].state != kUsed) {  // two threads freed it at once
             pthread_mutex_unlock(&m_);
@@ -140,7 +142,7 @@ public:
         const size_t before = usable(u->bytes), after = usable(n);
         // What a shrink leaves goes back while the block is still whole.
         const size_t whole = static_cast<size_t>(u->run) << kUnitShift;
-        const bool cleaned = after < before && ::madvise(static_cast<char*>(p) + after, whole - after, MADV_DONTNEED) == 0;
+        const bool cleaned = after < before && clear(static_cast<char*>(p) + after, whole - after);
         bool ok = true;
         pthread_mutex_lock(&m_);
         const uint32_t run = table_[at].run;
@@ -185,7 +187,7 @@ public:
         for (int b = 0; b < kBins && kept; ++b) {
             for (uint32_t i = bins_[b]; i != kNone; i = table_[i].next) {
                 Unit& u = table_[i];
-                if (!u.kept || ::madvise(pointer(i), static_cast<size_t>(u.run) << kUnitShift, MADV_DONTNEED) != 0) continue;
+                if (!u.kept || !clear(pointer(i), static_cast<size_t>(u.run) << kUnitShift)) continue;
                 count_kept(-static_cast<int64_t>(u.kept));
                 u.kept = 0;
             }
@@ -209,6 +211,10 @@ private:
         uint32_t kept;        // a free run: pages of freed blocks in it that are still backed (0: all of it reads as zero)
         State state;
     };
+
+    // The pages go back to the system and read as zero from here on. Not those that have become GPU memory (a Metal buffer over
+    // the program's own): they keep what is in them, and the kernel's driver might fill them in wrongly. The run stays dirty.
+    static bool clear(void* p, size_t n) { return !core::pages_must_stay(p, n) && ::madvise(p, n, MADV_DONTNEED) == 0; }
 
     static constexpr size_t kPageShift = 12;
     static uint32_t pages_of(uint32_t units) { return units << (kUnitShift - kPageShift); }
@@ -301,7 +307,7 @@ private:
         u.state = kInside;
     }
 
-    pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;  // a leaf: only the kernel is called while it is held
+    pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;  // only the kernel and core::pages_must_stay are called while it is held
     uintptr_t base_ = 0;
     size_t bytes_ = 0;
     uint32_t units_ = 0, end_ = 0;  // units behind end_ were never used, or are as good as new

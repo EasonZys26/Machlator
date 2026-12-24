@@ -30,10 +30,11 @@ public:
         uint64_t base = 0, size = 0;
     };
 
-    void add(uint64_t base, uint64_t size, Buffer* b) {
-        if (size == 0 || !b) return;
+    // True: it reaches past a buffer an earlier find() may have named, so what callers keep of that one ends too early.
+    bool add(uint64_t base, uint64_t size, Buffer* b) {
+        if (size == 0 || !b) return false;
         all_.insert_or_assign({base, b}, size);
-        raise(base, size, b);
+        return raise(base, size, b);
     }
 
     // The buffer's release has begun. True: an earlier find() may have named it, so what callers keep of it is void.
@@ -70,17 +71,23 @@ private:
         uint64_t size;
         Buffer* buffer;
     };
-    void raise(uint64_t base, uint64_t size, Buffer* b) {
+    bool raise(uint64_t base, uint64_t size, Buffer* b) {
         const uint64_t end = base + size;
+        bool over = false;
         auto after = top_.upper_bound(base);
         if (after != top_.begin()) {
             const auto before = std::prev(after);
-            if (before->first + before->second.size >= end) return;  // it lies in that one
+            if (before->first + before->second.size >= end) return false;  // it lies in that one
+            over = before->first + before->second.size > base;
             if (before->first == base) after = top_.erase(before);
         }
-        while (after != top_.end() && after->first + after->second.size <= end) after = top_.erase(after);
+        while (after != top_.end() && after->first + after->second.size <= end) {
+            after = top_.erase(after);
+            over = true;
+        }
         top_.emplace_hint(after, base, Top{size, b});
         named_.insert(b);
+        return over;
     }
 
     std::map<std::pair<uint64_t, Buffer*>, uint64_t> all_;  // every live buffer: start and itself -> size

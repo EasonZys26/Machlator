@@ -844,7 +844,7 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
         }
     }
     std::lock_guard lock(g_buf_range_mtx);
-    g_buf_cover.add(base, size, obj);
+    if (g_buf_cover.add(base, size, obj)) g_buf_cover_gen.fetch_add(1, std::memory_order_acq_rel);
     // A buffer placed at offset 0 of a placement heap starts where the buffer over the whole heap does: the larger one
     // keeps the entry (lookups by address then name the whole-heap buffer for both).
     if (auto it = g_buf_ranges.find(base); it != g_buf_ranges.end() && it->second.size > size) return;
