@@ -86,6 +86,9 @@ struct AirValue {
     // u32 mask of the root's dynamic word offsets: ~0 when the root is a real address, kDynNullWordMask when it was
     // redirected into the null buffer (keeps root + offset inside its zero region). 0 = unknown (no dynamic path).
     uint32_t guard_mask = 0;
+    // != 0: a bool; where it is false the pointer is out of its buffer's range, points at the buffer's word 0 instead, and what is
+    // read through it counts as 0 (air_field_checks.hpp, FieldCheck::reads). Only loads use such a pointer.
+    uint32_t zero_unless = 0;
     bool is_physical_ptr = false;
     uint32_t local_alloca_elem_air_type = UINT32_MAX;  // an alloca's element type; UINT32_MAX for other values
     uint32_t ce_rec_code = 0;            // Non-zero for CONSTANTS_BLOCK_ID ConstantExprs (CE_BINOP/CE_CAST/CE_GEP)

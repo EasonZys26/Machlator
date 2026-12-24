@@ -3,10 +3,12 @@
 on Mesa's software driver inside WSL (mesh_exec.cpp, 64 x 64 pixels offscreen) and compared with the picture worked out here.
 
 What is covered: outputs for a vertex and for a primitive, the latter read by the fragment function (which lists them in
-another order); counts from one thread, too large, and set after the outputs; payloads with bytes and arrays; the object
+another order); counts from one thread, too large, set after the outputs, and worked out ahead of them; payloads with bytes and arrays; the object
 function's threadgroup memory; a function linked to the mesh function, also one with a function, a constant table and a
 function constant of its own; a local struct filled and read by byte offsets; drawMeshThreads with a cut grid; lines and points;
-SIMD-group functions (their results only where the driver runs waves of 32 or more); the number of threadgroups from a buffer.
+SIMD-group functions (their results only where the driver runs waves of 32 or more); the number of threadgroups from a buffer;
+threadgroups larger than the driver takes, whose work fewer threads do in passes (metal_runtime_mesh_passes.hpp): every case
+is drawn once more with half its threads where its form allows it, and the ones made for it with several numbers of threads.
 
 Needs g++, libvulkan-dev and mesa-vulkan-drivers in WSL; without them the functions are only translated and validated.
 
@@ -42,12 +44,16 @@ declare void @air.set_primitive_data_mesh.i32(ptr addrspace(7), i32, i32, i32)
 declare void @air.set_primitive_count_mesh(ptr addrspace(7), i32)
 declare void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3), <3 x i32>)
 declare void @air.wg.barrier(i32, i32)
+declare i32 @air.min.u.i32(i32, i32)
 declare i32 @air.simd_or.u.i32(i32)
 declare i32 @air.simd_sum.u.i32(i32)
+declare i32 @air.simd_min.u.i32(i32)
+declare i32 @air.simd_max.u.i32(i32)
 declare i32 @air.simd_prefix_exclusive_sum.u.i32(i32)
 declare i32 @air.simd_broadcast_first.u.i32(i32)
 declare i32 @air.simd_shuffle.u.i32(i32, i16)
 declare i64 @air.simd_ballot.i64(i1)
+declare i32 @air.simd_ballot.i32(i1)
 '''
 
 
@@ -207,9 +213,13 @@ def quad(cells, second=True, colour=None):
 
 
 class Case:
-    def __init__(self, name, mesh, want, obj=None, fragment=FRAGMENT, args=(), mem=b"", want_mem=None, linked=None, threads=False):
+    def __init__(self, name, mesh, want, obj=None, fragment=FRAGMENT, args=(), mem=b"", want_mem=None, linked=None, threads=False,
+                 most=(), not_in_passes="", no_waiting=False):
         self.name, self.mesh, self.want, self.obj, self.fragment, self.args = name, mesh, want, obj, fragment, list(args)
         self.mem, self.want_mem, self.linked, self.threads = mem, want_mem, linked, threads
+        self.most = most  # threads a threadgroup is cut down to; the function must take each of them
+        self.not_in_passes = not_in_passes  # why it must not be
+        self.no_waiting = no_waiting  # its translation has neither a barrier nor threadgroup memory
 
 
 def cases():
@@ -231,6 +241,175 @@ counted:
   ret void'''
     out.append(Case("counted at the end", mesh_module(late, [T, TG], FIELDS, PRIMS, 4, 2, "triangle"), quad(range(3), second=False),
                     args=["msize=4,1,1", "groups=3,1,1"]))
+    # One thread for each vertex and the triangle that begins there (an empty one for every other vertex), and the count from
+    # thread 0 at the very end: the form Metal Shader Converter gives a domain shader. 8 x 4 threads, 8 quads a threadgroup.
+    # Which quad comes from the thread's two positions, which corner from its index.
+    strip = r'''
+  %lx = extractelement <3 x i32> %p2, i64 0
+  %ly = extractelement <3 x i32> %p2, i64 1
+  %gx = extractelement <3 x i32> %p3, i64 0
+  %gy = extractelement <3 x i32> %p3, i64 1
+  %sx = extractelement <3 x i32> %p4, i64 0
+  %row = mul i32 %ly, %sx
+  %i = add i32 %row, %lx
+  %off = sub i32 %gx, %lx
+  %group = udiv i32 %off, %sx
+  %wrong = sub i32 %gy, %ly
+  %low = and i32 %p0, 3
+  %low6 = zext i32 %low to i64
+  %cp = getelementptr inbounds [4 x i32], ptr addrspace(2) @corner, i64 0, i64 %low6
+  %t = load i32, ptr addrspace(2) %cp, align 4
+  %q4 = lshr i32 %i, 2
+  %g8 = shl i32 %group, 3
+  %near = add i32 %g8, %q4
+  %cell = add i32 %near, %wrong
+''' + QUAD_VERTEX + r'''
+  call void @air.set_position_mesh(ptr addrspace(7) %m, i32 %p0, <4 x float> %v1)
+  call void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7) %m, i32 0, i32 %p0, <4 x float> %c1)
+  %begins = icmp ult i32 %t, 2
+  %a0 = trunc i32 %p0 to i8
+  %a1 = add i8 %a0, 1
+  %a2 = add i8 %a0, 2
+  %b0 = select i1 %begins, i8 %a0, i8 0
+  %b1 = select i1 %begins, i8 %a1, i8 0
+  %b2 = select i1 %begins, i8 %a2, i8 0
+  %i0 = mul i32 %p0, 3
+  %i1 = add i32 %i0, 1
+  %i2 = add i32 %i0, 2
+  call void @air.set_index_mesh(ptr addrspace(7) %m, i32 %i0, i8 %b0)
+  call void @air.set_index_mesh(ptr addrspace(7) %m, i32 %i1, i8 %b1)
+  call void @air.set_index_mesh(ptr addrspace(7) %m, i32 %i2, i8 %b2)
+  %q = insertelement <4 x float> zeroinitializer, float %fcell, i64 2
+  call void @air.set_primitive_data_mesh.v4f32(ptr addrspace(7) %m, i32 0, i32 %p0, <4 x float> %q)
+  %number = add i32 %t, 10
+  call void @air.set_primitive_data_mesh.i32(ptr addrspace(7) %m, i32 1, i32 %p0, i32 %number)
+  %z = icmp eq i32 %p0, 0
+  br i1 %z, label %count, label %end
+count:
+  call void @air.set_primitive_count_mesh(ptr addrspace(7) %m, i32 32)
+  br label %end
+end:
+  ret void'''
+    where = [T, TG] + [("<3 x i32>", value(v, "uint3")) for v in
+                       ("thread_position_in_threadgroup", "thread_position_in_grid", "threads_per_threadgroup")]
+    corner = "@corner = internal unnamed_addr addrspace(2) constant [4 x i32] [i32 0, i32 1, i32 2, i32 3], align 4\n"  # a table
+    out.append(Case("a thread for each vertex", mesh_module(strip, where, FIELDS, PRIMS, 32, 32, "triangle", defs=corner), quad(range(16)),
+                    args=["msize=8,4,1", "groups=2,1,1"], most=(16, 31, 12, 4)))
+    # The same, and each thread has two materials that the threads of a SIMD-group go through together, the least first: who has
+    # the least takes its turn, in which all must have the same. A thread that is not at work itself would draw nothing.
+    turns = r'''
+  br label %begin
+begin:
+  %c7 = mul i32 %cell, 7
+  %ma = urem i32 %c7, 5
+  %mb = urem i32 %cell, 3
+  %bit = shl i32 1, %p5
+  %bal = call i32 @air.simd_ballot.i32(i1 true)
+  %here = and i32 %bit, %bal
+  %in = icmp ne i32 %here, 0
+  br i1 %in, label %turn, label %over
+turn:
+  %a = phi i32 [ %ma, %begin ], [ %now_a, %next ]
+  %b = phi i32 [ %mb, %begin ], [ %now_b, %next ]
+  %sum = phi i32 [ 0, %begin ], [ %sum2, %next ]
+  %less = icmp ult i32 %a, %b
+  %least = select i1 %less, i32 %a, i32 %b
+  %all = call i32 @air.simd_min.u.i32(i32 %least)
+  %mine = icmp eq i32 %least, %all
+  br i1 %mine, label %do, label %next
+do:
+  %high = call i32 @air.simd_max.u.i32(i32 %least)
+  %same = icmp eq i32 %high, %all
+  %mark = shl i32 1, %least
+  %add = select i1 %same, i32 %mark, i32 1000
+  %sum_do = add i32 %sum, %add
+  %isa = icmp eq i32 %a, %least
+  %left_a = select i1 %isa, i32 -1, i32 %a
+  %isb = icmp eq i32 %b, %least
+  %left_b = select i1 %isb, i32 -1, i32 %b
+  br label %next
+next:
+  %now_a = phi i32 [ %a, %turn ], [ %left_a, %do ]
+  %now_b = phi i32 [ %b, %turn ], [ %left_b, %do ]
+  %sum2 = phi i32 [ %sum, %turn ], [ %sum_do, %do ]
+  %left = and i32 %now_a, %now_b
+  %done = icmp eq i32 %left, -1
+  br i1 %done, label %over, label %turn
+over:
+  %total = phi i32 [ 77, %begin ], [ %sum2, %next ]
+  %ea = shl i32 1, %ma
+  %eb = shl i32 1, %mb
+  %both = or i32 %ea, %eb
+  %err = sub i32 %total, %both
+  %plus = add i32 %err, 1
+'''
+    by_material = strip.replace(QUAD_VERTEX, turns + QUAD_VERTEX.replace("%cell1 = add i32 %cell, 1", "%cell1 = add i32 %cell, %plus"))
+    assert by_material.count("%plus") == 2
+    out.append(Case("a thread for each vertex, by material",
+                    mesh_module(by_material, where + [("i32", value("thread_index_in_simdgroup"))], FIELDS, PRIMS, 32, 32, "triangle", defs=corner),
+                    quad(range(16)), args=["msize=8,4,1", "groups=2,1,1"], most=(16, 31, 12, 4)))
+    # The number of vertices in a buffer, and only the threads below it at work: a vertex for each, and the triangle that ends
+    # there. Thread 0 says at the end how many there are in its threadgroup, which is known from the start: the second
+    # threadgroup announces 12 vertices and triangles, not the limits.
+    left = r'''
+  %all = load i32, ptr addrspace(2) %p2, align 4
+  %sp = getelementptr inbounds i32, ptr addrspace(2) %p2, i64 1
+  %stride = load i32, ptr addrspace(2) %sp, align 4
+  %base = mul i32 %p1, %stride
+  %i = add i32 %base, %p0
+  %work = icmp ugt i32 %all, %i
+  br i1 %work, label %draw, label %drawn
+draw:
+  %t = and i32 %i, 3
+  %cell = lshr i32 %i, 2
+''' + QUAD_VERTEX + r'''
+  call void @air.set_position_mesh(ptr addrspace(7) %m, i32 %p0, <4 x float> %v1)
+  call void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7) %m, i32 0, i32 %p0, <4 x float> %c1)
+  %ends = icmp ugt i32 %t, 1
+  %a2 = trunc i32 %p0 to i8
+  %a0 = add i8 %a2, -2
+  %a1 = add i8 %a2, -1
+  %b0 = select i1 %ends, i8 %a0, i8 0
+  %b1 = select i1 %ends, i8 %a1, i8 0
+  %b2 = select i1 %ends, i8 %a2, i8 0
+  %i0 = mul i32 %p0, 3
+  %i1 = add i32 %i0, 1
+  %i2 = add i32 %i0, 2
+  call void @air.set_index_mesh(ptr addrspace(7) %m, i32 %i0, i8 %b0)
+  call void @air.set_index_mesh(ptr addrspace(7) %m, i32 %i1, i8 %b1)
+  call void @air.set_index_mesh(ptr addrspace(7) %m, i32 %i2, i8 %b2)
+  %q = insertelement <4 x float> zeroinitializer, float %fcell, i64 2
+  call void @air.set_primitive_data_mesh.v4f32(ptr addrspace(7) %m, i32 0, i32 %p0, <4 x float> %q)
+  %number = add i32 %t, 8
+  call void @air.set_primitive_data_mesh.i32(ptr addrspace(7) %m, i32 1, i32 %p0, i32 %number)
+  br label %drawn
+drawn:
+  %z = icmp eq i32 %p0, 0
+  br i1 %z, label %count, label %end
+count:
+  %rest = sub i32 %all, %i
+  %n = call i32 @air.min.u.i32(i32 %rest, i32 32)
+  call void @air.set_primitive_count_mesh(ptr addrspace(7) %m, i32 %n)
+  br label %end
+end:
+  ret void'''
+    numbers = ("ptr addrspace(2)", buffer(0, space=2, access="read"))
+    for name, text, cells, quiet in (
+            ("counted ahead", left, 11, True),
+            # The indices from different places: gathered, but still announced ahead.
+            ("counted ahead, indices apart", left.replace("  %i2 = add i32 %i0, 2\n", "  %i2 = add i32 %i0, 2\n  br label %more\nmore:\n"), 11, True),
+            ("counted ahead, corners by another number", left.replace("%i0 = mul i32 %p0, 3", "%twin = add i32 %p0, 0\n  %i0 = mul i32 %twin, 3"), 11, False),
+            # A thread is at work by another number than the count's: all vertices are announced.
+            ("counted ahead, at work by another number", left.replace("%work = icmp ugt i32 %all, %i\n", "%j = add i32 %i, 0\n  %work = icmp ugt i32 %all, %j\n"), 11, False)):
+        out.append(Case(name, mesh_module(text, [T, TG, numbers], FIELDS, PRIMS, 32, 32, "triangle"), quad(range(cells)),
+                        args=["msize=32,1,1", "groups=2,1,1", "mbuf=0"], mem=struct.pack("<2I", 44, 32) + bytes(248), most=(16, 31, 12, 4),
+                        no_waiting=quiet))
+    # A thread that asks which SIMD-group it is in: in passes the answers would come round again, so it is left whole.
+    numbered = strip.replace("  %cell = add i32 %near, %wrong\n", "  %none = mul i32 %p5, 0\n  %near1 = add i32 %near, %none\n  %cell = add i32 %near1, %wrong\n")
+    assert numbered != strip
+    out.append(Case("a thread for each vertex, by SIMD-group",
+                    mesh_module(numbered, where + [("i32", value("simdgroup_index_in_threadgroup"))], FIELDS, PRIMS, 32, 32, "triangle", defs=corner),
+                    quad(range(16)), args=["msize=8,4,1", "groups=2,1,1"], not_in_passes="it asks which SIMD-group it is in"))
     # An early way out that draws nothing (odd threadgroups).
     early = GROUP_CELL + r'''
   %odd = and i32 %cell, 1
@@ -633,12 +812,21 @@ def main() -> int:
             files["object"] = out_dir / "0000_os_k_os_00.spv"
         (d / "mem.bin").write_bytes(c.mem)
         (d / "pixels.bin").unlink(missing_ok=True)
-        r = wsl(" ".join([icd, exe, *(f"'{k}={posix(v)}'" for k, v in files.items()), *c.args])) if exe else None
+        draw = lambda *more: wsl(" ".join([icd, exe, *(f"'{k}={posix(v)}'" for k, v in files.items()), *c.args, *more])) if exe else None
+        r = draw()
         for spv in [*out_dir.glob("*.spv"), *fitted.glob("*.spv")]:
             chk = subprocess.run([str(val), "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
             if chk.returncode:
                 print(f"{c.name}: invalid SPIR-V ({spv.parent.name}/{spv.name}): {(chk.stderr or chk.stdout).strip()}")
                 bad += 1
+        words = struct.unpack(f"<{(out_dir / '0000_ms_k_ms_00.spv').stat().st_size // 4}I", (out_dir / "0000_ms_k_ms_00.spv").read_bytes())
+        ops, i = set(), 5
+        while i < len(words):
+            ops.add((words[i] & 0xFFFF, words[i + 3] if words[i] & 0xFFFF == 59 else 0))
+            i += words[i] >> 16
+        if c.no_waiting and ((224, 0) in ops or (59, 4) in ops):
+            print(f"{c.name}: its threads wait for one another, or have threadgroup memory")
+            bad += 1
         if r is None or r.returncode == 3:
             print(f"{c.name}: translated and validated, not drawn: no software driver with mesh shaders")
             continue
@@ -647,7 +835,8 @@ def main() -> int:
             bad += 1
             continue
         ran += 1
-        got = struct.unpack(f"<{SIZE * SIZE * 4}f", (d / "pixels.bin").read_bytes())
+        picture = (d / "pixels.bin").read_bytes()
+        got = struct.unpack(f"<{SIZE * SIZE * 4}f", picture)
         wrong = []
         for at in range(SIZE * SIZE):
             want = c.want.get(at, (0, 0, 0, 0))
@@ -665,7 +854,23 @@ def main() -> int:
                 i = words[0] * 4
                 text += (f" {len(words)} words of the buffer are wrong, first {words[0]}: {struct.unpack_from('<I', have, i)[0]:#x}, "
                          f"not {struct.unpack_from('<I', c.want_mem, i)[0]:#x}")
-        print(f"{c.name}: {'WRONG ' + text if text else 'right'} | {r.stdout.strip().splitlines()[-1]}")
+        # The same with fewer threads, each doing the work of several: the picture must not change by a bit.
+        said = []
+        threads = eval(next(a for a in c.args if a.startswith("msize="))[6:].replace(",", "*"))
+        for most in c.most or [(threads + 1) // 2] * (threads > 1):
+            (d / "pixels.bin").unlink(missing_ok=True)
+            p = draw(f"most={most}")
+            if p.returncode == 5 and not c.most:
+                said.append(re.search("not in passes: .*", p.stdout)[0])
+                if c.not_in_passes not in said[-1]:
+                    text += f" {said[-1]}, and not: {c.not_in_passes}"
+                continue
+            chk = subprocess.run([str(val), "--target-env", "vulkan1.3", str(fitted / "mesh.spv")], capture_output=True, text=True)
+            if p.returncode or chk.returncode or (d / "pixels.bin").read_bytes() != picture:
+                text += f" with at most {most} threads: " + (p.stdout.splitlines()[0] if p.returncode == 5 else p.stderr or chk.stderr or "another picture").strip()
+            else:
+                said.append(re.search(r"\d+ passes of \d+ threads", p.stdout)[0])
+        print(f"{c.name}: {'WRONG ' + text if text else 'right'} | {'; '.join(said)}")
         bad += bool(text)
     print(f"mesh and object functions: {ran} drawn, " + (f"{bad} FAILED" if bad else "PASSED"))
     return 1 if bad else 0

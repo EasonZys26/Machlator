@@ -19,7 +19,7 @@
 #ifndef RESULT_WORDS
 #define RESULT_WORDS (13 * 4)
 #endif
-enum { kBytes = 1 << 20, kOut = 3, kResult = RESULT_WORDS, kTable = 0x80000, kNull = 0x90000, kGridAt = 576 };
+enum { kBytes = 1 << 21, /* behind kNull lies the whole null buffer, 1 MiB, with the place for writes that go nowhere */ kOut = 3, kResult = RESULT_WORDS, kTable = 0x80000, kNull = 0x90000, kGridAt = 576 };
 static const uint32_t kAt[8] = {0x1030, 0x5050, 0x9010, 0x20000, 0xD0F0, 0, 0, 0};
 
 int main(int argc, char** argv) {

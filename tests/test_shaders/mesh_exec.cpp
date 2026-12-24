@@ -11,6 +11,8 @@
 //     pixels=                     the picture
 //     fitted=                     folder for the modules as the driver got them (spirv-val)
 //     indirect=1                  the number of threadgroups from a buffer
+//     most=threads                as if the driver took no more in a mesh threadgroup (metal_runtime_mesh_passes.hpp); exit code 5:
+//                                 the function cannot be done in passes
 // Exit code 3: no software driver with VK_EXT_mesh_shader here.
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +26,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "graphics/metal/metal_runtime_mesh_passes.hpp"
 #include "graphics/metal/metal_runtime_mesh_stages.hpp"
 #include "graphics/metal/shader_facts.hpp"
 using namespace machlator::gfx::metal;
@@ -81,6 +84,18 @@ int main(int argc, char** argv) {
     std::printf("%u vertices, %u primitives, Locations 0x%x (moved %d, per primitive 0x%x), %u inputs marked, threadgroup parameters 0x%x\n",
                 out.max_vertices, out.max_primitives, out.mask, link.moved, out.per_primitive, marked,
                 object.empty() ? 0u : read_mesh_outputs(object).threadgroup_params);
+    uint32_t msize[3];
+    three("msize", msize);
+    if (const uint32_t most = static_cast<uint32_t>(std::atoi(arg("most", "0").c_str()))) {
+        const MeshPasses p = fold_mesh_threads(mesh, msize, most);
+        if (!p.passes) {
+            std::printf("not in passes: %s\n", p.why_not);
+            return 5;
+        }
+        std::printf("%u passes of %u threads\n", p.passes, p.threads);
+        msize[0] = p.threads;
+        msize[1] = msize[2] = 1;
+    }
     if (const std::string dir = arg("fitted"); !dir.empty()) {
         write_file(dir + "/mesh.spv", mesh.data(), mesh.size() * 4);
         write_file(dir + "/fragment.spv", fragment.data(), fragment.size() * 4);
@@ -205,7 +220,7 @@ int main(int argc, char** argv) {
 
     uint32_t size[2][4], groups[3], threads[3];
     three("osize", size[0]);
-    three("msize", size[1]);
+    std::memcpy(size[1], msize, sizeof(msize));
     three("groups", groups);
     three("grid", threads);
     size[0][3] = static_cast<uint32_t>(std::atoi(arg("tgmem", "4").c_str()));

@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "air_cfg_struct.hpp"
+#include "air_field_checks.hpp"
 #include "air_module.hpp"
 #include "metal_shaders.hpp"
 #include "varying_link.hpp"
@@ -91,6 +92,7 @@ inline void copy_guard(AirValue& d, const AirValue& s) {
     d.guarded_dyn_base = s.guarded_dyn_base;
     d.guarded_dyn_zeros = s.guarded_dyn_zeros;
     d.guard_mask = s.guard_mask;
+    d.zero_unless = s.zero_unless;
 }
 
 // Metal links vertex outputs to fragment inputs by their [[user(name)]] string, not by position: a fragment shader
@@ -830,6 +832,21 @@ private:
     std::vector<uint8_t> lane_load_val{};  // lane_load_wanted, built on first use
     bool lane_load_wanted(uint32_t vid);
     bool try_lane_load(const AirInst& inst, uint64_t align);
+    // One bounds check for all fields a shader reads of an element (air_field_checks.hpp).
+    std::unordered_map<uint32_t, FieldCheck> field_checks{};  // by the select's value, built on first use
+    bool field_checks_known = false;
+    struct FieldGroup {  // what the check gave, in the block being written (spv.blocks_begun())
+        uint32_t block = ~0u;
+        uint32_t of_root = 0, of_mask = 0;  // the guard of the buffer it was made for
+        uint32_t root = 0, mask = 0;        // the buffer, or the null buffer
+        uint32_t words = 0;                 // the first field's word number, 0 out of range
+        uint32_t in_range = 0;
+    };
+    std::unordered_map<uint32_t, FieldGroup> field_groups{};    // by FieldCheck::group
+    std::unordered_map<uint32_t, uint32_t> field_words{};  // select's value -> FieldGroup::words it was given
+    bool field_guard(const AirInst& inst);
+    bool field_gep(const AirInst& inst);
+    bool usable_here(uint32_t vid) const;
 
     // --- State set up by local_pointer_lowering() (or used from there on).
     uint32_t cur_bb{};
@@ -1157,6 +1174,7 @@ private:
     uint32_t mesh_max_verts{}, mesh_max_prims{}, mesh_corners{};  // corners of a primitive: 1, 2 or 3
     bool mesh_late_count{};  // the count is known only after the outputs are written
     bool mesh_count_wg{};    // the count / grid is kept in threadgroup memory
+    bool mesh_whole_primitives{};  // each primitive's indices come from one thread in one place: written at once, not gathered
     uint32_t mesh_count_var{}, mesh_payload_var{}, mesh_cull_var{}, mesh_index_t{}, mesh_index_out{}, mesh_index_wg{};
     uint32_t mesh_index_fn{}, mesh_index_fn_t{};
     std::unordered_map<uint32_t, ByteMemory> mesh_bytes{};  // by value (parameter, global or alloca)

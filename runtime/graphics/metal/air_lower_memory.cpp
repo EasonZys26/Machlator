@@ -1278,12 +1278,108 @@ bool AirLowering::has_guard_here(uint32_t vid) const {
            !(struct_spill && vid < spill_escapes.size() && spill_escapes[vid] && spill_def_bb[vid] != spill_cur_bb);
 }
 
+// An instruction's value may be used in the block being written although nothing there used it before (a structured CFG
+// moves blocks: spill_escapes knows only the uses the shader has).
+bool AirLowering::usable_here(uint32_t vid) const {
+    if (!struct_spill || vid >= spill_def_bb.size()) return true;
+    const uint32_t d = spill_def_bb[vid];
+    if (d == UINT32_MAX || d == 0 || d == spill_cur_bb || spill_escapes[vid]) return true;
+    for (uint32_t x = spill_cur_bb, steps = 0; x < struct_place_parent.size() && steps <= mod.num_bbs; ++steps) {
+        if (x == d) return true;
+        x = struct_place_parent[x];
+    }
+    return false;
+}
+
+// The guard of `select %in_range, ptr %p, ptr null` where the shader checks other fields of the same element too: one check for
+// all of them, whose results the selects of one block share. false = the select's own check it is.
+bool AirLowering::field_guard(const AirInst& inst) {
+    if (!field_checks_known) {
+        field_checks_known = true;
+        if (!(translator_ab() & kTranslatorAbOwnChecks)) field_checks = FieldChecks(mod).find();
+    }
+    const auto it = field_checks.find(inst.val_idx);
+    if (it == field_checks.end()) return false;
+    const FieldCheck& f = it->second;
+    if (f.buffer >= mod.values.size() || !has_guard_here(f.buffer) || !usable_here(f.base) || !usable_here(f.words)) return false;
+    const AirValue& p = mod.values[f.buffer];
+    if (p.guard_mask == 0 || p.guarded_root == 0 || p.guarded_dyn != 0) return false;
+    const uint32_t off = p.guarded_off;
+    if (uint64_t{off} + 4u * (f.span + 1) > kMaxGuardedOffsetDyn) return false;
+    FieldGroup& g = field_groups[f.group];
+    if (g.block != spv.blocks_begun() || g.of_root != p.guarded_root || g.of_mask != p.guard_mask) {
+        g.block = spv.blocks_begun();
+        g.of_root = p.guarded_root;
+        g.of_mask = p.guard_mask;
+        auto op = [&](uint32_t code, uint32_t t, uint32_t a, uint32_t b) {
+            const uint32_t r = spv.alloc_id();
+            spv.emit_op(code, {t, r, a, b});
+            return r;
+        };
+        auto u32_of = [&](uint32_t vid) {
+            const uint32_t id = get_val(vid);
+            return index_u32(id, mod.values[vid].spv_type != 0 ? mod.values[vid].spv_type : t_u32);
+        };
+        uint32_t at = u32_of(f.base);
+        if (f.first != 0) at = op(128 /* OpIAdd */, t_u32, at, spv.const_u32(f.base_bytes ? 4 * f.first : f.first));
+        uint32_t end = u32_of(f.words);
+        if (f.span != 0) {
+            const uint32_t most = spv.alloc_id();
+            spv.emit_op(12 /* OpExtInst */, {t_u32, most, glsl_ext, 41 /* UMax */, end, spv.const_u32(f.span)});
+            end = op(130 /* OpISub */, t_u32, most, spv.const_u32(f.span));
+        }
+        // Nothing of the null buffer is in range: then the number needs no mask of its own. The length is the same for a whole
+        // draw or dispatch as a rule, and so is this.
+        const uint32_t all = spv.const_u32(0xFFFFFFFFu);
+        if (p.guard_mask != all) {
+            const uint32_t real = op(170 /* OpIEqual */, t_bool, p.guard_mask, all);
+            const uint32_t e = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_u32, e, real, end, spv.const_u32(0)});
+            end = e;
+        }
+        // A number that comes in bytes is compared in bytes ((at >> 2) < end is at < 4 * end): the address wants bytes again, and
+        // what is divided behind the select is a mask at most.
+        if (f.base_bytes) end = op(196 /* OpShiftLeftLogical */, t_u32, end, spv.const_u32(2));
+        g.in_range = op(176 /* OpULessThan */, t_bool, at, end);
+        g.words = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {t_u32, g.words, g.in_range, at, spv.const_u32(0)});
+        if (f.base_bytes) g.words = op(194 /* OpShiftRightLogical */, t_u32, g.words, spv.const_u32(2));
+        g.root = p.guarded_root;
+        g.mask = p.guard_mask;
+        if (!f.reads) {
+            g.root = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_u64, g.root, g.in_range, p.guarded_root, null_bda});
+            g.mask = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_u32, g.mask, g.in_range, all, spv.const_u32(kDynNullWordMask)});
+        }
+    }
+    uint32_t addr = g.root;
+    if (off != 0) {
+        addr = spv.alloc_id();
+        spv.emit_op(128 /* OpIAdd */, {t_u64, addr, g.root, spv.const_u64(off)});
+    }
+    AirValue& d = mod.values[inst.val_idx];
+    d.is_physical_ptr = true;
+    d.guarded_spv_id = addr;
+    d.guarded_off = off;
+    d.guarded_root = g.root;
+    d.guarded_dyn = 0;
+    d.guarded_dyn_zeros = 0;
+    d.guarded_dyn_signed = false;
+    d.guarded_dyn_base = 0;
+    d.guard_mask = g.mask;
+    d.zero_unless = f.reads ? g.in_range : 0;
+    field_words[inst.val_idx] = g.words;
+    return true;
+}
+
 // `select %in_range, ptr %p, ptr null`, the bounds check of Metal's shader converter (and a select of two guarded
 // pointers): the result takes the guard of what was picked, nil being the null buffer with its mask. Before, the sum of
 // the unguarded select and its index was tested again at every access; a large index added to nil even passed that
 // test. Fills the result's guard (its value itself is the caller's); false = no guard, every use tests by itself.
 bool AirLowering::select_guard(const AirInst& inst, uint32_t cond) {
     if (inst.val_idx >= mod.values.size() || null_bda == 0 || spv.result_type_of(cond) != t_bool) return false;
+    if (field_guard(inst)) return true;
     struct Side {
         uint32_t root = 0, mask = 0, off = 0;
         bool nil = false;
@@ -1949,6 +2045,47 @@ void AirLowering::resolve_ce(uint32_t vid) {
     ce_state[vid] = 2;
 }
 
+// The address of a field whose check it shares with others (field_guard): the word number that was checked, off the pointer the
+// check gave. It is that number as the shader computes it whenever the check has passed; the null buffer has 0 everywhere.
+bool AirLowering::field_gep(const AirInst& inst) {
+    const uint32_t base = inst.args[0];
+    const auto words = field_words.find(base);
+    if (words == field_words.end() || inst.args.size() != 2 || air_type_byte_size(mod, inst.explicit_type) != 4) return false;
+    const FieldCheck& f = field_checks.at(base);
+    uint32_t idx = inst.args[1];
+    if (const AirInst* d = def_of(idx); d != nullptr && d->rec_code == 3 /* CAST */ && (d->op_kind == 1 || d->op_kind == 2) && !d->args.empty()) {
+        idx = d->args[0];  // zext, sext
+    }
+    if (idx != f.index) return false;
+    const uint32_t root = mod.values[base].guarded_root, mask = mod.values[base].guard_mask;
+    const uint32_t off = mod.values[base].guarded_off + 4 * f.field;
+    uint32_t at = spv.alloc_id();
+    spv.emit_op(196 /* OpShiftLeftLogical */, {t_u32, at, words->second, spv.const_u32(2)});
+    if (off != 0) {
+        const uint32_t sum = spv.alloc_id();
+        spv.emit_op(128 /* OpIAdd */, {t_u32, sum, at, spv.const_u32(off)});
+        at = sum;
+    }
+    const uint32_t at64 = zext_u64(at);
+    const uint32_t addr = spv.alloc_id();
+    spv.emit_op(128 /* OpIAdd */, {t_u64, addr, root, at64});
+    AirValue& d = mod.values[inst.val_idx];
+    d.spv_id = addr;
+    d.spv_type = t_u64;
+    d.is_physical_ptr = true;
+    d.guarded_spv_id = addr;
+    d.guarded_off = off;
+    d.guarded_root = root;
+    d.guarded_dyn = words->second;
+    d.guarded_dyn_zeros = 0;
+    d.guarded_dyn_signed = false;
+    d.guarded_dyn_vec4_reach = UINT32_MAX;
+    d.guarded_dyn_base = 0;
+    d.guard_mask = mask;
+    d.zero_unless = mod.values[base].zero_unless;
+    return true;
+}
+
 void AirLowering::lower_gep(const AirInst& inst) {
     if (inst.args.empty()) return;
     uint32_t base_vi = inst.args[0];
@@ -1967,6 +2104,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
             return true;
         };
         const bool base_has_guard = has_guarded_ptr(base_vi);
+        if (base_has_guard && field_gep(inst)) return;
         uint32_t addr = base_has_guard ? mod.values[base_vi].guarded_spv_id : get_val(base_vi);
         uint32_t cur_air_t = inst.explicit_type;
         int64_t const_delta = 0;
@@ -2641,7 +2779,8 @@ void AirLowering::lower_load(const AirInst& inst) {
         // it with constant words only.
         uint32_t root_id = 0;
         const bool ro = is_constant_ptr(pvi);  // read-only Block access (see ro_block_ptr_type)
-        if (ro && ptr_preguarded && align >= 4 && try_lane_load(inst, align)) return;
+        const uint32_t zero_unless = ptr_preguarded ? mod.values[pvi].zero_unless : 0;
+        if (ro && ptr_preguarded && align >= 4 && zero_unless == 0 && try_lane_load(inst, align)) return;
         if (ptr_preguarded && align >= 4) {  // emit_root_load reads whole words (Aligned 4)
             const AirValue& pv = mod.values[pvi];  // emit_root_load does not touch mod.values
             root_id = pv.guarded_dyn_signed
@@ -2659,6 +2798,11 @@ void AirLowering::lower_load(const AirInst& inst) {
             out_id = emit_phys_load(res_t, align, mod.values[pvi].guarded_spv_id, true, ro);
         } else {
             out_id = emit_phys_load(res_t, align, get_val(pvi), false, ro);
+        }
+        if (zero_unless != 0) {
+            const uint32_t v = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {res_t, v, zero_unless, out_id, spv.const_null(res_t)});
+            out_id = v;
         }
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Pointer &&
             !ptr_read_through(inst.val_idx)) {

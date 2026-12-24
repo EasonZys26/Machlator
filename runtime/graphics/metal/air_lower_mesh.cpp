@@ -7,10 +7,11 @@
 // The two APIs disagree about counts and indices, so a pass over the decoded module (mesh_plan) settles them first:
 //   - Metal's set_primitive_count may stand anywhere and is usually called by one thread; OpSetMeshOutputsEXT runs once, in
 //     every thread, before the first output is written. The pass looks for a block that all threads of the threadgroup go
-//     through together, after the count and before the outputs. Where there is none, the function announces its limits at the
-//     start and the primitives above the count are made empty at the end.
+//     through together, after the count and before the outputs. Where there is none, but the count is made of nothing the other
+//     threads have a part in, it is worked out at the start (CountAhead). Else the function announces its limits there and the
+//     primitives above the count are made empty at the end.
 //   - Metal sets indices one by one, from any thread; Vulkan takes a primitive's indices as a whole. They are gathered in
-//     threadgroup memory and written after the last of them.
+//     threadgroup memory and written after the last of them, or at once where one thread has all of a primitive's.
 //   - OpEmitMeshTasksEXT ends the task shader; the grid Metal's object function sets on the way is kept until then.
 //
 // The files and marked parts of the translator that concern mesh functions alone have a number of their own
@@ -20,6 +21,9 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "../../core/logger.hpp"
 
@@ -39,10 +43,11 @@ enum MeshRec : uint32_t {
     kNop = 1000,
     kCountInit,      // threadgroup copy of the count / grid = 0, then a barrier
     kCountStore,     // args[0] -> the threadgroup copy
-    kSetOutputs,     // OpSetMeshOutputsEXT: args[0] primitives; none: no primitives
+    kSetOutputs,     // OpSetMeshOutputsEXT: args[0] primitives; none: no primitives; args[1] vertices; none: the limit
     kSetOutputsWg,   // the same from the threadgroup copy, after a barrier
     kSetOutputsMax,  // the limits
     kPutIndices,     // a barrier, then the gathered indices go to the output
+    kPutPrimitive,   // primitive args[0] has the indices args[1 ..]
 };
 
 struct Cfg {
@@ -508,6 +513,154 @@ bool AirLowering::mesh_plan() {
         return true;
     };
     mesh_late_count = at == UINT32_MAX || (gather && !idxs.empty() && !find_q(false)) || !find_aside();
+
+    // A count set after the outputs, by the first thread, and made of what is known from the start: worked out there, as that
+    // thread would. Metal Shader Converter's domain functions count so (Direct3D's tessellation: the ground of Assassin's Creed
+    // Shadows): with the limits instead, every threadgroup had its 224 vertices and triangles made and thrown away again,
+    // however few there were to draw.
+    struct CountAhead {
+        uint32_t count = ~0u, verts = ~0u;   // values; verts ~0: not known, the limit
+        std::vector<uint32_t> insts;         // what they are made of, each after what it needs
+        std::vector<std::vector<uint32_t>> whole;  // the calls that set one primitive's indices, by corner: all of a function's, or none
+    } ahead;
+    const auto inst_of = [&](uint32_t v) -> const AirInst* { return v < def.size() && def[v] >= 0 ? &mod.insts[static_cast<size_t>(def[v])] : nullptr; };
+    const auto is_thread = [&](uint32_t v) {
+        if (v >= mod.values.size() || mod.values[v].kind != AirValue::Param) return false;
+        for (const AirParamMeta& pm : mod.param_meta) {
+            if (pm.arg_idx == mod.values[v].param_idx) return pm.semantic == "air.thread_index_in_threadgroup";
+        }
+        return false;
+    };
+    const auto find_count_ahead = [&]() -> bool {
+        if (counts.size() != 1) return false;
+        const uint32_t cb = mod.insts[counts[0]].bb_idx, x = count_arg(counts[0]);
+        uint32_t from = cb;
+        if (cb >= g.n || g.idom[cb] == UINT32_MAX || g.in_loop(cb)) return false;
+        if (uniform[cb]) {
+            if (!same(x, 0)) return false;  // set by all of them: which one's would count?
+        } else {
+            if (g.pred[cb].size() != 1) return false;
+            from = g.pred[cb][0];
+            if (from >= g.n || term[from] == UINT32_MAX || !uniform[from] || g.in_loop(from)) return false;
+            const AirInst& br = mod.insts[term[from]];
+            if (br.rec_code != 11 || br.args.size() < 3 || br.args[0] != cb || br.args[1] == cb || !first_true(br.args[2], 0)) return false;
+        }
+        bool always = from == 0;
+        for (uint32_t b = g.next_postdom(0); b < g.n && !always; b = g.next_postdom(b)) always = b == from;
+        if (!always) return false;
+        // Everything it is made of stands on the first thread's way here, so doing it earlier does nothing that was not done.
+        std::unordered_set<uint32_t> seen;
+        std::function<bool(uint32_t, int)> known = [&](uint32_t v, int depth) -> bool {
+            if (v >= mod.values.size() || depth > 64) return false;
+            const AirValue& val = mod.values[v];
+            if (val.kind == AirValue::Param) {
+                if (same(v, 0)) return true;
+                return first_zero(v, 0);  // the thread's number in the threadgroup: 0
+            }
+            if (def[v] < 0) return val.kind == AirValue::Const && val.ce_rec_code == 0;
+            const uint32_t i = static_cast<uint32_t>(def[v]);
+            if (seen.count(i)) return true;
+            const AirInst& in = mod.insts[i];
+            switch (in.rec_code) {
+                case 20 /* LOAD */:
+                    if (!same(v, 0)) return false;  // of memory no thread writes, at an address all have
+                    break;
+                case 2: case 3: case 5: case 6: case 7: case 8: case 26: case 28: case 29: case 43: case 56: break;
+                case 34 /* CALL */: {
+                    const std::string& n = mod.values[in.callee_val_idx].name;
+                    if (n.rfind("air.min.", 0) != 0 && n.rfind("air.max.", 0) != 0) return false;
+                    break;
+                }
+                default: return false;
+            }
+            for (uint32_t a : in.args) {
+                if (!known(a, depth + 1)) return false;
+            }
+            seen.insert(i);
+            ahead.insts.push_back(i);
+            return true;
+        };
+        if (!known(x, 0)) return false;
+        ahead.count = x;
+
+        // count = min(all - (group's first + 0), limit), and a thread is at work only if all > group's first + its number: it
+        // writes the vertex and the primitive of its number, which are below the count then.
+        uint32_t left = x;
+        if (const AirInst* m = inst_of(x); m != nullptr && m->rec_code == 34 && m->args.size() == 2 &&
+                                           mod.values[m->callee_val_idx].name == "air.min.u.i32") {
+            const auto limit = [&](uint32_t v) {
+                return mod.values[v].kind == AirValue::Const && mod.values[v].ce_rec_code == 0 && mod.values[v].u_val >= mesh_max_prims;
+            };
+            left = limit(m->args[1]) ? m->args[0] : limit(m->args[0]) ? m->args[1] : ~0u;
+        }
+        const AirInst* sub = inst_of(left);
+        if (sub == nullptr || sub->rec_code != 2 || sub->op_kind != 1 /* sub */ || sub->args.size() < 2) return true;
+        const uint32_t all = sub->args[0], mine = sub->args[1];
+        const AirInst* sum = inst_of(mine);
+        if (!same(all, 0) || sum == nullptr || sum->rec_code != 2 || sum->op_kind != 0 /* add */ || sum->args.size() < 2) return true;
+        const uint32_t t = is_thread(sum->args[1]) ? sum->args[1] : sum->args[0], group = t == sum->args[1] ? sum->args[0] : sum->args[1];
+        if (!is_thread(t) || !same(group, 0)) return true;
+        const auto at_work = [&](uint32_t b) {
+            for (; b != 0 && b < g.n && g.idom[b] != UINT32_MAX; b = g.idom[b]) {
+                if (g.pred[b].size() != 1 || term[g.pred[b][0]] == UINT32_MAX) continue;
+                const AirInst& br = mod.insts[term[g.pred[b][0]]];
+                if (br.rec_code != 11 || br.args.size() < 3 || br.args[0] != b || br.args[1] == b) continue;
+                const AirInst* c = inst_of(br.args[2]);
+                if (c == nullptr || c->rec_code != 28 || c->args.size() < 2) continue;
+                if ((c->op_kind == 34 /* ugt */ && c->args[0] == all && c->args[1] == mine) ||
+                    (c->op_kind == 36 /* ult */ && c->args[0] == mine && c->args[1] == all)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        bool below = true;
+        for (uint32_t i : outs) {
+            const AirInst& in = mod.insts[i];
+            const std::string& n = mod.values[in.callee_val_idx].name;
+            const bool numbered = n.find("_data_mesh") != std::string::npos || n.find("clip_distance") != std::string::npos;
+            const size_t where = numbered ? 2 : 1;
+            below = below && in.args.size() > where && in.args[where] == t && at_work(in.bb_idx);
+        }
+        if (below && !outs.empty()) ahead.verts = left;
+        // The indices, if each thread sets all of its primitive's in one place.
+        if (!below || !gather || idxs.empty() || idxs.size() % mesh_corners != 0) return true;
+        std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> by_place;  // {block, the first index's number} -> calls
+        for (uint32_t i : idxs) {
+            const AirInst& in = mod.insts[i];
+            if (mod.values[in.callee_val_idx].name.rfind("air.set_index_mesh", 0) != 0 || in.args.size() != 3 || !at_work(in.bb_idx)) return true;
+            uint32_t base = in.args[1], corner = 0;
+            const AirInst* a = inst_of(base);
+            if (a != nullptr && a->rec_code == 2 && a->op_kind == 0 && a->args.size() >= 2 && def[a->args[1]] < 0 &&
+                mod.values[a->args[1]].kind == AirValue::Const) {
+                corner = static_cast<uint32_t>(mod.values[a->args[1]].u_val);
+                base = a->args[0];
+                a = inst_of(base);
+            }
+            if (a == nullptr || a->rec_code != 2 || a->op_kind != 2 /* mul */ || a->args.size() < 2 || a->args[0] != t ||
+                !is_const_u32(a->args[1], mesh_corners) || corner >= mesh_corners) {
+                return true;
+            }
+            auto& calls = by_place[{in.bb_idx, base}];
+            calls.resize(mesh_corners, UINT32_MAX);
+            if (calls[corner] != UINT32_MAX) return true;
+            calls[corner] = i;
+        }
+        for (const auto& [place, calls] : by_place) {
+            if (std::find(calls.begin(), calls.end(), UINT32_MAX) != calls.end()) return true;
+        }
+        for (auto& [place, calls] : by_place) ahead.whole.push_back(calls);
+        return true;
+    };
+    const auto first_index = [&](uint32_t call) { return mod.insts[call].args[1]; };  // of corner 0: 3 * the primitive's number
+    bool is_ahead = false;
+    if (mesh_late_count && find_count_ahead()) {
+        at = start;
+        at_block = 0;
+        q = UINT32_MAX;
+        is_ahead = !gather || idxs.empty() || !ahead.whole.empty() || find_q(false);
+        if (is_ahead) mesh_late_count = false;
+    }
     bool need_init = false;
     if (mesh_late_count) {
         at = start;
@@ -516,6 +669,41 @@ bool AirLowering::mesh_plan() {
         need_init = true;
         q = UINT32_MAX;
         if (!find_q(true)) q = UINT32_MAX;
+    } else if (is_ahead) {
+        std::unordered_map<uint32_t, uint32_t> now;  // value -> the first thread's
+        const auto added = [&](AirValue v) {
+            mod.values.push_back(std::move(v));
+            return static_cast<uint32_t>(mod.values.size() - 1);
+        };
+        for (uint32_t i : ahead.insts) {
+            AirInst in = mod.insts[i];
+            in.bb_idx = 0;
+            for (uint32_t& a : in.args) {
+                if (now.count(a) == 0 && mod.values[a].kind == AirValue::Param && !same(a, 0)) {
+                    AirValue zero;
+                    zero.kind = AirValue::Const;
+                    zero.type_id = mod.values[a].type_id;
+                    zero.is_null = true;
+                    now[a] = added(std::move(zero));
+                }
+                if (const auto it = now.find(a); it != now.end()) a = it->second;
+            }
+            now[in.val_idx] = added(mod.values[in.val_idx]);
+            in.val_idx = now[in.val_idx];
+            put.push_back({at, std::move(in)});
+        }
+        const auto of_first = [&](uint32_t v) { return now.count(v) != 0 ? now[v] : v; };
+        AirInst set = make_inst(kSetOutputs, at_block, of_first(ahead.count));
+        if (ahead.verts != ~0u) set.args.push_back(of_first(ahead.verts));
+        put.push_back({at, std::move(set)});
+        for (const std::vector<uint32_t>& calls : ahead.whole) {
+            AirInst one = make_inst(kPutPrimitive, mod.insts[calls[0]].bb_idx, inst_of(first_index(calls[0]))->args[0]);
+            for (uint32_t c : calls) one.args.push_back(mod.insts[c].args[2]);
+            const uint32_t last = *std::max_element(calls.begin(), calls.end());
+            for (uint32_t c : calls) mod.insts[c] = make_inst(kNop, mod.insts[c].bb_idx);
+            mod.insts[last] = std::move(one);
+        }
+        mesh_whole_primitives = !ahead.whole.empty();
     } else {
         for (const auto& [p, t] : aside) {
             if (g.pred[t].size() == 1) {
@@ -555,7 +743,7 @@ bool AirLowering::mesh_plan() {
             mesh_count_wg = need_init = true;
         }
     }
-    if ((gather && !idxs.empty()) || mesh_late_count) {
+    if ((gather && !idxs.empty() && !mesh_whole_primitives) || mesh_late_count) {
         if (q == UINT32_MAX) {
             out_error = "Mesh function whose threads do not meet after the last index";
             return false;
@@ -747,7 +935,7 @@ void AirLowering::mesh_declare() {
     mesh_index_out = output(mesh_index_t, mesh_max_prims);
     spv.add_decorate(mesh_index_out, kSpvDecBuiltIn,
                      {mesh_corners == 3 ? kBuiltInTriangleIndices : mesh_corners == 2 ? kBuiltInLineIndices : kBuiltInPointIndices});
-    if (mesh_corners > 1) {
+    if (mesh_corners > 1 && !mesh_whole_primitives) {
         mesh_index_wg = workgroup(spv.type_array(t_u32, spv.const_u32(mesh_max_prims * mesh_corners)));
     }
 }
@@ -1255,10 +1443,24 @@ bool AirLowering::mesh_lower_inst(const AirInst& inst) {
             } else {
                 n = mesh_to_u32(inst.args[0]);
             }
-            // All vertices even without primitives: the function may write them all the same.
+            // All vertices even without primitives: the function may write them all the same, unless it is known not to.
             const uint32_t prims = spv.alloc_id();
             spv.emit_op(12 /* OpExtInst */, {t_u32, prims, glsl_ext, 38 /* UMin */, n, spv.const_u32(mesh_max_prims)});
-            spv.emit_op(kOpSetMeshOutputs, {spv.const_u32(mesh_max_verts), prims});
+            uint32_t verts = spv.const_u32(mesh_max_verts);
+            if (inst.rec_code == kSetOutputs && inst.args.size() > 1) {
+                const uint32_t v = mesh_to_u32(inst.args[1]);
+                spv.emit_op(12, {t_u32, verts = spv.alloc_id(), glsl_ext, 38, v, spv.const_u32(mesh_max_verts)});
+            }
+            spv.emit_op(kOpSetMeshOutputs, {verts, prims});
+            return true;
+        }
+        case kPutPrimitive: {
+            std::vector<uint32_t> ops{mesh_index_t, 0};
+            for (size_t k = 1; k < inst.args.size(); ++k) ops.push_back(mesh_to_u32(inst.args[k]));
+            const uint32_t which = mesh_to_u32(inst.args[0]);
+            ops[1] = spv.alloc_id();
+            spv.emit_op(80 /* OpCompositeConstruct */, ops);
+            mesh_store(mesh_index_out, kSpvStorageOutput, mesh_index_t, {which}, ops[1]);
             return true;
         }
         case kPutIndices: {

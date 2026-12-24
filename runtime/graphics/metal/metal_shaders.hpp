@@ -255,10 +255,14 @@ constexpr uint32_t kTranslatorAbRowLoads = 128u;
 //     textures are made with one sample a pixel, as up to 0.5.95, so a read of any sample is a read of the texel,
 //     get_num_samples() is 1 and [[sample_id]] 0. Without the bit they are Vulkan's multisampled images.
 constexpr uint32_t kTranslatorAbSingleSample = 256u;
+//   kTranslatorAbOwnChecks (2026-12-24, MACHLATOR_FIELD_CHECKS=0): every field of a structured buffer's element is read behind
+//     its own bounds check, as the shader has it, and not behind one check for the element (air_field_checks.hpp).
+constexpr uint32_t kTranslatorAbOwnChecks = 512u;
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
                                             kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar |
-                                            kTranslatorAbRowLoads | kTranslatorAbSingleSample;
+                                            kTranslatorAbRowLoads | kTranslatorAbSingleSample |
+                                            kTranslatorAbOwnChecks;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
 // Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer
