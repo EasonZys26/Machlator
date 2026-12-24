@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "work" / "small_pieces_test"
-TESTS = ["jni_text_test.cpp", "callback_gate_test.cpp"]
+TESTS = ["jni_text_test.cpp", "callback_gate_test.cpp", "image_decode_test.cpp"]
 
 
 def main() -> int:

@@ -1,4 +1,5 @@
 #include "frameworks_core.hpp"
+#include "image_decode.hpp"
 #include "index_runs.hpp"
 
 #include <dirent.h>
