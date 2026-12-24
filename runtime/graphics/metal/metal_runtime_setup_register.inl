@@ -2318,7 +2318,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             note_late_store_action("depth", sa, 0);
         }));
     objc::register_method(cls_parallel_enc, "setStencilStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc*, objc::SEL, uint64_t sa) { note_late_store_action("stencil", sa, 0); }));
+        reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL, uint64_t sa) {
+            if (pe) msaa_resolve::set_action(pe->root_enc, MlrMTLRenderCommandEncoder::kStencilResolve, sa);
+            note_late_store_action("stencil", sa, 0);
+        }));
     objc::register_method(cls_parallel_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
     objc::register_method(cls_parallel_enc, "popDebugGroup", reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc*, objc::SEL) {}));
     objc::register_method(cls_parallel_enc, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
@@ -3237,22 +3240,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         const bool blit_ok = !s_depth && !d_depth && si.samples == 1 &&
                              (vk_format_features(si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                              (vk_format_features(di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
-        // A swapchain image has the screen's format (RGBA8), whatever format the game's layer has: BGR10A2 or BGRA8 bits
-        // copied as they are gave wrong colours (Control at the screen's own size: the frozen picture behind its menus;
-        // BGRA8: red and blue swapped). Such a copy converts. An sRGB format would be decoded by that: those bits are
-        // copied as before, and drawables have textures of their own format from the next one on.
-        const bool screen_differs = src->is_swapchain_image != dst->is_swapchain_image && si.format != di.format;
-        const bool screen_srgb = srgb_to_unorm(si.format) != si.format || srgb_to_unorm(di.format) != di.format;
-        const bool screen_convert = screen_differs && !screen_srgb && blit_ok;
-        if (screen_differs) {
-            if (!screen_convert) g_drawable_own_format.store(true, std::memory_order_relaxed);
-            static std::atomic<uint32_t> s_screen{0};
-            if (s_screen.fetch_add(1, std::memory_order_relaxed) < 4) {
-                MLR_LOGI(kTag, "Copy %s the screen's image: VkFormat %d -> %d, %s", dst->is_swapchain_image ? "into" : "out of",
-                         static_cast<int>(si.format), static_cast<int>(di.format),
-                         screen_convert ? "converted" : "as it is; drawables get textures of their own format from now on");
-            }
-        }
+        const bool screen_convert = screen_copy_converts(src, si.format, dst, di.format, blit_ok);
         const bool copy_ok = !screen_convert &&
                              (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
         const VkImageAspectFlags saspect = vk_attachment_aspect(si.format);
@@ -3970,7 +3958,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             note_late_store_action("depth", sa, 0);
         }));
     objc::register_method(g_cls_render_enc, "setStencilStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, uint64_t sa) { note_late_store_action("stencil", sa, 0); }));
+        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa) {
+            msaa_resolve::set_action(enc, MlrMTLRenderCommandEncoder::kStencilResolve, sa);
+            note_late_store_action("stencil", sa, 0);
+        }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t icnt, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff) {
             enc_draw_indexed_impl(enc, prim, icnt, itype, ibuf, ioff, 1, 0, 0);

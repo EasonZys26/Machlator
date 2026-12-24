@@ -186,13 +186,15 @@ bool msaa_on() {
 VkSampleCountFlags ms_counts() {
     if (!g_vk || g_vk->physical_device() == VK_NULL_HANDLE) return VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
     static const VkSampleCountFlags s_counts = [] {
-        VkPhysicalDeviceProperties p{};
-        vkGetPhysicalDeviceProperties(g_vk->physical_device(), &p);
-        const VkPhysicalDeviceLimits& l = p.limits;
+        VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12, {}};
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p);
+        const VkPhysicalDeviceLimits& l = p.properties.limits;
         const VkSampleCountFlags c = l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts &
                                      l.framebufferStencilSampleCounts & l.framebufferNoAttachmentsSampleCounts &
                                      l.sampledImageColorSampleCounts & l.sampledImageDepthSampleCounts;
-        MLR_LOGI(kTag, "Multisampling: sample counts 0x%x (integer textures 0x%x)", c, c & l.sampledImageIntegerSampleCounts);
+        MLR_LOGI(kTag, "Multisampling: sample counts 0x%x (integer textures 0x%x, integer targets 0x%x)", c,
+                 c & l.sampledImageIntegerSampleCounts, c & p12.framebufferIntegerColorSampleCounts);
         return c;
     }();
     return s_counts;

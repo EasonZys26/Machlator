@@ -465,8 +465,25 @@ bool wait_for_surface() {
 }
 
 // The game copied between a drawable and a texture of another format in a way that only a drawable of the layer's own
-// format can do right (blit_tex_to_tex): every later drawable is composited.
+// format can do right (screen_copy_converts): every later drawable is composited.
 std::atomic<bool> g_drawable_own_format{false};
+
+// A copy or a resolve from an image of `src_fmt` into one of `dst_fmt`: true when it has to convert, by a blit, because one
+// of the two is the screen's (format_rules::screen_copy).
+bool screen_copy_converts(const MlrMTLTexture* src, VkFormat src_fmt, const MlrMTLTexture* dst, VkFormat dst_fmt, bool can_blit) {
+    const bool srgb = srgb_to_unorm(src_fmt) != src_fmt || srgb_to_unorm(dst_fmt) != dst_fmt;
+    const auto how = format_rules::screen_copy(src->is_swapchain_image != dst->is_swapchain_image, src_fmt, dst_fmt, srgb, can_blit);
+    if (how == format_rules::ScreenCopy::kPlain) return false;
+    const bool converts = how == format_rules::ScreenCopy::kConverted;
+    if (!converts) g_drawable_own_format.store(true, std::memory_order_relaxed);
+    static std::atomic<uint32_t> s_screen{0};
+    if (s_screen.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGI(kTag, "Copy %s the screen's image: VkFormat %d -> %d, %s", dst->is_swapchain_image ? "into" : "out of",
+                 static_cast<int>(src_fmt), static_cast<int>(dst_fmt),
+                 converts ? "converted" : "as it is; drawables get textures of their own format from now on");
+    }
+    return converts;
+}
 
 // Offscreen texture behind composited drawables (see MlrCAMetalDrawable::composite). One per layer size and
 // format: frames are ordered on the single queue and every composite ends with a barrier against all later

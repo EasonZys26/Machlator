@@ -1763,14 +1763,12 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL s, MlrMTLTextureDescriptor* d
 }
 
 // The VkFormat of a new texture's image: that of its pixel format. An A8Unorm texture stays R8 (mtl_image_format_to_vk)
-// where the alpha format would take something away: views in the other 8-bit formats (MTLTextureUsagePixelFormatView;
-// Vulkan keeps the alpha format in a class of its own), shader writes on a driver that cannot do them in it, a
-// buffer's memory.
+// where the alpha format would take something away (format_rules::alpha_format_fits).
 VkFormat texture_image_format(const MlrMTLTextureDescriptor* d) {
     const VkFormat f = mtl_image_format_to_vk(d->pixel_format);
     if (f != kVkFormatA8) return f;
     const bool written = (d->usage & 0x26) != 0;  // ShaderWrite, RenderTarget, ShaderAtomic
-    if (!(d->usage & 0x10) && !t_tbuf_backing && (!(d->usage & 0x22) || format_supports_storage(f))) return f;
+    if (format_rules::alpha_format_fits(d->usage, t_tbuf_backing != nullptr, format_supports_storage(f))) return f;
     static std::atomic<uint32_t> s_logs{0};
     if (written && s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
         MLR_LOGW(kTag, "A8Unorm texture %llux%llu, usage 0x%llx, stays R8: passes and shaders writing it store red, not alpha",
