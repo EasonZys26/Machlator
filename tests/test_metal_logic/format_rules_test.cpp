@@ -26,6 +26,15 @@ void alpha_textures() {
     check(!alpha_format_fits(0x20, false, false), "A8 with shader atomics on a driver without storage");
 }
 
+void vertex_formats() {
+    check(scaled_vertex_format(VK_FORMAT_R8_UINT) == VK_FORMAT_R8_USCALED && scaled_vertex_format(VK_FORMAT_R8G8B8A8_SINT) == VK_FORMAT_R8G8B8A8_SSCALED,
+          "bytes a shader reads as floats are converted");
+    check(scaled_vertex_format(VK_FORMAT_R16G16_SINT) == VK_FORMAT_R16G16_SSCALED && scaled_vertex_format(VK_FORMAT_R16G16B16A16_UINT) == VK_FORMAT_R16G16B16A16_USCALED,
+          "and so are 16 bit numbers");
+    check(scaled_vertex_format(VK_FORMAT_R32_UINT) == VK_FORMAT_UNDEFINED && scaled_vertex_format(VK_FORMAT_R8_UNORM) == VK_FORMAT_UNDEFINED &&
+          scaled_vertex_format(VK_FORMAT_UNDEFINED) == VK_FORMAT_UNDEFINED, "32 bit numbers and formats that are floats already are not");
+}
+
 void screen_copies() {
     constexpr VkFormat bgra = VK_FORMAT_B8G8R8A8_UNORM, rgba = VK_FORMAT_R8G8B8A8_UNORM, rgb10 = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     check(screen_copy(true, bgra, rgba, false, true) == ScreenCopy::kConverted, "BGRA8 into the RGBA8 screen: converted");
@@ -78,6 +87,7 @@ void depth() {
 
 int main() {
     alpha_textures();
+    vertex_formats();
     screen_copies();
     check(samples_of({}) == 1 && samples_of({1, 1}) == 1 && samples_of({4, 4, 4}) == 4, "a pass whose attachments agree");
     check(samples_of({1, 4, 4}) == 4 && samples_of({4, 1, 4}) == 4, "one format without samples: the others keep theirs");

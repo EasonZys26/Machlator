@@ -155,6 +155,7 @@
     X(vkCmdResolveImage)                          \
     X(vkCmdSetBlendConstants)                     \
     X(vkCmdSetDepthBias)                          \
+    X(vkCmdSetDepthBounds)                        \
     X(vkCmdSetEvent)                              \
     X(vkCmdSetScissor)                            \
     X(vkCmdSetStencilCompareMask)                 \

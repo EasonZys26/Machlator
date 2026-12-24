@@ -1189,6 +1189,10 @@ struct DynDepthStencilFns {
     bool ok = false;
 };
 DynDepthStencilFns g_dyn_ds;
+// -setDepthTestMinBound:maxBound: is done by Vulkan's depth bounds test: the two bounds are dynamic state of every pipeline.
+// Only for a program that draws with Metal 4 (mtl4::turn_on), the one kind that can ask for it: for every other program the
+// pipelines stay what they were, and with them the driver's pipeline cache.
+bool g_depth_bounds = false;
 // false = marker machlator_no_depth_clamp (MetalDebugOptions::depth_clamp): Clamp requests get VK_FALSE, as on a
 // driver without dynamic depth clamp. HotStat kHotDepthClampStates counts raster-state flushes that asked for Clamp.
 std::atomic<bool> g_depth_clamp_allowed{true};

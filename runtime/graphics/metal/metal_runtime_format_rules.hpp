@@ -19,6 +19,31 @@ constexpr bool alpha_format_fits(uint64_t usage, bool over_a_buffer, bool can_st
     return !(usage & 0x22) || can_store;
 }
 
+// --- Vertex data ---
+// Whole numbers of 8 and 16 bits that the vertex function reads as floats: Metal converts them (200 -> 200.0), and Vulkan has
+// formats of their own for that. As integer formats their bits came through as they are, 200 as 2.8e-43.
+constexpr VkFormat scaled_vertex_format(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_UINT: return VK_FORMAT_R8_USCALED;
+        case VK_FORMAT_R8_SINT: return VK_FORMAT_R8_SSCALED;
+        case VK_FORMAT_R8G8_UINT: return VK_FORMAT_R8G8_USCALED;
+        case VK_FORMAT_R8G8_SINT: return VK_FORMAT_R8G8_SSCALED;
+        case VK_FORMAT_R8G8B8_UINT: return VK_FORMAT_R8G8B8_USCALED;
+        case VK_FORMAT_R8G8B8_SINT: return VK_FORMAT_R8G8B8_SSCALED;
+        case VK_FORMAT_R8G8B8A8_UINT: return VK_FORMAT_R8G8B8A8_USCALED;
+        case VK_FORMAT_R8G8B8A8_SINT: return VK_FORMAT_R8G8B8A8_SSCALED;
+        case VK_FORMAT_R16_UINT: return VK_FORMAT_R16_USCALED;
+        case VK_FORMAT_R16_SINT: return VK_FORMAT_R16_SSCALED;
+        case VK_FORMAT_R16G16_UINT: return VK_FORMAT_R16G16_USCALED;
+        case VK_FORMAT_R16G16_SINT: return VK_FORMAT_R16G16_SSCALED;
+        case VK_FORMAT_R16G16B16_UINT: return VK_FORMAT_R16G16B16_USCALED;
+        case VK_FORMAT_R16G16B16_SINT: return VK_FORMAT_R16G16B16_SSCALED;
+        case VK_FORMAT_R16G16B16A16_UINT: return VK_FORMAT_R16G16B16A16_USCALED;
+        case VK_FORMAT_R16G16B16A16_SINT: return VK_FORMAT_R16G16B16A16_SSCALED;
+        default: return VK_FORMAT_UNDEFINED;  // Metal does not take 32 bits there either
+    }
+}
+
 // --- Copies with the screen's image ---
 // A swapchain image has the screen's format (RGBA8), whatever format the game's layer has: BGR10A2 or BGRA8 bits copied as
 // they are gave wrong colours (Control at the screen's own size: the frozen picture behind its menus; BGRA8: red and blue

@@ -175,7 +175,13 @@ const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, con
                           vs_name, loc, vd ? "does not describe it" : "is missing");
             log_vertex_input_once(msg);
         } else {
-            const MtlVertexFormatInfo fi = mtl_vertex_format_info(a->format);
+            MtlVertexFormatInfo fi = mtl_vertex_format_info(a->format);
+            if (!is_int && fi.num != 0) {
+                const VkFormat vk = format_rules::scaled_vertex_format(fi.vk), wide = format_rules::scaled_vertex_format(fi.wide);
+                if (vk != VK_FORMAT_UNDEFINED && (vk_vertex_format_supported(vk) || (wide != VK_FORMAT_UNDEFINED && vk_vertex_format_supported(wide)))) {
+                    fi = {vk, 0, wide};
+                }
+            }
             if (fi.vk == VK_FORMAT_UNDEFINED) {
                 std::snprintf(msg, sizeof(msg), "unknown MTLVertexFormat %llu (attribute %u of %s); it reads zeros",
                               static_cast<unsigned long long>(a->format), loc, vs_name);

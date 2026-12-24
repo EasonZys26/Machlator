@@ -40,6 +40,7 @@ TESTS = {
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],
     "msl_entries": ["tests/test_metal_logic/msl_entries_test.cpp"],
     "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],
+    "one_piece": ["tests/test_metal_logic/one_piece_test.cpp"],
     "open_cmdbufs": ["tests/test_metal_logic/open_cmdbufs_test.cpp"],
     "particles": ["tests/test_metal_logic/particles_test.cpp"],
     "recent_functions": ["tests/test_metal_logic/recent_functions_test.cpp"],

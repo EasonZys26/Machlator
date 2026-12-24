@@ -45,6 +45,7 @@
 #include "metal_runtime_scene_detail.hpp"
 #include "metal_runtime_mtl4_buffers.hpp"
 #include "metal_runtime_second_view.hpp"
+#include "metal_runtime_one_piece.hpp"
 #include "metal_runtime_scene_rule.hpp"
 #include "bake_skip.hpp"
 #include "copy_wait.hpp"
@@ -888,6 +889,7 @@ void share_game_memory(bool on) {
         machlator::core::g_memory_protect_hook.store(&sharedmem::protect, std::memory_order_release);
         machlator::core::g_memory_keep_hook.store(&sharedmem::holds, std::memory_order_release);
         machlator::core::g_memory_twice_hook.store(&sharedmem::show_twice, std::memory_order_release);
+        sharedmem::watch_joins();
         MLR_LOGI(kTag, "Shared memory: buffers made over the program's own memory give the GPU that memory itself");
     }
     sharedmem::g_on.store(on, std::memory_order_release);

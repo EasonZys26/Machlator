@@ -514,6 +514,8 @@ public:
     bool depth_clamp_dynamic_enabled() const { return has_dyn_depth_clamp_; }
     // depthClamp feature (enabled whenever offered): depthClampEnable in a pipeline's rasterization state.
     bool depth_clamp_enabled() const { return has_depth_clamp_; }
+    // depthBounds: a draw may pass only where the depth already stored lies between two values.
+    bool depth_bounds_enabled() const { return has_depth_bounds_; }
     // tessellationShader feature (enabled whenever offered): Metal drawPatches pipelines (metal_tess.hpp).
     bool tessellation_enabled() const { return has_tessellation_; }
     // VK_EXT_mesh_shader with taskShader and meshShader (metal_runtime_mesh_desc.inl), its limits, its two draw calls, and
@@ -740,6 +742,7 @@ private:
     float max_sampler_aniso_ = 1.0f;
     bool update_unused_while_pending_ = false;
     bool has_mirror_clamp_ = false;
+    bool has_depth_bounds_ = false;
     bool has_draw_indirect_count_ = false;
     bool has_multi_draw_indirect_ = false;
     bool has_headless_ = false;

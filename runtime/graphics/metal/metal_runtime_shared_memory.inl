@@ -15,7 +15,8 @@
 // program unmaps or replaces the pages: before that its contents go back into ordinary memory (before_unmap).
 //
 // A region may lie at more than one address of the program (vm_remap), and a buffer over several regions is a sparse
-// one: metal_runtime_shared_views.inl.
+// one: metal_runtime_shared_views.inl. What a program that write-protects its pages one by one leaves of the mappings is put
+// together again by metal_runtime_shared_joins.inl.
 
 namespace sharedmem {
 
@@ -97,9 +98,12 @@ struct Moving {
 // core::g_memory_protect_hook: the program's own mprotect. It waits for a move to end, and no move starts between a
 // look at what is protected and the new pages getting the same protection. Also called from the program's fault handler:
 // no code that holds g_mtx makes an access the program could be asked about.
+void note_protection(uintptr_t lo, uintptr_t hi, int prot);  // metal_runtime_shared_joins.inl
 int protect(void* addr, size_t len, int prot) {
     std::lock_guard lock(g_mtx);
-    return ::mprotect(addr, len, prot);
+    const int r = ::mprotect(addr, len, prot);
+    if (r == 0) note_protection(reinterpret_cast<uintptr_t>(addr), reinterpret_cast<uintptr_t>(addr) + len, prot);
+    return r;
 }
 
 bool movable(uintptr_t lo, uintptr_t hi, std::vector<MemoryPart>& read_only, bool read_only_too = false) {
@@ -234,6 +238,7 @@ struct Want {
 thread_local Want* t_want = nullptr;
 
 #include "metal_runtime_shared_views.inl"
+#include "metal_runtime_shared_joins.inl"
 
 bool place(void* ctx, const vk::MemoryPlaceRequest& req, vk::MemoryPlacement& out) {
     auto* want = static_cast<Want*>(ctx);

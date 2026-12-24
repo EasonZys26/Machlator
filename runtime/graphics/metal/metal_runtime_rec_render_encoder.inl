@@ -2041,6 +2041,8 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
     v.bias[2] = r.bias_slope;
     std::memcpy(v.blend, r.blend_color, sizeof(v.blend));
     v.clamp = (r.depth_clip_mode == 1 && g_depth_clamp_allowed.load(std::memory_order_relaxed)) ? 1 : 0;
+    // The test reads the depth that is there, whatever the draw's own depth test does.
+    v.depth_bounds = (g_depth_bounds && has_d && !g_no_depth && (r.depth_lo > 0.0f || r.depth_hi < 1.0f)) ? 1 : 0;
 
     const bool all = !enc->dyn_valid || legacy_record_paths();
     const DynRasterValues& o = enc->dyn_sent;
@@ -2056,8 +2058,19 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
         g_dyn_ds.depth_cmp(cmd, static_cast<VkCompareOp>(v.depth_cmp));
         ++calls;
     }
-    if (all) {  // constant
-        g_dyn_ds.depth_bounds(cmd, VK_FALSE);
+    if (all || v.depth_bounds != o.depth_bounds) {
+        g_dyn_ds.depth_bounds(cmd, v.depth_bounds ? VK_TRUE : VK_FALSE);
+        ++calls;
+    }
+    if (v.depth_bounds) {
+        v.bounds[0] = r.depth_lo;
+        v.bounds[1] = r.depth_hi;
+    } else if (!all) {
+        std::memcpy(v.bounds, o.bounds, sizeof(v.bounds));  // not sent: the command buffer keeps what it had
+    }
+    // Sent with the first state of an encoder too: a pipeline that takes it as dynamic state wants it set.
+    if (g_depth_bounds && (all || std::memcmp(v.bounds, o.bounds, sizeof(v.bounds)) != 0)) {
+        vkCmdSetDepthBounds(cmd, v.bounds[0], v.bounds[1]);
         ++calls;
     }
     if (all || v.stencil_test != o.stencil_test) {

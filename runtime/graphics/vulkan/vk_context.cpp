@@ -1009,6 +1009,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     enable_feat2.features.depthClamp = feat2.features.depthClamp;          // MTL setDepthClipMode:Clamp
     has_depth_bias_clamp_ = feat2.features.depthBiasClamp == VK_TRUE;
     has_depth_clamp_ = feat2.features.depthClamp == VK_TRUE;
+    enable_feat2.features.depthBounds = feat2.features.depthBounds;  // -setDepthTestMinBound:maxBound: (Metal 4)
+    has_depth_bounds_ = feat2.features.depthBounds == VK_TRUE;
     // Metal occlusion queries (setVisibilityResultMode:offset:) -> VK_QUERY_TYPE_OCCLUSION; Counting mode wants
     // exact sample counts (VK_QUERY_CONTROL_PRECISE_BIT).
     enable_feat2.features.occlusionQueryPrecise = feat2.features.occlusionQueryPrecise;
@@ -1017,7 +1019,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     enable_feat2.features.dualSrcBlend = feat2.features.dualSrcBlend;  // MTLBlendFactorSource1*, [[color(0), index(1)]]
     has_dual_src_blend_ = feat2.features.dualSrcBlend == VK_TRUE;
     MLR_LOGI(kTag, "Blend: dualSrcBlend=%u", feat2.features.dualSrcBlend);
-    MLR_LOGI(kTag, "Depth: depthBiasClamp=%u depthClamp=%u", feat2.features.depthBiasClamp, feat2.features.depthClamp);
+    MLR_LOGI(kTag, "Depth: depthBiasClamp=%u depthClamp=%u depthBounds=%u", feat2.features.depthBiasClamp,
+             feat2.features.depthClamp, feat2.features.depthBounds);
     // Metal tessellation (drawPatches with a post-tessellation vertex function: Lies of P's UE4 flat tessellation)
     // -> generated vertex + control stages and the translated evaluation stage (metal_tess.hpp).
     enable_feat2.features.tessellationShader = feat2.features.tessellationShader;

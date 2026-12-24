@@ -751,6 +751,7 @@ struct GfxFixedState {
             if (g_dyn_ds.depth_clamp_enable) {
                 dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
             }
+            if (g_depth_bounds) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
             // Variable rate shading test (g_vrs_size): the rate of the pass, set by apply_raster_state_locked.
             if (g_vrs_size) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
         }

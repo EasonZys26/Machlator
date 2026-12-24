@@ -284,8 +284,18 @@ void register_render_encoder() {
     on("updateFence:afterEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
     on("waitForFence:beforeEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
     on("writeTimestampWithGranularity:afterStage:intoHeap:atIndex:", +[](void*, SEL, int64_t, uint64_t, void*, uint64_t) {});
-    on("setDepthTestMinBound:maxBound:", +[](void*, SEL, float lo, float hi) {
-        if (lo > 0.0f || hi < 1.0f) missing("bounds", "a draw with a depth bounds test: the test is left out");
+    on("setDepthTestMinBound:maxBound:", +[](MlrMTLRenderCommandEncoder* e, SEL, float lo, float hi) {
+        if (!e || !(lo <= hi)) return;  // Metal refuses such bounds
+        lo = std::clamp(lo, 0.0f, 1.0f);
+        hi = std::clamp(hi, 0.0f, 1.0f);
+        if (!g_depth_bounds && (lo > 0.0f || hi < 1.0f)) {
+            return missing("bounds", "a draw with a depth bounds test, which this driver does not have: the test is left out");
+        }
+        if (e->raster.depth_lo == lo && e->raster.depth_hi == hi) return;
+        e->raster.depth_lo = lo;
+        e->raster.depth_hi = hi;
+        e->raster.dirty = true;
+        if (log_first_time("mtl4.bounds_on")) MLR_LOGI(kTag, "Metal 4: depth bounds test in use, first bounds %g..%g", lo, hi);
     });
     // struct { uint32_t viewport, target; } per view: one view with a layer of its own is how a program draws into another
     // layer of the pass.
@@ -1049,6 +1059,12 @@ void turn_on(loader::SymbolResolver& resolver) {
     }
     objc::set_pool_managed_by_prefix({"MlrMTL", "MTL"});
     g_metal4_family.store(true, std::memory_order_release);
+    // The depth bounds test belongs to Apple10 (M5), a family with other things that are not here. A program that knows this
+    // runtime asks for the test alone, by whether the device answers this; Apple's devices do not.
+    g_depth_bounds = g_dyn_ds.ok && g_vk && g_vk->depth_bounds_enabled();
+    if (g_depth_bounds) {
+        objc::register_method(g_cls_device, "machlatorDepthBoundsTest", reinterpret_cast<IMP>(+[](void*, SEL) -> bool { return true; }));
+    }
     g_on.store(true, std::memory_order_release);
     MLR_LOGI(kTag, "Metal 4: on for this program (the part it draws with, metal_runtime_mtl4.inl)");
 }

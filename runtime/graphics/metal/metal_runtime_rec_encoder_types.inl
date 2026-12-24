@@ -14,6 +14,7 @@ struct EncoderRasterState {
     uint32_t depth_clip_mode = 0;  // MTLDepthClipModeClip (0 = Clip, 1 = Clamp)
     float bias = 0.0f, bias_slope = 0.0f, bias_clamp = 0.0f;
     float blend_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float depth_lo = 0.0f, depth_hi = 1.0f;  // bounds of the stored depth a draw passes in; (0, 1): no such test
     bool dirty = true;     // a setter changed something: apply_raster_state_locked looks at the state before the next draw
 };
 // The Vulkan dynamic raster state a render encoder last sent to its recording target (R4, docs/runtime-audit.md): what
@@ -21,12 +22,13 @@ struct EncoderRasterState {
 // is the target's raster owner; every event that disturbs the target's dynamic state clears the owner (see there).
 struct DynRasterValues {
     uint8_t depth_test = 0, depth_write = 0, depth_cmp = 0, stencil_test = 0;
-    uint8_t cull = 0, front_face = 0, bias_enable = 0, clamp = 0;
+    uint8_t cull = 0, front_face = 0, bias_enable = 0, clamp = 0, depth_bounds = 0;
     uint8_t stencil_sent = 0;  // st_* below are what the command buffer holds (0: never sent while the test was off)
     uint32_t st_op[2][4]{};  // per face: fail, pass, depth fail, compare op
     uint32_t st_cmp_mask[2]{}, st_write_mask[2]{}, st_ref[2]{};
     float bias[3]{};  // constant, clamp, slope
     float blend[4]{};
+    float bounds[2]{0.0f, 1.0f};  // sent with the test on
 };
 
 // EXP kExpQcomUboCbuffers: the VkBuffer behind a [[buffer(0..7)]] slot (its start address and size), for the push
