@@ -1734,6 +1734,24 @@ static void test_arc_program(const std::string& dir) {
     release(path), release(folder), release(comma), release(zero);
 }
 
+// -[NSData initWithBytesNoCopy:length:freeWhenDone:] (frameworks_core.cpp): Factorio's image loader makes its NSData
+// this way; before the selector existed it answered nil and the loader's width / height stayed uninitialized.
+static void test_nsdata_no_copy() {
+    uint8_t bytes[] = {0x89, 'P', 'N', 'G', 1, 2, 3};
+    void* d = msg(msg(cls("NSData"), "alloc"), "initWithBytesNoCopy:length:freeWhenDone:", bytes, size_t{sizeof(bytes)}, false);
+    CHECK(d != nullptr);
+    if (d) {
+        CHECK(msg<uint64_t>(d, "length") == sizeof(bytes));
+        const void* b = msg<const void*>(d, "bytes");
+        CHECK(b != nullptr && std::memcmp(b, bytes, sizeof(bytes)) == 0);
+    }
+    void* d2 = msg(msg(cls("NSData"), "alloc"), "initWithBytesNoCopy:length:", bytes, size_t{sizeof(bytes)});
+    CHECK(d2 != nullptr && msg<uint64_t>(d2, "length") == sizeof(bytes));
+    void* empty = msg(msg(cls("NSData"), "alloc"), "initWithBytesNoCopy:length:freeWhenDone:", nullptr, size_t{0}, false);
+    CHECK(empty != nullptr && msg<uint64_t>(empty, "length") == 0);
+}
+
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1750,6 +1768,7 @@ int main(int argc, char** argv) {
     fw::register_foundation_extras(g_resolver);
     objc::AutoreleasePoolScope pool;
     test_literals();
+    test_nsdata_no_copy();
     test_protocols();
     test_dictionary_keys();
     test_set_bridge();
