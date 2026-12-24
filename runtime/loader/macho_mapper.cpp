@@ -910,8 +910,9 @@ std::unique_ptr<LoadedImage> map_macho_image(
         out_error = "mmap reserve failed";
         return nullptr;
     }
-    // A name for the log's "Other anonymous memory by name": the copy of a program is its largest part (255 MiB for
-    // Resident Evil Village) and had none. A kernel without such names answers EINVAL, which changes nothing.
+    // A name for the log's "Other anonymous memory by name": the copy of a program is one of its two large parts (255 MiB
+    // for Resident Evil Village; the other is the graphics driver's heap) and had none. A kernel without such names
+    // answers EINVAL, which changes nothing.
     ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reserved, span, "mlr_image");
 
     auto img = std::make_unique<LoadedImage>();
