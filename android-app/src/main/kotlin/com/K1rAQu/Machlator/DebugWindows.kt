@@ -4,6 +4,7 @@ import android.app.Activity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import java.io.File
 
 /** The windows of the debug section: the runtime's switches and Turnip's flags. [onChanged]: a tick was made (and saved). */
 class DebugWindows(private val activity: Activity, private val ui: UiKit, private val setup: GameSetup, private val onChanged: () -> Unit) {
@@ -13,6 +14,12 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
     // What the runtime does by itself is [onByDefault]: its box is ticked, and taking the tick out writes the line that
     // turns it off (owner, 2026-12-20: before, a tick turned such a thing off).
     private class RuntimeSwitch(val name: String, val value: String, val hint: String, val onByDefault: Boolean = false)
+
+    /** The runtime takes this game for one converted from Windows: the pad has Windows' order by itself. */
+    private val padAsOnWindows by lazy {
+        val contents = File(setup.game.exePath).parentFile?.parentFile  // .app/Contents/MacOS/<program>
+        RuntimeVars.windowsRewired(File(contents, "Resources/Data/Managed").list().orEmpty().toList())
+    }
 
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
         str(R.string.saves) to listOf(
@@ -87,6 +94,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         str(R.string.processor) to listOf(
             RuntimeSwitch("MACHLATOR_FSR4_NPU_LOG", "2", str(R.string.fsr_4_lite_on_the_npu)),
             RuntimeSwitch("MACHLATOR_CLOCK_SPIN", "1", str(R.string.a_game_thread_that_waits_for))),
+        str(R.string.gamepad) to listOf(
+            RuntimeSwitch(RuntimeVars.PAD_XINPUT_ORDER, if (padAsOnWindows) "0" else "1",
+                str(if (padAsOnWindows) R.string.switch_pad_xinput_order_own else R.string.switch_pad_xinput_order), onByDefault = padAsOnWindows)),
         "OpenGL" to listOf(
             RuntimeSwitch("MACHLATOR_GL_ERRORS", "0", str(R.string.on_by_default_opengl_errors_go), onByDefault = true),
             RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", str(R.string.opengl_games_the_driver_builds_a)),

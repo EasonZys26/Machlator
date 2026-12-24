@@ -1,6 +1,6 @@
 // Rewired, the input library many Unity games bring along (an IL2CPP game's copy of it, inside GameAssembly.dylib). It
-// finds controllers with IOKit's HID manager; the virtual one is in frameworks/iokit_hid.cpp. Three things are done here,
-// for any game with the library; no game is named in the code.
+// finds controllers with IOKit's HID manager; the virtual one is in frameworks/iokit_hid.cpp. Two things are done here for
+// any game with the library (3 and 4 are at the end of the file); no game is named in the code.
 //
 // 1. A controller that is there before the game starts is there for the library from its first look, as one plugged into
 //    a Mac is. Otherwise the runtime shows it with the player's first press: a controller plugged in while the game runs,
@@ -13,16 +13,22 @@
 // The library is asked through IL2CPP's own functions, by the names of its public interface, on the thread and at the
 // moment it has just taken the controller's values itself.
 
+#include <dirent.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "../../core/logger.hpp"
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../game/engine_module.hpp"
 #include "../../loader/dyld_compat.hpp"
+#include "rewired_files.hpp"
 
 namespace machlator::engines::unity {
 namespace {
@@ -221,8 +227,15 @@ void report(int seconds) {
     }
 }
 
+// UnityPlayer.dylib of a game whose pad is as on Windows (4.); empty for all others. Written before any of its code runs.
+uintptr_t g_player_lo = 0, g_player_hi = 0;
+
 // iokit_hid.cpp: `caller` opens a HID manager that looks for controllers.
-bool pad_from_start(const void* caller) { return in_game_code(caller) && rewired(); }
+bool pad_from_start(const void* caller) {
+    const auto a = reinterpret_cast<uintptr_t>(caller);
+    if (a >= g_player_lo && a < g_player_hi) return true;
+    return in_game_code(caller) && rewired();
+}
 
 // iokit_hid.cpp: the game's callback `cb` has just taken a controller's values from its queue, on this thread.
 void values_taken(const void* cb) {
@@ -282,48 +295,6 @@ void on_game_code_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
 
 game::ImageHookRegistration g_registration(&on_game_code_mapped);
 
-// --- Mono games ------------------------------------------------------------------------------------------------------
-// A Unity game on Mono (Risk of Rain 2, a Windows game converted to a Mac build) has Rewired as managed code, and the
-// controller is read by Unity's own player (UnityPlayer.dylib) from the HID queue it creates itself. So here:
-//  - the pad is there from Unity's first look (point 1), whoever's code made the call: UnityPlayer.dylib stands for the
-//    game. A helper plugin that asks GameController for the profile before the first press would otherwise make the
-//    runtime keep the HID pad hidden for good, and the game would get no controller at all;
-//  - the HID pad lists its buttons and axes in the order of a Windows XInput pad (see set_hid_xinput_button_order), which
-//    is what the "Xbox 360 Controller" definition of such a game's Rewired is made for. In the order of the
-//    360Controller driver (d-pad first) the d-pad presses A and the face buttons do nothing.
-// A Mono game that ships Rewired's native macOS plugin (point 3) does not need this and would have to be told apart
-// from here (a setting per game would be the way).
-uintptr_t g_player_lo = 0, g_player_hi = 0;  // UnityPlayer.dylib
-bool g_mono_seen = false;
-bool g_mono_enabled = false;
-
-void enable_mono_pad() {
-    if (g_mono_enabled || !g_mono_seen || !g_player_hi) return;
-    g_mono_enabled = true;
-    g_lo = g_player_lo;
-    g_hi = g_player_hi;
-    frameworks::set_hid_game_hooks([](const void* caller) { return in_game_code(caller); }, [](const void*) {});
-    frameworks::set_hid_xinput_button_order(true);
-    MLR_LOGI(kTag, "Mono game: the HID pad is offered from the first look and listed in XInput order");
-}
-
-void on_mono_image_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
-    const std::string& path = img.parsed.path;
-    const size_t slash = path.rfind('/');
-    const std::string file = path.substr(slash == std::string::npos ? 0 : slash + 1);
-    if (file == "UnityPlayer.dylib") {
-        g_player_lo = img.span_start;
-        g_player_hi = img.span_start + img.span_size;
-    } else if (file == "libmonobdwgc-2.0.dylib") {
-        g_mono_seen = true;
-    } else {
-        return;
-    }
-    enable_mono_pad();
-}
-
-game::ImageHookRegistration g_mono_registration(&on_mono_image_mapped);
-
 // 3. Rewired's native plugin (Rewired_MacOS.bundle: Mono and IL2CPP games alike) installs GameController handlers and
 //    has a -setPlayerIndex: wrapper it never calls, so the input stayed held for good and the pad did nothing (issue 29,
 //    found with Vampire Survivors). macOS delivers input without a player index; once the plugin is mapped the pad is
@@ -334,6 +305,50 @@ void on_plugin_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
 }
 
 game::ImageHookRegistration g_plugin_registration(&on_plugin_mapped);
+
+// 4. A Windows game on Mono converted to a Mac build: a Mac player over the managed libraries of the Windows game
+//    (rewired_files.hpp; found with Risk of Rain 2, pull request 147). Its Rewired takes the pad from Unity's player and has
+//    Windows' numbers for it, so the HID pad lists its buttons and axes in that order. In the Mac's order the d-pad pressed A
+//    and the face buttons did nothing. And the pad is there from the player's first look, whatever GameController is asked:
+//    a plugin the converter had added asks it for every pad's profile and uses only pads it knows by name, which ours is not;
+//    the runtime then showed no HID pad at all.
+//    A game made for the Mac must get neither: its Rewired knows the Mac's order, or reads GameController, and a HID pad
+//    beside that would give it every press twice.
+std::vector<std::string> files_in(const std::string& dir) {
+    std::vector<std::string> out;
+    DIR* const d = ::opendir(dir.c_str());
+    if (!d) return out;
+    while (const dirent* e = ::readdir(d)) out.emplace_back(e->d_name);
+    ::closedir(d);
+    return out;
+}
+
+void on_player_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
+    constexpr std::string_view kPlayer = "/Frameworks/UnityPlayer.dylib";
+    const std::string& path = img.parsed.path;
+    if (path.size() < kPlayer.size() || path.compare(path.size() - kPlayer.size(), kPlayer.size(), kPlayer) != 0) return;
+    const std::vector<std::string> managed = files_in(path.substr(0, path.size() - kPlayer.size()) + "/Resources/Data/Managed");
+    const RewiredFiles files = rewired_files(managed);
+    const char* const asked = std::getenv("MACHLATOR_PAD_XINPUT_ORDER");
+    const bool windows = pad_as_on_windows(files, asked);
+    if (windows) {
+        g_player_lo = img.span_start;
+        g_player_hi = img.span_start + img.span_size;
+        frameworks::set_hid_pad_as_on_windows();
+        frameworks::set_hid_game_hooks(&pad_from_start, &values_taken);
+    }
+    if (managed.empty() && !asked) return;  // IL2CPP: no managed libraries
+    std::string found;
+    for (const std::string& n : files.names) found += (found.empty() ? "" : ", ") + n;
+    if (found.empty()) found = "none";
+    if (files.converted()) found += " (for Windows and not for the Mac: a converted game)";
+    if (asked) found += std::string("; MACHLATOR_PAD_XINPUT_ORDER=") + asked;
+    MLR_LOGI(kTag, "Rewired's files in Data/Managed: %s. The HID pad: %s", found.c_str(),
+             windows ? "there from the start, buttons and axes in the order of a Windows XInput pad"
+                     : "buttons and axes in the order of a Mac");
+}
+
+game::ImageHookRegistration g_player_registration(&on_player_mapped);
 
 }  // namespace
 }  // namespace machlator::engines::unity

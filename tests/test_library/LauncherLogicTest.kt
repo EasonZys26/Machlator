@@ -68,6 +68,12 @@ fun runtimeVarsTests() {
     eq("switch: an emptied field (no line) is every default",
         listOf("1" to false, "0" to true, "off" to true).map { (v, on) ->
             RuntimeVars.ticked(null, v, on) }, listOf(false, true, true))
+    eq("pad order of Windows: a converted game, two builds for the Mac, one with both parts, no Rewired, no folder", listOf(
+        listOf("Assembly-CSharp.dll", "Rewired_CSharp.dll", "Rewired_Core.dll", "Rewired_Windows.dll", "Rewired_Windows_Functions.dll"),
+        listOf("Rewired_Core.dll", "Rewired_OSX.dll"), listOf("Rewired_Core.dll", "Rewired_OSX_Lib.dll"),
+        listOf("Rewired_Core.dll", "Rewired_Linux.dll", "Rewired_OSX.dll", "Rewired_Windows.dll"),
+        listOf("Assembly-CSharp.dll", "Rewired_Windows.xml"), emptyList()).map { RuntimeVars.windowsRewired(it) },
+        listOf(true, false, false, false, false, false))
     fun moved(text: String, profile: Boolean = false) = RuntimeVars.moveOut(text, profile).let { it.text to it.textureSide }
     eq("vars: the old switches leave the field",
         moved("MACHLATOR_TEXTURE_MAX=256\nMACHLATOR_SPARSE_HEAPS=1\nMACHLATOR_DRIVER_HEAP=1"), "MACHLATOR_SPARSE_HEAPS=1" to 256)
