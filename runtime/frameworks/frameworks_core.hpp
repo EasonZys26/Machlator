@@ -247,6 +247,12 @@ uint64_t registered_cf_type_id(const void* obj);
 // game's __cfstring literals and the runtime's own constants). CFString counts lengths and ranges in UTF-16 units.
 std::u16string utf8_to_utf16(std::string_view utf8);       // invalid bytes become U+FFFD
 std::string utf16_to_utf8(const char16_t* units, size_t n);  // unpaired surrogates become U+FFFD
+// kCFStringEncodingMacRoman (0), the encoding CFStringGetSystemEncoding names. One exception to it, both ways: an absolute
+// path stays UTF-8. Programs hand a path to open() in the system's encoding; on a Mac that works because a game's folder
+// has an ASCII name, here the player's folder may have any, and Android's file names are UTF-8 bytes.
+std::string mac_roman_to_utf8(std::string_view bytes);
+int mac_roman_byte(char16_t unit);  // -1: MacRoman has no such character
+bool mac_roman_keeps_utf8(std::string_view utf8);  // the exception above
 bool cf_is_string(const void* obj);
 // Contents of a string object; "" for nil and for any other object (logged once per class).
 std::string cf_string_utf8(const void* s);

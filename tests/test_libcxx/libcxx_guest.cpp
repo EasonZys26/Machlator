@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <locale>
@@ -374,6 +375,39 @@ void test_files(const char* dir) {
     CHECK(fs::remove(base / "hard") && fs::remove(base / "empty") && fs::remove_all(base) == 11 && !fs::exists(base));
 }
 
+// ~shared_future<void>() is a function of the dylib. The state here is one of the game's own: owners - 1 after the table of
+// methods, whose third is __on_zero_shared.
+int g_ended = 0;
+struct SharedState {
+    void* const* methods;
+    long owners;
+};
+void test_shared_future() {
+    static void* const methods[4] = {nullptr, nullptr, reinterpret_cast<void*>(+[](SharedState*) { ++g_ended; }), nullptr};
+    static_assert(sizeof(std::shared_future<void>) == sizeof(void*));
+    SharedState state{methods, 1};  // two owners
+    SharedState* futures[3] = {&state, &state, nullptr};
+    auto* const typed = reinterpret_cast<std::shared_future<void>*>(opaque(futures));
+    CHECK(typed[0].valid() && !typed[2].valid());
+    typed[0].~shared_future();
+    CHECK(g_ended == 0 && opaque(state).owners == 0);
+    typed[1].~shared_future();
+    CHECK(g_ended == 1);
+    typed[2].~shared_future();  // one that was never given a state
+    CHECK(g_ended == 1);
+}
+
+struct OwnBadCast : std::bad_cast {};
+void test_bad_cast() {
+    std::string said;
+    try {
+        throw OwnBadCast();
+    } catch (const std::exception& e) {
+        said = e.what();
+    }
+    CHECK(said == "std::bad_cast");
+}
+
 }  // namespace
 
 extern "C" int guest_main(const char* dir) {
@@ -383,7 +417,8 @@ extern "C" int guest_main(const char* dir) {
     } const tests[] = {{"wstring", &test_wstring},           {"regex", &test_regex},
                        {"char streams", &test_narrow_streams}, {"wide streams", &test_wide_streams},
                        {"own buffer", &test_custom_buffer},  {"locale", &test_locale},
-                       {"errors", &test_errors}};
+                       {"errors", &test_errors},             {"shared future", &test_shared_future},
+                       {"bad cast", &test_bad_cast}};
     for (const auto& t : tests) {
         const int before = g_failed;
         try {

@@ -3651,6 +3651,18 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (*darwin_errno_ptr() == kDarwinENOATTR) set_err(kDarwinENOTSUP);  // as a disk without them answers
         return -1;
     });
+    // getattrlistbulk(dirfd, attributes, buffer, size, options): a folder's names and attributes in one call. Not here, and
+    // said so (ENOTSUP, a volume that does not have the call): unresolved, its 0 meant "no more entries", so any folder
+    // looked empty. readdir is what a program has left. Unity's player links to it.
+    reg(sys, "_getattrlistbulk", +[](int, void*, void*, size_t, uint64_t) -> int {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true)) {
+            MLR_LOGW(kTag, "getattrlistbulk from %s: not available, -1 (ENOTSUP; logged once)",
+                     caller_text(__builtin_return_address(0)).c_str());
+        }
+        set_err(kDarwinENOTSUP);
+        return -1;
+    });
 
     // System, users, time
     reg(sys, "_uname", &uname_impl);

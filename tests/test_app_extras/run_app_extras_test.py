@@ -130,6 +130,7 @@ def main() -> int:
     (lists / "Game.plist.bin").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
     (lists / "bad.plist").write_text("not a list", encoding="utf-8")
     (lists / "empty.plist").write_bytes(b"")
+    (lists / "macroman.txt").write_bytes(bytes(range(128, 256)).decode("mac_roman").encode("utf-8"))
     for name in ("out.plist", "out.bin"):
         (lists / name).unlink(missing_ok=True)
     exe = WORK / "app_extras_test"

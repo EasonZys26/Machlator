@@ -1548,6 +1548,7 @@ void ndk_bad_cast_c2() __asm__("_ZNSt8bad_castC2Ev");
 void ndk_bad_cast_d2() __asm__("_ZNSt8bad_castD2Ev");
 void ndk_bad_alloc_d2() __asm__("_ZNSt9bad_allocD2Ev");
 void ndk_bad_alloc_what() __asm__("_ZNKSt9bad_alloc4whatEv");
+void ndk_bad_cast_what() __asm__("_ZNKSt8bad_cast4whatEv");
 void ndk_runtime_err_assign() __asm__("_ZNSt13runtime_erroraSERKS_");
 void ndk_exc_ptr_copy(void*, const void*) __asm__("_ZNSt13exception_ptrC1ERKS_");
 void ndk_exc_ptr_dtor() __asm__("_ZNSt13exception_ptrD1Ev");
@@ -2232,6 +2233,9 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__16futureIvED1Ev", &ThisReturning<&d_future_void_dtor>::call);
     reg("__ZNSt3__16futureIvED2Ev", &ThisReturning<&d_future_void_dtor>::call);
     reg("__ZNSt3__16futureIvE3getEv", &d_future_void_get);
+    // shared_future<void>: the same one pointer to the state, and its end is the same too: one owner less.
+    reg("__ZNSt3__113shared_futureIvED1Ev", &ThisReturning<&d_future_void_dtor>::call);
+    reg("__ZNSt3__113shared_futureIvED2Ev", &ThisReturning<&d_future_void_dtor>::call);
     reg("__ZNSt3__117__assoc_sub_state4waitEv", &d_assoc_sub_state_wait);
     reg("__ZNSt3__117__assoc_sub_state4copyEv", &d_assoc_sub_state_copy);
     reg("__ZNSt3__117__assoc_sub_state9set_valueEv", &d_assoc_sub_state_set_value);
@@ -2526,6 +2530,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt8bad_castD2Ev", &ThisReturning<&ndk_bad_cast_d2>::call);
     reg("__ZNSt9bad_allocD2Ev", &ThisReturning<&ndk_bad_alloc_d2>::call);
     reg("__ZNKSt9bad_alloc4whatEv", &ndk_bad_alloc_what);
+    reg("__ZNKSt8bad_cast4whatEv", &ndk_bad_cast_what);  // in the method table of a class made from bad_cast
     reg("__ZNSt13exception_ptrC1ERKS_", &ThisReturning<&ndk_exc_ptr_copy>::call);
     reg("__ZNSt13exception_ptrD1Ev", &ThisReturning<&ndk_exc_ptr_dtor>::call);
     reg("__ZNSt13exception_ptraSERKS_", &ndk_exc_ptr_assign);

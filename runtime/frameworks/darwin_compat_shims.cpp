@@ -2387,6 +2387,11 @@ void* compat_cf_uuid_create(void*) {
 struct CfUuidBytes {
     uint8_t b[16];
 };
+void* cf_uuid_create_from_bytes(void*, CfUuidBytes bytes) {
+    auto* u = static_cast<CfUuidObj*>(objc::alloc_object(g_cls_opaque, sizeof(CfUuidObj)));
+    std::memcpy(u->bytes, bytes.b, 16);
+    return u;
+}
 CfUuidBytes compat_cf_uuid_get_bytes(void* uuid) {
     CfUuidBytes r{};
     if (uuid) std::memcpy(r.b, static_cast<CfUuidObj*>(uuid)->bytes, 16);
@@ -2993,6 +2998,13 @@ int32_t compat_io_registry_child_iterator(uint32_t entry, const char*, uint32_t*
     if (it) *it = io_make_iterator(std::move(items));
     return 0;
 }
+// IORegistryEntryCreateIterator(entry, plane, options, iterator): kIORegistryIterateRecursively 1 (nothing here has
+// grandchildren), kIORegistryIterateParents 2 (no parents are modelled).
+int32_t io_registry_entry_create_iterator(uint32_t entry, const char* plane, uint32_t options, uint32_t* it) {
+    if ((options & 2) == 0) return compat_io_registry_child_iterator(entry, plane, it);
+    if (it) *it = io_make_iterator({});
+    return 0;
+}
 void* compat_io_registry_search_property(uint32_t entry, const char*, void* key, void*, uint32_t) {
     void* d = io_entry_properties(entry);
     if (!d) return nullptr;
@@ -3475,8 +3487,30 @@ static SteamDrmIface g_steam_user_sentinel;
 static SteamDrmIface g_steam_client_sentinel;
 int32_t compat_steam_drm_handle();
 uint64_t compat_steam_drm_steamid(void*);
-void* compat_steam_drm_user_iface() { return g_steam_drm_free ? (void*)&g_steam_user_sentinel : nullptr; }
-void* compat_steam_drm_client() { return g_steam_drm_free ? (void*)&g_steam_client_sentinel : nullptr; }
+// Without Steam the questions below are answered with 0 or NULL. The first of each kind is logged: a program that stops over
+// such an answer looked in its log like one that never asked.
+void* steam_none(const char* what, const void* caller) {
+    log_once(what, caller, "no Steam client here, answered with 0 / NULL");
+    return nullptr;
+}
+// For those a program may ask in every frame.
+#define STEAM_NONE(what)                                                         \
+    do {                                                                         \
+        static std::atomic<bool> s_told{false};                                  \
+        if (!s_told.load(std::memory_order_relaxed) && !s_told.exchange(true)) { \
+            steam_none(what, __builtin_return_address(0));                       \
+        }                                                                        \
+    } while (0)
+void* compat_steam_drm_user_iface() {
+    if (g_steam_drm_free) return &g_steam_user_sentinel;
+    STEAM_NONE("SteamUser");
+    return nullptr;
+}
+void* compat_steam_drm_client() {
+    if (g_steam_drm_free) return &g_steam_client_sentinel;
+    STEAM_NONE("SteamClient");
+    return nullptr;
+}
 // "SteamUser023" and not "SteamUserStats..."
 bool steam_version_of(const char* version, const char* name) {
     const size_t n = std::strlen(name);
@@ -3518,10 +3552,24 @@ void compat_steam_unregister_callback(void* object) {
 void compat_steam_run_callbacks() {
     if (g_steam_drm_free) steam_input_run_callbacks();
 }
-int32_t compat_steam_drm_handle() { return g_steam_drm_free ? 1 : 0; }
-void* compat_steam_drm_iface() { return g_steam_drm_free ? (void*)&g_steam_drm_sentinel : nullptr; }
-void* compat_steam_drm_iface1(const char* version) { return steam_drm_iface_for(version); }
-void* compat_steam_drm_iface2(int32_t, const char* version) { return steam_drm_iface_for(version); }
+int32_t compat_steam_drm_handle() {
+    if (g_steam_drm_free) return 1;
+    STEAM_NONE("SteamAPI_GetHSteamUser / SteamAPI_GetHSteamPipe");
+    return 0;
+}
+void* compat_steam_drm_iface() {
+    if (g_steam_drm_free) return &g_steam_drm_sentinel;
+    STEAM_NONE("SteamFriends / SteamUtils / SteamApps or another interface");
+    return nullptr;
+}
+#undef STEAM_NONE
+// By the version the game was built with ("SteamUser023"): the header's own SteamUser() and its kin come here.
+void* compat_steam_drm_iface1(const char* version) {
+    return g_steam_drm_free ? steam_drm_iface_for(version) : steam_none(version ? version : "(no version)", __builtin_return_address(0));
+}
+void* compat_steam_drm_iface2(int32_t, const char* version) {
+    return g_steam_drm_free ? steam_drm_iface_for(version) : steam_none(version ? version : "(no version)", __builtin_return_address(0));
+}
 // Steamworks.NET's CSteamAPIContext.Init() asks the ISteamClient for every interface through the flat accessor
 // SteamAPI_ISteamClient_GetISteam<Iface>(ISteamClient*, HSteamUser, HSteamPipe, version) (a few take only the pipe --
 // the unread integer is harmless on arm64). Hand each the sentinel so Init() stores non-null interface pointers and
@@ -4094,8 +4142,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         CfNumberValue v;
         return n && cf_number_value(n, &v) && v.is_float ? 1 : 0;
     });
-    // CFStringGetSystemEncoding: kCFStringEncodingMacRoman (0), what macOS answers for the common locales; the strings
-    // of this runtime are converted from and to UTF-8 whatever encoding a caller then names for ASCII text.
+    // CFStringGetSystemEncoding: kCFStringEncodingMacRoman (0), what macOS answers for the common locales. The string
+    // functions convert from and to it, all but an absolute path, which stays UTF-8 (frameworks_core.hpp).
     reg("CoreFoundation", "_CFStringGetSystemEncoding", +[]() -> uint32_t { return 0; });
     reg("CoreFoundation", "_CFArrayGetValues", +[](void* a, long location, long length, const void** values) {
         if (!a || !values || location < 0 || length <= 0 || cf_kind_of(a) != CfKind::kArray) return;
@@ -5110,6 +5158,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFLocaleCopyCurrent", &compat_cf_locale_copy_current);
     reg(cf, "_CFLocaleGetValue", &compat_cf_locale_get_value);
     reg(cf, "_CFUUIDCreate", &compat_cf_uuid_create);
+    reg(cf, "_CFUUIDCreateFromUUIDBytes", &cf_uuid_create_from_bytes);
     reg(cf, "_CFUUIDGetUUIDBytes", &compat_cf_uuid_get_bytes);
     reg(cf, "_CFUUIDGetConstantUUIDWithBytes", &compat_cf_uuid_constant);
     // macOS 15.5's CoreFoundation (a double, not a string); 0 reads as a system older than any.
@@ -5443,6 +5492,21 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
     reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
     reg(cv, "_CVMetalTextureGetTexture", &av::metal_texture_of);
+    // The same for OpenGL, not here: kCVReturnUnsupported and no texture. Unresolved, the 0 of both calls meant success
+    // and the results were never written. Unity's player links to them.
+    reg(cv, "_CVOpenGLTextureCacheCreate", +[](void*, void*, void*, void*, void*, void** cache) -> int32_t {
+        UE4_ONCE("CVOpenGLTextureCacheCreate", "not available (kCVReturnUnsupported)");
+        if (cache) *cache = nullptr;
+        return -6663;
+    });
+    reg(cv, "_CVOpenGLTextureCacheCreateTextureFromImage", +[](void*, void*, void*, void*, void** texture) -> int32_t {
+        if (texture) *texture = nullptr;
+        return -6663;
+    });
+    reg(cv, "_CVOpenGLTextureCacheFlush", +[](void*, uint64_t) {});
+    reg(cv, "_CVOpenGLTextureCacheRelease", +[](void*) {});
+    reg(cv, "_CVOpenGLTextureGetName", +[](void*) -> uint32_t { return 0; });
+    reg(cv, "_CVOpenGLTextureGetTarget", +[](void*) -> uint32_t { return 0; });
     // Pixel buffers of AVPlayerItemVideoOutput (frameworks/av_media): NV12 (plane 0 luma, plane 1 CbCr) or BGRA (not
     // planar), as the output was asked for. Anything else (no other source of pixel buffers here) reads as an empty one.
     static auto view = +[](const void* pb) -> av::PixelBufferView {
@@ -5539,6 +5603,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(io, "_IORegistryEntryGetPath", &io_registry_entry_get_path);
     reg(io, "_IORegistryEntryGetParentEntry", &io_registry_entry_get_parent);
     reg(io, "_IORegistryEntryGetChildIterator", &compat_io_registry_child_iterator);
+    reg(io, "_IORegistryEntryCreateIterator", &io_registry_entry_create_iterator);
     reg(io, "_IORegistryEntryGetRegistryEntryID", &compat_io_registry_entry_id);
     reg(io, "_IOServiceOpen", &compat_io_service_open);
     reg(io, "_IOServiceClose", +[](uint32_t) -> int32_t { return 0; });

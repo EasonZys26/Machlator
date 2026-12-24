@@ -481,9 +481,9 @@ long cf_string_max_size_for_enc(long len, uint32_t) { return len * 4 + 4; }
 // converts the UTF-16 units in range, returns how many were converted and puts the byte count in *usedBufLen. With
 // buffer NULL it only measures (maxBufLen ignored); otherwise it stops before a character that does not fit. A
 // character the encoding cannot hold becomes lossByte, or ends the conversion when lossByte is 0. Encodings: UTF-8,
-// ASCII, ISO Latin 1, UTF-16 (kCFStringEncodingUnicode in host order, with a BOM when isExternalRepresentation; BE;
-// LE). Any other is logged once and converted as UTF-8. Until the runtime audit of 2026-11-30 it copied UTF-8 bytes at
-// byte offsets whatever the encoding.
+// ASCII, ISO Latin 1, MacRoman, UTF-16 (kCFStringEncodingUnicode in host order, with a BOM when isExternalRepresentation;
+// BE; LE), UTF-32. Any other is logged once and converted as UTF-8. Until the runtime audit of 2026-11-30 it copied UTF-8
+// bytes at byte offsets whatever the encoding.
 long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss_byte, bool external, uint8_t* buf,
                          long max_len, long* used) {
     const std::u16string u = cf_string_utf16(s);
@@ -496,13 +496,15 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
         loc = std::min(std::max(loc, 0L), size);
         len = std::min(std::max(len, 0L), size - loc);
     }
-    enum class Out { kUtf8, kAscii, kLatin1, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
+    enum class Out { kUtf8, kAscii, kLatin1, kMacRoman, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
     Out mode = Out::kUtf8;
     bool bom = false;
     switch (enc) {
         case 0x08000100: mode = Out::kUtf8; break;                     // kCFStringEncodingUTF8
         case 0x0600: mode = Out::kAscii; break;                        // kCFStringEncodingASCII
         case 0x0201: mode = Out::kLatin1; break;                       // kCFStringEncodingISOLatin1
+        // kCFStringEncodingMacRoman, what CFStringGetSystemEncoding answers; an absolute path stays UTF-8.
+        case 0: mode = !u.empty() && u[0] == u'/' ? Out::kUtf8 : Out::kMacRoman; break;
         case 0x0100: mode = Out::kUtf16Le; bom = external; break;     // kCFStringEncodingUnicode / UTF16, host order
         case 0x10000100: mode = Out::kUtf16Be; break;                  // kCFStringEncodingUTF16BE
         case 0x14000100: mode = Out::kUtf16Le; break;                  // kCFStringEncodingUTF16LE
@@ -568,6 +570,9 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
                     break;
                 case Out::kLatin1:
                     if (c < 0x100) bytes[n++] = static_cast<uint8_t>(c);
+                    break;
+                case Out::kMacRoman:
+                    if (const int b = mac_roman_byte(c); b >= 0) bytes[n++] = static_cast<uint8_t>(b);
                     break;
                 case Out::kUtf16Le:
                     bytes[n++] = static_cast<uint8_t>(c & 0xFF);

@@ -1359,8 +1359,10 @@ void deliver_pending_window_events() {
 }
 
 // --- CF C API ---
-void* cf_string_create_cstr(void*, const char* cstr, uint32_t) {
-    return make_nsstring(cstr ? cstr : "");
+// The encoding matters for MacRoman (0) alone here; the bytes of any other are taken as UTF-8.
+void* cf_string_create_cstr(void*, const char* cstr, uint32_t enc) {
+    if (!cstr) return make_nsstring("");
+    return make_nsstring(enc == 0 ? mac_roman_to_utf8(cstr) : std::string(cstr));
 }
 // CFStringCreateWithBytes honours the encoding (until 0.1.78 the bytes were always taken as UTF-8). Unreal's
 // FString -> CFString conversion (TCHARToCFString) passes UTF-32LE: a path like "/storage/..." became "/" followed by
@@ -1382,8 +1384,11 @@ void* cf_string_create_bytes(void*, const uint8_t* bytes, long num_bytes, uint32
     const size_t n = static_cast<size_t>(num_bytes);
     std::string out;
     switch (enc) {
-        case 0x08000100: case 0x0600: case 0: case 0x0BFF:  // UTF-8, ASCII, MacRoman (ASCII part), NonLossyASCII
+        case 0x08000100: case 0x0600: case 0x0BFF:  // UTF-8, ASCII, NonLossyASCII
             out.assign(reinterpret_cast<const char*>(bytes), n);
+            break;
+        case 0:  // MacRoman: read as UTF-8 until 0.6.3
+            out = mac_roman_to_utf8({reinterpret_cast<const char*>(bytes), n});
             break;
         case 0x0201: case 0x0500:  // ISOLatin1, WindowsLatin1
             for (size_t i = 0; i < n; ++i) cf_put_utf8(out, bytes[i]);
@@ -1459,11 +1464,12 @@ const char* cf_string_get_cstr_ptr(void* s) {
 // caller requesting kCFStringEncodingUnicode (0x0100, UTF-16) received UTF-8 bytes and decoded them as garbage UTF-16.
 const char* cf_string_get_cstr_ptr_enc(void* s, uint32_t enc) {
     if (!s || !cf_is_string(s)) return nullptr;
-    const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0 || enc == 0x0BFF;
+    const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0x0BFF;
     if (utf8_compat) return cf_string_get_cstr_ptr(s);
-    // For ASCII-only strings, ISO/Windows Latin-1 matches UTF-8 bytes directly; otherwise let caller fall back.
-    if (enc == 0x0201 || enc == 0x0500) {
+    // For ASCII-only strings, ISO/Windows Latin-1 and MacRoman match UTF-8 bytes directly; otherwise let caller fall back.
+    if (enc == 0x0201 || enc == 0x0500 || enc == 0) {
         const char* p = cf_string_get_cstr_ptr(s);
+        if (enc == 0 && mac_roman_keeps_utf8(p)) return p;
         for (const unsigned char* c = reinterpret_cast<const unsigned char*>(p); *c; ++c) {
             if (*c >= 0x80) return nullptr;
         }
@@ -1504,7 +1510,11 @@ void cf_string_append_cstring(void* str, const char* cstr, uint32_t encoding) {
         }
         return;
     }
-    if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0 && encoding != 0x0BFF) {
+    if (encoding == 0) {  // MacRoman; a path stays UTF-8 as it grows
+        o->utf8.append(mac_roman_keeps_utf8(o->utf8) ? std::string(cstr) : mac_roman_to_utf8(cstr));
+        return;
+    }
+    if (encoding != 0x08000100 && encoding != 0x0600 && encoding != 0x0BFF) {
         static std::atomic<int> s_logged{0};
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             MLR_LOGW(kTag, "CFStringAppendCString: encoding 0x%x appended as UTF-8, caller %p", encoding,
@@ -1543,6 +1553,18 @@ bool cf_string_get_cstr(void* s, char* buf, long buf_sz, uint32_t enc) {
         buf[u.size()] = 0;
         return true;
     }
+    std::string str = extract_cfstring(s);
+    if (enc == 0 && !mac_roman_keeps_utf8(str)) {  // MacRoman: UTF-8 bytes until 0.6.3
+        const std::u16string u = utf8_to_utf16(str);
+        if (static_cast<long>(u.size() + 1) > buf_sz) return false;
+        for (size_t i = 0; i < u.size(); ++i) {
+            const int b = mac_roman_byte(u[i]);
+            if (b < 0) return false;  // as for a character Latin-1 does not have
+            buf[i] = static_cast<char>(b);
+        }
+        buf[u.size()] = 0;
+        return true;
+    }
     const bool utf8_compat = enc == 0x08000100 || enc == 0x0600 || enc == 0 || enc == 0x0BFF;
     if (!utf8_compat) {
         static std::atomic<int> s_logged{0};
@@ -1551,10 +1573,30 @@ bool cf_string_get_cstr(void* s, char* buf, long buf_sz, uint32_t enc) {
                      __builtin_return_address(0));
         }
     }
-    std::string str = extract_cfstring(s);
     if (static_cast<long>(str.size() + 1) > buf_sz) return false;
     std::memcpy(buf, str.c_str(), str.size() + 1);
     return true;
+}
+// CFStringGetFileSystemRepresentation(string, buffer, maxBufLen): the path as a C string, false when it does not fit with
+// its terminating zero. UTF-8 as it is, like -getFileSystemRepresentation:maxLength: here: macOS takes the accents apart
+// (for HFS+), Android's file names are the bytes they were made with.
+bool cf_string_get_file_system_representation(void* s, char* buf, long max_len) {
+    if (!s || !buf || max_len <= 0) return false;
+    std::string made;
+    const std::string_view path = cf_string_view(s, made);
+    if (static_cast<long>(path.size()) >= max_len) return false;
+    std::memcpy(buf, path.data(), path.size());
+    buf[path.size()] = 0;
+    return true;
+}
+// CFStringGetMaximumSizeOfFileSystemRepresentation(string): room for the above with the zero, by Apple's own formula: three
+// bytes a unit for an ASCII string, nine for any other (its accents taken apart).
+long cf_string_max_file_system_representation(void* s) {
+    if (!s) return 1;
+    std::string made;
+    const std::string_view path = cf_string_view(s, made);
+    const bool ascii = std::all_of(path.begin(), path.end(), [](char c) { return static_cast<uint8_t>(c) < 0x80; });
+    return cf_string_get_length(s) * (ascii ? 3 : 9) + 1;
 }
 
 // callbacks: NULL = the array does not own its values; anything else is kCFTypeArrayCallBacks here, and the array
@@ -4035,6 +4077,40 @@ std::string utf16_to_utf8(const char16_t* u, size_t n) {
         append_utf8(out, cp);
     }
     return out;
+}
+
+// The upper half of MacRoman as Apple maps it since Mac OS 8.5 (0xDB is the euro sign, 0xF0 the apple in the private use
+// area). The lower half is ASCII.
+constexpr char16_t kMacRomanHigh[128] = {
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, 0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, 0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7};
+
+bool mac_roman_keeps_utf8(std::string_view utf8) { return !utf8.empty() && utf8[0] == '/'; }
+
+std::string mac_roman_to_utf8(std::string_view bytes) {
+    const bool ascii = std::all_of(bytes.begin(), bytes.end(), [](char c) { return static_cast<uint8_t>(c) < 0x80; });
+    if (ascii || (mac_roman_keeps_utf8(bytes) && utf8_to_utf16(bytes).find(u'\uFFFD') == std::u16string::npos)) {
+        return std::string(bytes);
+    }
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const char c : bytes) {
+        const auto b = static_cast<uint8_t>(c);
+        append_utf8(out, b < 0x80 ? b : kMacRomanHigh[b - 0x80]);
+    }
+    return out;
+}
+
+int mac_roman_byte(char16_t unit) {
+    if (unit < 0x80) return unit;
+    const auto* const at = std::find(std::begin(kMacRomanHigh), std::end(kMacRomanHigh), unit);
+    return at != std::end(kMacRomanHigh) ? 0x80 + static_cast<int>(at - kMacRomanHigh) : -1;
 }
 
 void cf_log_once_per_class(const char* what, const void* obj, const void* caller) {
@@ -7642,6 +7718,36 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         reinterpret_cast<void*>(+[](void*) -> void* {
             return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
         }));
+    // CFNetwork's questions about proxies, the same answer: there is none. Unity's web requests ask before each server
+    // (Unity 6: Football Manager 26's log); unresolved, they got NULL where macOS always has a dictionary.
+    const auto reg_net = [&](const char* name, auto ptr) {
+        resolver.register_host_library_symbol("CFNetwork", name, reinterpret_cast<void*>(ptr));
+    };
+    // The caller compares the type it finds with these constants, some by address: each is one object.
+    for (const char* sym : {"_kCFProxyTypeKey", "_kCFProxyHostNameKey", "_kCFProxyPortNumberKey", "_kCFProxyAutoConfigurationURLKey",
+                            "_kCFProxyAutoConfigurationJavaScriptKey", "_kCFProxyUsernameKey", "_kCFProxyPasswordKey", "_kCFProxyTypeNone",
+                            "_kCFProxyTypeHTTP", "_kCFProxyTypeHTTPS", "_kCFProxyTypeSOCKS", "_kCFProxyTypeFTP",
+                            "_kCFProxyTypeAutoConfigurationURL", "_kCFProxyTypeAutoConfigurationJavaScript"}) {
+        reg_net(sym, new void*(framework_string_constant(sym + 1)));
+    }
+    reg_net("_CFNetworkCopySystemProxySettings", +[]() -> void* { return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr); });
+    // CFNetworkCopyProxiesForURL(url, settings): the proxies to try in order, here one entry that says "straight".
+    reg_net("_CFNetworkCopyProxiesForURL", +[](void*, void*) -> void* {
+        static int s_holds = 0;  // any callbacks: the containers hold what is put into them
+        void* const direct = cf_dict_create_mutable(nullptr, 0, &s_holds, &s_holds);
+        cf_dict_set_value(direct, framework_string_constant("kCFProxyTypeKey"), framework_string_constant("kCFProxyTypeNone"));
+        const void* list[] = {direct};
+        void* const proxies = cf_array_create(nullptr, list, 1, &s_holds);
+        objc::release_object(static_cast<objc::ObjcObject*>(direct));  // the array holds it
+        return proxies;
+    });
+    // CFNetworkCopyProxiesForAutoConfigurationScript(script, url, error): a script (PAC) cannot be run here. The settings
+    // above never name one, so only a program with a script of its own gets here.
+    reg_net("_CFNetworkCopyProxiesForAutoConfigurationScript", +[](void*, void*, void** error) -> void* {
+        MLR_LOGW(kTag, "CFNetworkCopyProxiesForAutoConfigurationScript: no scripts here, answered with an error");
+        if (error) *error = make_error(framework_string_constant("kCFErrorDomainCFNetwork"), 308 /* kCFErrorPACFileError */, nullptr);
+        return nullptr;
+    });
 
     reg_cf("_kCFBooleanTrue", &g_cf_boolean_true_ptr);
     reg_cf("_kCFBooleanFalse", &g_cf_boolean_false_ptr);
@@ -7654,6 +7760,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFStringGetCStringPtr", &cf_string_get_cstr_ptr_enc);
     reg_cf("_CFStringGetLength", &cf_string_get_length);
     reg_cf("_CFStringGetCString", &cf_string_get_cstr);
+    reg_cf("_CFStringGetFileSystemRepresentation", &cf_string_get_file_system_representation);
+    reg_cf("_CFStringGetMaximumSizeOfFileSystemRepresentation", &cf_string_max_file_system_representation);
     reg_cf("_CFStringCreateMutable", &cf_string_create_mutable);
     reg_cf("_CFStringAppendCString", &cf_string_append_cstring);
     reg_cf("_CFStringNormalize", &cf_string_normalize);

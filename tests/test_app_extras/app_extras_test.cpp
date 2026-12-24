@@ -750,6 +750,122 @@ static void test_text_alert() {
     fw::set_text_prompt_sink(nullptr);
 }
 
+// MacRoman (encoding 0) against Python's table, both ways and through every function that takes an encoding; an absolute
+// path stays UTF-8. A path as a C string.
+static void test_core_strings(const std::string& dir) {
+    const char* cf = "CoreFoundation";
+    const auto with_bytes = sym<void* (*)(void*, const void*, long, uint32_t, bool)>(cf, "_CFStringCreateWithBytes");
+    const auto with_cstring = sym<void* (*)(void*, const char*, uint32_t)>(cf, "_CFStringCreateWithCString");
+    const auto append = sym<void (*)(void*, const char*, uint32_t)>(cf, "_CFStringAppendCString");
+    const auto get_cstring = sym<bool (*)(void*, char*, long, uint32_t)>(cf, "_CFStringGetCString");
+    const auto get_pointer = sym<const char* (*)(void*, uint32_t)>(cf, "_CFStringGetCStringPtr");
+    const auto get_bytes = sym<long (*)(void*, long, long, uint32_t, uint8_t, bool, uint8_t*, long, long*)>(cf, "_CFStringGetBytes");
+    const std::string table = file_text(dir + "/macroman.txt");
+    std::string upper;
+    for (int b = 128; b < 256; ++b) upper.push_back(static_cast<char>(b));
+    CHECK(!table.empty());
+    void* all = with_bytes(nullptr, upper.data(), 128, 0, false);
+    CHECK_TEXT(text(all), table);
+    CHECK_TEXT(text(with_cstring(nullptr, upper.c_str(), 0)), table);
+    void* grown = sym<void* (*)(void*, long)>(cf, "_CFStringCreateMutable")(nullptr, 0);
+    append(grown, "a", 0);
+    append(grown, upper.c_str(), 0);
+    CHECK_TEXT(text(grown), "a" + table);
+    char buf[512];
+    CHECK(get_cstring(all, buf, 129, 0) && upper == buf);
+    CHECK(!get_cstring(all, buf, 128, 0));  // no room for the zero
+    CHECK(!get_pointer(all, 0));
+    long used = 0;
+    CHECK(get_bytes(all, 0, 128, 0, 0, false, reinterpret_cast<uint8_t*>(buf), sizeof(buf), &used) == 128 && used == 128);
+    CHECK(std::string(buf, 128) == upper);
+    // A character MacRoman does not have: refused, replaced, or the end of the conversion.
+    void* russian = str("a\xD0\xBC" "b");
+    CHECK(!get_cstring(russian, buf, sizeof(buf), 0));
+    CHECK(get_bytes(russian, 0, 3, 0, '?', false, reinterpret_cast<uint8_t*>(buf), sizeof(buf), &used) == 3 && std::string(buf, 3) == "a?b");
+    CHECK(get_bytes(russian, 0, 3, 0, 0, false, nullptr, 0, &used) == 1 && used == 1);
+    // ASCII is itself, a path is UTF-8.
+    CHECK(get_cstring(str("plain"), buf, sizeof(buf), 0) && std::string(buf) == "plain" && std::string(get_pointer(str("plain"), 0)) == "plain");
+    const std::string path = "/games/\xD0\xBC\xC3\xA9/data";
+    CHECK(get_cstring(str(path), buf, sizeof(buf), 0) && path == buf);
+    CHECK(get_pointer(str(path), 0) && path == get_pointer(str(path), 0));
+    CHECK(get_bytes(str(path), 0, 14, 0, 0, false, reinterpret_cast<uint8_t*>(buf), sizeof(buf), &used) == 14 && std::string(buf, static_cast<size_t>(used)) == path);
+    CHECK_TEXT(text(with_cstring(nullptr, path.c_str(), 0)), path);
+    CHECK_TEXT(text(with_bytes(nullptr, "/caf\x8E", 5, 0, false)), "/caf\xC3\xA9");  // no UTF-8: MacRoman after all
+    CHECK_TEXT(text(with_cstring(nullptr, "\xD0\xBC", 0x08000100)), "\xD0\xBC");
+
+    const auto file_name = sym<bool (*)(void*, char*, long)>(cf, "_CFStringGetFileSystemRepresentation");
+    const auto room = sym<long (*)(void*)>(cf, "_CFStringGetMaximumSizeOfFileSystemRepresentation");
+    const long n = static_cast<long>(path.size());
+    std::memset(buf, 'x', sizeof(buf));
+    CHECK(file_name(str(path), buf, n + 1) && path == buf && buf[n + 1] == 'x');
+    CHECK(!file_name(str(path), buf, n) && !file_name(str(path), nullptr, 100) && !file_name(str(path), buf, 0) && !file_name(nullptr, buf, 100));
+    CHECK(file_name(str(""), buf, 1) && buf[0] == '\0');
+    CHECK(room(str("/games")) == 19 && room(str(path)) == 14 * 9 + 1 && room(str("")) == 1 && room(nullptr) == 1);
+
+    // CFPropertyListCreateFromXMLData: +1 list or +1 reason, by its mutability option.
+    const auto from_xml = sym<void* (*)(void*, void*, uint64_t, void**)>(cf, "_CFPropertyListCreateFromXMLData");
+    const auto references = sym<long (*)(const void*)>(cf, "_CFGetRetainCount");
+    void* error = reinterpret_cast<void*>(1);
+    void* data = data_of(file_text(dir + "/lists.plist"));
+    void* list = from_xml(nullptr, data, 0, &error);
+    CHECK(list && !error && references(list) == 1);
+    if (list) check_list(__LINE__, list);
+    CHECK_TEXT(write_list(from_xml(nullptr, data_of(file_text(dir + "/lists.bin")), 0, nullptr), 100), write_list(list, 100));
+    void* changeable = from_xml(nullptr, data_of("<plist><dict><key>a</key><string>b</string></dict></plist>"), 1, nullptr);
+    sym<void (*)(void*, const void*, const void*)>(cf, "_CFDictionarySetValue")(changeable, str("c"), str("d"));
+    CHECK_TEXT(text(msg(changeable, "objectForKey:", str("c"))), "d");
+    for (void* bad : {data_of("not a list"), data_of(""), static_cast<void*>(nullptr), str("no data")}) {
+        error = nullptr;
+        CHECK(!from_xml(nullptr, bad, 0, &error) && error && references(error) == 1 && !text(error).empty());
+        CHECK(!from_xml(nullptr, bad, 0, nullptr));
+    }
+}
+
+static int64_t live_objects();
+// No proxy, said the way CFNetwork says it, and the two-step message box.
+static void test_no_proxies() {
+    const char* net = "CFNetwork";
+    const auto references = sym<long (*)(const void*)>("CoreFoundation", "_CFGetRetainCount");
+    const auto release = sym<void (*)(void*)>("CoreFoundation", "_CFRelease");
+    void* settings = sym<void* (*)()>(net, "_CFNetworkCopySystemProxySettings")();
+    CHECK(fw::cf_kind_of(settings) == fw::CfKind::kDictionary && msg<uint64_t>(settings, "count") == 0 && references(settings) == 1);
+    const auto for_url = sym<void* (*)(void*, void*)>(net, "_CFNetworkCopyProxiesForURL");
+    void* url = msg(cls("NSURL"), "URLWithString:", str("https://example.com/"));
+    const int64_t before = live_objects();
+    void* list = for_url(url, settings);
+    CHECK(fw::cf_kind_of(list) == fw::CfKind::kArray && references(list) == 1);
+    CHECK(sym<long (*)(void*)>("CoreFoundation", "_CFArrayGetCount")(list) == 1);
+    void* first = const_cast<void*>(sym<const void* (*)(void*, long)>("CoreFoundation", "_CFArrayGetValueAtIndex")(list, 0));
+    const auto value = sym<const void* (*)(void*, const void*)>("CoreFoundation", "_CFDictionaryGetValue");
+    CHECK(references(first) == 1);
+    CHECK(value(first, constant(net, "_kCFProxyTypeKey")) == constant(net, "_kCFProxyTypeNone"));  // the constant itself
+    CHECK(value(first, constant(net, "_kCFProxyHostNameKey")) == nullptr);
+    CHECK(constant(net, "_kCFProxyTypeNone") != constant(net, "_kCFProxyTypeHTTP"));
+    release(list);
+    CHECK(live_objects() == before);
+    void* error = nullptr;
+    const auto by_script = sym<void* (*)(void*, void*, void**)>(net, "_CFNetworkCopyProxiesForAutoConfigurationScript");
+    CHECK(!by_script(str("function FindProxyForURL() {}"), url, &error) && msg<int64_t>(error, "code") == 308);
+    CHECK_TEXT(text(msg(error, "domain")), "kCFErrorDomainCFNetwork");
+    CHECK(!by_script(nullptr, nullptr, nullptr));
+    release(settings);
+
+    const auto box = sym<void* (*)(void*, double, uint64_t, int32_t*, void*)>("CoreFoundation", "_CFUserNotificationCreate");
+    void* texts = msg(cls("NSMutableDictionary"), "dictionary");
+    msg<void>(texts, "setObject:forKey:", str("Fatal error"), constant("CoreFoundation", "_kCFUserNotificationAlertHeaderKey"));
+    msg<void>(texts, "setObject:forKey:", str("No plugin"), constant("CoreFoundation", "_kCFUserNotificationAlertMessageKey"));
+    msg<void>(texts, "setObject:forKey:", str("Quit"), constant("CoreFoundation", "_kCFUserNotificationDefaultButtonTitleKey"));
+    int32_t failed = 7;
+    g_log.clear();
+    void* shown = box(nullptr, 0.0, 0, &failed, texts);
+    CHECK(shown && failed == 0 && references(shown) == 1);
+    CHECK(g_log.find("'Fatal error' | 'No plugin' | buttons: 'Quit' '' ''") != std::string::npos);
+    uint64_t response = 9;
+    CHECK(sym<int32_t (*)(void*, double, uint64_t*)>("CoreFoundation", "_CFUserNotificationReceiveResponse")(shown, 0.0, &response) == 0 && response == 0);
+    release(shown);
+    CHECK(box(nullptr, 0.0, 0, nullptr, nullptr) != nullptr);
+}
+
 static void test_core_functions() {
     const auto create = sym<void* (*)(void*)>("CoreGraphics", "_CGColorSpaceCreateWithName");
     const auto name = sym<void* (*)(void*)>("CoreGraphics", "_CGColorSpaceGetName");
@@ -1932,6 +2048,8 @@ int main(int argc, char** argv) {
     test_open_panel();
     test_text_alert();
     test_core_functions();
+    test_core_strings(std::string(argv[1]) + "/..");
+    test_no_proxies();
     test_storyboard();
     test_code_storyboard();
     test_quick_clicks();

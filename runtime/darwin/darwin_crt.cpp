@@ -2226,6 +2226,9 @@ void register_darwin_symbols(
     reg("_erfc", static_cast<double (*)(double)>(&::erfc));
     reg("_erff", &::erff);
     reg("_erfcf", &::erfcf);
+    // The logarithm of |gamma(x)|, its sign (1 or -1) through the pointer: the same calls on both systems.
+    reg("_lgamma_r", static_cast<double (*)(double, int*)>(&::lgamma_r));
+    reg("_lgammaf_r", static_cast<float (*)(float, int*)>(&::lgammaf_r));
     reg("_hypotf", +[](float a, float b) -> float { return std::hypot(a, b); });
     reg("_tanhf", +[](float a) -> float { return std::tanh(a); });
     reg("_logbf", +[](float a) -> float { return std::logb(a); });

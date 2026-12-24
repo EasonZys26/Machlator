@@ -84,6 +84,27 @@ int32_t cf_user_notification_display_alert(double, uint64_t flags, void*, void*,
     if (response) *response = 0;  // kCFUserNotificationDefaultResponse
     return 0;
 }
+// CFUserNotificationCreate(allocator, timeout, flags, error, dictionary): the same box in two steps, its texts in a
+// dictionary. The object stands for the box (the caller releases it) and CFUserNotificationReceiveResponse, which waits
+// for the user's click on macOS, answers the default button at once. Unity's player links to both; unresolved, a message
+// box would have left the function's name in the log and not what it said.
+void* cf_user_notification_create(void*, double, uint64_t flags, int32_t* error, void* texts) {
+    const auto text = [&](const char* key) {
+        const void* v = nullptr;
+        const bool found = texts && cf_kind_of(texts) == CfKind::kDictionary &&
+                           cf_dict_get_value_if_present(texts, framework_string_constant(key), &v);
+        return found && cf_is_string(v) ? cf_string_utf8(v) : std::string();
+    };
+    MLR_LOGW(kTag, "CFUserNotificationCreate (flags 0x%llx, not shown on the phone): '%s' | '%s' | buttons: '%s' '%s' '%s' "
+             "-> the first one", static_cast<unsigned long long>(flags), text("AlertHeader").c_str(), text("AlertMessage").c_str(),
+             text("DefaultButtonTitle").c_str(), text("AlternateButtonTitle").c_str(), text("OtherButtonTitle").c_str());
+    if (error) *error = 0;
+    return objc::alloc_object(objc::lookup_class("NSObject"), sizeof(objc::ObjcObject));
+}
+int32_t cf_user_notification_receive_response(void*, double, uint64_t* response) {
+    if (response) *response = 0;  // kCFUserNotificationDefaultResponse
+    return 0;
+}
 void* key_object(const DictStore& kv, const std::string& k);
 void cf_dict_put(void* dict, const void* key, const void* value, bool replace) {
     if (!dict) return;
@@ -5168,6 +5189,15 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     reg_cf("_CFDictionaryCreateMutableCopy", &cf_dict_create_mutable_copy);
     reg_cf("_CFAbsoluteTimeGetCurrent", &reference_date_now);
     reg_cf("_CFUserNotificationDisplayAlert", &cf_user_notification_display_alert);
+    reg_cf("_CFUserNotificationCreate", &cf_user_notification_create);
+    reg_cf("_CFUserNotificationReceiveResponse", &cf_user_notification_receive_response);
+    for (const auto& [sym, text] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"_kCFUserNotificationAlertHeaderKey", "AlertHeader"}, {"_kCFUserNotificationAlertMessageKey", "AlertMessage"},
+             {"_kCFUserNotificationDefaultButtonTitleKey", "DefaultButtonTitle"},
+             {"_kCFUserNotificationAlternateButtonTitleKey", "AlternateButtonTitle"},
+             {"_kCFUserNotificationOtherButtonTitleKey", "OtherButtonTitle"}}) {
+        reg_cf(sym, new void*(framework_string_constant(text)));
+    }
     reg_cf("_CFDictionarySetValue", &cf_dict_set_value);
     reg_cf("_CFDictionaryAddValue", &cf_dict_add_value);
     reg_cf("_CFDictionaryRemoveValue", &cf_dict_remove_value);
