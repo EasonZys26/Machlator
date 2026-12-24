@@ -1597,6 +1597,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         has_buffer_marker_ = has_device_fault_ = has_dyn_depth_clamp_ = has_exec_props_ = false;
         has_raster_order_color_ = has_gpl_ = gpl_fast_linking_ = has_module_ids_ = false;
         has_img_compression_query_ = has_image_atomic64_ = has_ray_query_ = false;
+        has_a8_format_ = has_barycentric_ = has_mesh_shaders_ = false;
+        mesh_off_reason_ = "the graphics driver refused the device with its extensions";
         has_dmabuf_export_ = has_memory_fd_ = has_cs_derivatives_ = has_android_buffers_ = false;
         sparse_heaps_ = placed_maps_ = unmap_reserve_ = ubo_cbuffers_ = ubo_cbuffers_exact_ = false;
         vrs_size_ = 0;
