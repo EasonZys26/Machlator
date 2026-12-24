@@ -62,6 +62,7 @@
 #include "guest_pthread.hpp"
 #include "icmp_dgram.hpp"
 #include "darwin_libarchive.hpp"
+#include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
 
 namespace machlator::darwin {
@@ -498,8 +499,10 @@ int sem_post_impl(void* s) {
         set_err(kDarwinEINVAL);
         return -1;
     }
-    n->value.fetch_add(1, std::memory_order_release);
-    if (n->waiters.load(std::memory_order_acquire)) futex_wake(&n->value, 1);
+    // Both seq_cst: with less the load may pass the count, a waiter that counted itself in between then finds 0 and sleeps,
+    // and nobody wakes it.
+    n->value.fetch_add(1, std::memory_order_seq_cst);
+    if (n->waiters.load(std::memory_order_seq_cst)) futex_wake(&n->value, 1);
     return 0;
 }
 bool sem_try_take(NamedSem* n) {
@@ -516,8 +519,8 @@ int sem_wait_impl(void* s) {
         return -1;
     }
     while (!sem_try_take(n)) {
-        n->waiters.fetch_add(1, std::memory_order_acq_rel);
-        if (n->value.load(std::memory_order_acquire) == 0) futex_wait(&n->value, 0);
+        n->waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (n->value.load(std::memory_order_seq_cst) == 0) futex_wait(&n->value, 0);
         n->waiters.fetch_sub(1, std::memory_order_acq_rel);
     }
     return 0;
@@ -2283,6 +2286,9 @@ int accept_impl(int fd, void* addr, socklen_t* len) {
     const SocketWait wait(fd);
     const int c = ::accept(fd, reinterpret_cast<sockaddr*>(&h), &hl);
     if (c < 0) return fail_host();
+    // macOS hands the listening socket's O_NONBLOCK on to the new one, Linux does not: a program that counts on it would
+    // stand in its first recv.
+    if (const int fl = ::fcntl(fd, F_GETFL); fl >= 0 && (fl & O_NONBLOCK)) ::fcntl(c, F_SETFL, fl | O_NONBLOCK);
     if (addr && len) *len = sockaddr_to_darwin(h, hl, addr, *len);
     const int gc = guest_fd_adopt(c);
     if (sockjournal::take(gc, true)) {
@@ -3262,8 +3268,14 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (r != 0) set_err(linux_errno_to_darwin(errno));
         return r;
     });
-    reg(sys, "_thread_switch", +[](uint32_t, int, uint32_t) -> int {
-        sched_yield();
+    // thread_switch(thread, option, time): with SWITCH_OPTION_WAIT 2 and OSLOCK_WAIT 5 (milliseconds) or
+    // DISPATCH_CONTENTION 3 (microseconds) the thread sleeps that long, with the others it gives way, as sched_yield.
+    // Spin locks call it between their tries.
+    reg(sys, "_thread_switch", +[](uint32_t, int option, uint32_t time) -> int {
+        const uint64_t ns = option == 2 || option == 5 ? time * 1'000'000ull : option == 3 ? time * 1'000ull : 0;
+        if (ns == 0) return darwin_sched_yield();  // 0 = KERN_SUCCESS
+        const timespec ts{static_cast<time_t>(ns / 1'000'000'000), static_cast<long>(ns % 1'000'000'000)};
+        ::nanosleep(&ts, nullptr);
         return kKernSuccess;
     });
     reg(sys, "_mach_approximate_time", +[]() -> uint64_t {

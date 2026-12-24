@@ -13,6 +13,7 @@
 #include "msl_to_air.hpp"
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
+#include "metal_runtime_begun_pipelines.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_group_loops.hpp"
 #include "metal_runtime_group_rules.hpp"
@@ -33,6 +34,7 @@
 #include "metal_runtime_span_index.hpp"
 #include "metal_runtime_staging_pool.hpp"
 #include "metal_runtime_submit_note.hpp"
+#include "metal_runtime_xfer_ranges.hpp"
 #include "present_fit.hpp"
 #include "metal4_tables.hpp"
 #include "metal_runtime_buffer_cover.hpp"
@@ -143,6 +145,8 @@ namespace machlator::gfx::metal {
 // Pixel format audit (defined next to the kMtlFormats table).
 void audit_format_use(uint64_t mtl_fmt, uint32_t use, const char* where);
 void log_format_capabilities();
+// Are A8Unorm textures images that hold alpha here (else R8 with a swizzle)?
+bool a8_images();
 
 // The Metal runtime is one translation unit: this file holds the public functions (metal_api.hpp) and includes the
 // parts below in a fixed order; each part sees everything before it. Split in 0.1.231 without changing the compiled
@@ -641,7 +645,7 @@ void set_debug_options(const MetalDebugOptions& opts) {
     }
     g_linear_alias.store(opts.linear_alias, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);
-    set_translator_ab(opts.translator_ab);
+    set_translator_ab(opts.translator_ab | (msaa_on() ? 0u : kTranslatorAbSingleSample));
     MLR_LOGI(kTag, "Translator A/B (machlator_translator_ab): D3D-semantic varyings %s, [[sample_mask]] input %s, "
              "clearUavInt %s, unguarded address offsets %s, dynamic root loads %s, texture-buffer entries %s%s",
              (opts.translator_ab & kTranslatorAbLegacyVaryings) ? "LEGACY (per-stage fallback Locations)"

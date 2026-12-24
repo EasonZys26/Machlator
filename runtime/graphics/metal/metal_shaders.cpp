@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1366,8 +1367,23 @@ bool disk_cache_load(const std::string& path, const MetallibFunction& fn, const 
     std::string with_words = path;
     if (elsewhere && ok) {
         with_words = path.substr(0, path.find_last_of('/') + 1) + reason;
-        ok = read_cached_spirv(with_words, words) && words.size() == h.spirv_words &&
-             words_hash(words) == h.spirv_hash;
+        if (read_cached_spirv(with_words, words)) {
+            ok = words.size() == h.spirv_words && words_hash(words) == h.spirv_hash;
+        } else {
+            // There and not to be opened (no descriptor left, no memory): nothing is known against either file.
+            if (FILE* w = std::fopen(with_words.c_str(), "rb")) {
+                std::fclose(w);
+            } else if (errno != ENOENT) {
+                return false;
+            }
+            // That file goes too, and is not named again: disk_cache_store looks at its size only, and this function would be
+            // translated anew at every start.
+            ok = false;
+            std::remove(with_words.c_str());
+            std::lock_guard lock(g_words_at_mtx);
+            const auto it = g_words_at.find(h.spirv_hash);
+            if (it != g_words_at.end() && disk_cache_name(it->second.stage, it->second.key) == reason) g_words_at.erase(it);
+        }
         // "<stage>_<16 hex digits of the key>..."
         key = ok ? std::strtoull(reason.c_str() + reason.find('_') + 1, nullptr, 16) : 0;
         reason.clear();
@@ -1624,7 +1640,11 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
         std::snprintf(want, sizeof(want), "%016llx", static_cast<unsigned long long>(MLR_TRANSLATOR_ID));
         std::snprintf(want_msl, sizeof(want_msl), "%016llx", static_cast<unsigned long long>(MLR_MSL_TRANSLATOR_ID));
         const std::string have = read_id(id_file);
-        if (have != want) {
+        std::string was = have.empty() ? "unmarked" : have;
+        if (have == want && !constexpr_sampler_registry_whole((root / cur_name).string())) {
+            was = "without a whole list of its samplers";
+        }
+        if (was != want) {
             size_t removed = 0, kept_caches = 0;
             const std::string keep = std::string(kGpuFaultFile).substr(1);
             // The driver's pipeline cache stays (2026-12-08): the driver finds an entry by the SPIR-V it was compiled
@@ -1655,7 +1675,7 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
             write_id(id_file, want);
             MLR_LOGI(kTag, "Shader cache: translator %s (cache was %s): %zu cached entries removed, modules are "
                      "translated anew; %zu driver pipeline cache file(s) kept (unchanged shaders keep their compiled "
-                     "pipelines)", want, have.empty() ? "unmarked" : have.c_str(), removed, kept_caches);
+                     "pipelines)", want, was.c_str(), removed, kept_caches);
         } else {
             MLR_LOGI(kTag, "Shader cache: translator %s, cache matches", want);
             if (read_id(msl_id_file) != want_msl) {
@@ -1746,6 +1766,10 @@ std::string init_shader_disk_cache(const std::string& root_dir, const std::strin
         g_gpu_fault_deny = std::move(deny);
         g_gpu_fault_strikes = std::move(strikes);
         g_gpu_fault_driver = driver_tag;
+    }
+    {
+        std::lock_guard lock(g_words_at_mtx);
+        g_words_at.clear();  // what a cache emptied above had
     }
     MLR_LOGI(kTag, "Shader cache v%u at %s (%zu cached modules)", kShaderCacheVersion, dir.c_str(), existing);
     constexpr_sampler_registry_open(dir);  // the slots cached modules name (constexpr_sampler.hpp)

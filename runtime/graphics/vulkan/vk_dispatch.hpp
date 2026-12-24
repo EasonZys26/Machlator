@@ -152,6 +152,7 @@
     X(vkCmdPipelineBarrier)                       \
     X(vkCmdPushConstants)                         \
     X(vkCmdResetQueryPool)                        \
+    X(vkCmdResolveImage)                          \
     X(vkCmdSetBlendConstants)                     \
     X(vkCmdSetDepthBias)                          \
     X(vkCmdSetEvent)                              \

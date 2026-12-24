@@ -302,6 +302,7 @@ struct MlrMTLRenderPassColorAttachment : objc::ObjcObject {
     uint64_t depth_plane = 0;
     uint64_t resolve_level = 0;  // of resolve_texture
     uint64_t resolve_slice = 0;
+    uint64_t depth_resolve_filter = 0;  // MTLMultisampleDepthResolveFilter: sample 0, min, max
     MTLClearColor clear_color{0.0, 0.0, 0.0, 1.0};
     double clear_depth = 1.0;
     uint32_t clear_stencil = 0;
@@ -326,12 +327,13 @@ struct MlrMTLRenderPassDescriptor : objc::ObjcObject {
     // renderTargetArrayLength: layered rendering ([[render_target_array_index]] picks the layer / 3D slice per
     // primitive). 0 / 1 = one layer.
     uint64_t rt_array_length = 0;
+    uint64_t raster_samples = 0;  // defaultRasterSampleCount: of a pass without attachments
 };
 
 using darwin::placement::CompileCores;  // where a compile thread runs (darwin/thread_placement_logic.hpp)
 
 // Attachment format signature of a render pass or PSO. A Vulkan pipeline is compatible with every render pass
-// of the same signature (per-slot color formats + depth/stencil format, all single-sampled).
+// of the same signature (per-slot color formats, depth/stencil format, samples a pixel).
 constexpr uint32_t kMaxColorAttachments = 8;
 struct RtSignature {
     std::array<VkFormat, kMaxColorAttachments> color{};  // VK_FORMAT_UNDEFINED = slot unused
@@ -340,6 +342,7 @@ struct RtSignature {
     // attachment is also the input attachment of its index, in GENERAL layout, with a by-region self-dependency (and
     // the rasterization-order flag where the device has it). Part of render pass compatibility, so of the key too.
     bool fetch = false;
+    uint32_t samples = 1;  // a pixel, the same for all attachments
     uint32_t color_count() const {
         uint32_t n = 0;
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
@@ -350,15 +353,18 @@ struct RtSignature {
     std::array<uint32_t, kMaxColorAttachments + 1> key() const {
         std::array<uint32_t, kMaxColorAttachments + 1> k{};
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) k[i] = static_cast<uint32_t>(color[i]);
-        k[kMaxColorAttachments] = static_cast<uint32_t>(ds) | (fetch ? 0x80000000u : 0u);
+        // Depth / stencil formats are small numbers: the top byte is free.
+        k[kMaxColorAttachments] = static_cast<uint32_t>(ds) | (fetch ? 0x80000000u : 0u) | (samples > 1 ? samples << 24 : 0u);
         return k;
     }
-    bool operator==(const RtSignature& o) const { return color == o.color && ds == o.ds && fetch == o.fetch; }
+    bool operator==(const RtSignature& o) const {
+        return color == o.color && ds == o.ds && fetch == o.fetch && samples == o.samples;
+    }
 };
 // Color blend / write state of every slot of a PSO (graphics pipeline input besides shaders + signature), and the
 // descriptor's alphaToCoverageEnabled (0.1.93: until then the setter was a silent no-op; Control's D3D layer sets it
-// from D3D12 BlendState.AlphaToCoverageEnable). Single-sampled targets (MSAA textures are created with one sample)
-// make it a per-pixel cut at the driver's alpha threshold instead of drawing the transparent texels opaque.
+// from D3D12 BlendState.AlphaToCoverageEnable). In a single-sampled pass it is a per-pixel cut at the driver's alpha
+// threshold instead of drawing the transparent texels opaque.
 struct BlendStates : std::array<VkPipelineColorBlendAttachmentState, kMaxColorAttachments> {
     bool alpha_to_coverage = false;
 };
@@ -662,11 +668,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // read / wrote since the last barrier in front of a transfer; a further buffer copy whose ranges overlap none of
     // them needs no barrier (see xfer_begin_locked). Same guard as compute_finish_pending.
     bool xfer_pending = false;
-    uint8_t xfer_n = 0;
-    struct XferRange {
-        uint64_t begin, end;
-        bool write;
-    } xfer_ranges[16]{};
+    XferRanges xfer_ranges;
     VkImage last_upload_image = VK_NULL_HANDLE;  // statistics: destination of the previous buffer->texture copy
     // Open run of blit-encoder buffer -> texture uploads (upload_run_close_locked): consecutive uploads into one
     // image share one pair of layout transitions instead of a pair each. Inside this command buffer upload_image

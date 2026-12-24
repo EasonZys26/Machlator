@@ -1721,6 +1721,19 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         return super.dispatchKeyEvent(event)
     }
 
+    /**
+     * A controller's sticks and triggers come as it reports them, as touches do, not gathered into one event per display
+     * frame. Android takes this from the view that has the focus and asks it anew at every change of the focus, so each one
+     * that gets it asks; the window itself does while none has it.
+     */
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val decor = window.decorView
+        fun ask(focused: View?) = (focused ?: decor).requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_JOYSTICK)
+        decor.viewTreeObserver.addOnGlobalFocusChangeListener { _, now -> ask(now) }
+        ask(decor.findFocus())
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (quitting) return true
         if (UiForms.isShown) return super.dispatchGenericMotionEvent(ev)  // the form's (Android moves the focus with a stick)

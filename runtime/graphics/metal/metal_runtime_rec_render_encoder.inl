@@ -19,11 +19,12 @@ bool fg_snap_velocity_capture();  // the game's profile asked for its velocity p
 void fg_snap_note_velocity(MlrMTLTexture* depth, MlrMTLTexture* motion);
 void fg_snap_note_velocity_viewport(uint32_t cw, uint32_t ch);
 
-// Per-attachment list of one render pass (at most kMaxColorAttachments colours + one depth/stencil attachment), with the
+// Per-attachment list of one render pass (at most kMaxColorAttachments colours, as many resolves of them and one
+// depth/stencil attachment), with the
 // few std::vector operations cb_render_encoder_impl uses, on the stack.
 template <typename T>
 struct PassAttList {
-    static constexpr size_t kCap = kMaxColorAttachments + 1;
+    static constexpr size_t kCap = 2 * kMaxColorAttachments + 1;
     std::array<T, kCap> items{};
     size_t n = 0;
     void push_back(const T& x) {
@@ -284,6 +285,21 @@ VkImage image_for(const MlrMTLTexture* tex) {
     return img.image;
 }
 
+// The single-sampled image a multisampled one is resolved into first where its resolve texture has another format or size
+// (msaa_resolve::store): kept and destroyed like the shadow of a 3D texture. VK_NULL_HANDLE when it cannot be made.
+VkImage flat_for(const MlrMTLTexture* ms, VkFormat fmt) {
+    std::lock_guard lock(g_mtx);
+    if (auto it = g_images.find(ms->vk_img.image); it != g_images.end()) return it->second.image;
+    vk::VkAllocatedImage img{};
+    if (!g_vk->create_image(ms->vk_img.width, ms->vk_img.height, 1, ms->vk_img.array_layers, fmt,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, img)) {
+        img = vk::VkAllocatedImage{};
+    }
+    g_images.emplace(ms->vk_img.image, img);
+    return img.image;
+}
+
 VkImageView view_for(VkImage shadow, VkFormat fmt, uint32_t plane, uint32_t n) {
     std::lock_guard lock(g_mtx);
     const auto key = std::make_tuple(shadow, plane, n);
@@ -306,6 +322,12 @@ VkImageMemoryBarrier barrier(VkImage img, VkImageLayout from, VkImageLayout to, 
     b.image = img;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
     return b;
+}
+// Such a barrier by itself (outside a render pass).
+void barrier(VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags src_stage,
+             VkAccessFlags src_access, VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    const VkImageMemoryBarrier b = barrier(img, from, to, src_access, dst_access);
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
 using Target = MlrMTLRenderCommandEncoder::Shadow3d;
@@ -399,13 +421,187 @@ void store(VkCommandBuffer cmd, const Target* targets, uint32_t count) {
 }
 }  // namespace shadow3d
 
-// MSAA resolve. A multisample texture is created single-sampled (dev_new_texture), so what Metal resolves into the
-// attachment's resolveTexture is already one sample per pixel: the resolve is a copy of the level the pass drew,
-// recorded right after the pass. Only colour attachments (no game resolved depth so far).
+// The framebuffer of these attachments, made once (g_fb_cache; it goes with the first of its views, purge_fb_cache_views).
+// VK_NULL_HANDLE (logged) when the driver refuses it.
+VkFramebuffer framebuffer_for(VkRenderPass rp, VkExtent2D ext, uint32_t layers, const VkImageView* views, size_t n_views) {
+    thread_local std::vector<uint64_t> t_fb_key;  // no heap allocation on a hit; a miss moves the key into the cache
+    std::vector<uint64_t>& fb_key = t_fb_key;
+    fb_key.clear();
+    fb_key.reserve(3 + n_views);
+    fb_key.push_back(reinterpret_cast<uint64_t>(rp));
+    fb_key.push_back(ext.width);
+    fb_key.push_back(ext.height | (static_cast<uint64_t>(layers) << 32));
+    for (size_t i = 0; i < n_views; ++i) fb_key.push_back(reinterpret_cast<uint64_t>(views[i]));
+    {
+        std::lock_guard fb_lock(g_rp_fb_mtx);
+        if (auto it = g_fb_cache.find(fb_key); it != g_fb_cache.end()) {
+            g_stat_rp_cache_hits.fetch_add(1, std::memory_order_relaxed);
+            return it->second;
+        }
+    }
+    VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fbci.renderPass = rp;
+    fbci.attachmentCount = static_cast<uint32_t>(n_views);
+    fbci.pAttachments = views;
+    fbci.width = ext.width;
+    fbci.height = ext.height;
+    fbci.layers = layers;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (vkCreateFramebuffer(g_vk->device(), &fbci, nullptr, &fb) != VK_SUCCESS || fb == VK_NULL_HANDLE) {
+        MLR_LOGW(kTag, "vkCreateFramebuffer failed (%zu attachments, %ux%u): pass skipped", n_views, ext.width, ext.height);
+        return VK_NULL_HANDLE;
+    }
+    VkFramebuffer lost = VK_NULL_HANDLE;
+    {
+        std::lock_guard fb_lock(g_rp_fb_mtx);
+        auto [it, inserted] = g_fb_cache.emplace(std::move(fb_key), fb);
+        if (!inserted) {
+            lost = fb;
+            fb = it->second;
+        }
+    }
+    if (lost != VK_NULL_HANDLE) {
+        vkDestroyFramebuffer(g_vk->device(), lost, nullptr);
+    } else {
+        g_stat_fb_created.fetch_add(1, std::memory_order_relaxed);
+    }
+    return fb;
+}
+
+// What a pass leaves in its attachments' resolve textures. Where the store action is known when the pass begins, the
+// Vulkan pass resolves its colours itself (MsaaResolve::inside): a GPU that draws in tiles then never writes the samples
+// out. Otherwise (Unity names the action at the end) it is done right after the pass. With one sample a pixel
+// (MACHLATOR_MSAA=0) the resolve is a copy.
 namespace msaa_resolve {
 std::atomic<uint64_t> g_copies{0};
 
-// setColorStoreAction:atIndex: on the encoder of the pass (the parallel root for a sub-encoder).
+// The format the image was made with: a texture view has its own in vk_img.format.
+VkFormat image_format(const MlrMTLTexture* t) {
+    while (t->parent && t->parent->vk_img.image == t->vk_img.image) t = t->parent;
+    return t->vk_img.format;
+}
+
+// The attachment view for a resolve inside the pass, or VK_NULL_HANDLE where it has to be done after it.
+VkImageView view_inside(const MlrMTLRenderCommandEncoder::MsaaResolve& r, VkFormat fmt, VkExtent2D ext) {
+    if (r.action != 2 && r.action != 3) return VK_NULL_HANDLE;
+    const MlrMTLTexture* d = r.dst;
+    const auto& di = d->vk_img;
+    if (d->is_swapchain_image || d->mip_skip || d->img_3d || di.image == VK_NULL_HANDLE || di.image == r.src->vk_img.image ||
+        di.samples > 1 || di.format != fmt || (d->vk_usage != 0 && !(d->vk_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) ||
+        r.dst_mip < d->view_base_mip || r.dst_layer < d->view_base_layer) {
+        return VK_NULL_HANDLE;
+    }
+    VkExtent2D e{};
+    uint32_t got = 1;
+    const VkImageView v = render_target_view(d, r.dst_mip - d->view_base_mip, r.dst_layer - d->view_base_layer, e, r.layers, 0, &got);
+    return e.width == ext.width && e.height == ext.height && got >= r.layers ? v : VK_NULL_HANDLE;
+}
+
+// A render pass that draws nothing: it loads the samples of a depth image and resolves them at its end. Vulkan has no command
+// for that. Kept for the run (a few combinations of formats).
+VkRenderPass depth_pass(const vk::VkAllocatedImage& si, const vk::VkAllocatedImage& di, VkImageLayout src_home,
+                        VkImageLayout dst_home, uint32_t filter) {
+    static const auto s_create = reinterpret_cast<PFN_vkCreateRenderPass2>(vkGetDeviceProcAddr(g_vk->device(), "vkCreateRenderPass2"));
+    static const VkPhysicalDeviceDepthStencilResolveProperties s_props = [] {
+        VkPhysicalDeviceDepthStencilResolveProperties p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &p;
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p2);
+        return p;
+    }();
+    if (!s_create) return VK_NULL_HANDLE;
+    VkResolveModeFlagBits mode = filter == 1 ? VK_RESOLVE_MODE_MIN_BIT : filter == 2 ? VK_RESOLVE_MODE_MAX_BIT : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    const bool stencil = vk_format_has_stencil(di.format);
+    if (!(s_props.supportedDepthResolveModes & mode) || (stencil && !s_props.independentResolve)) mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    static std::mutex s_mtx;
+    static std::map<std::array<uint32_t, 6>, VkRenderPass> s_passes;
+    const std::array<uint32_t, 6> key{static_cast<uint32_t>(si.format), si.samples, static_cast<uint32_t>(di.format),
+                                      static_cast<uint32_t>(src_home), static_cast<uint32_t>(dst_home), static_cast<uint32_t>(mode)};
+    std::lock_guard lock(s_mtx);
+    if (auto it = s_passes.find(key); it != s_passes.end()) return it->second;
+    VkAttachmentDescription2 ads[2]{{VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2}, {VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2}};
+    ads[0].format = si.format;
+    ads[0].samples = static_cast<VkSampleCountFlagBits>(si.samples);
+    ads[0].loadOp = ads[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    ads[0].storeOp = ads[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ads[0].initialLayout = ads[0].finalLayout = src_home;
+    ads[1].format = di.format;
+    ads[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    ads[1].loadOp = ads[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    ads[1].storeOp = ads[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ads[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ads[1].finalLayout = dst_home;
+    VkAttachmentReference2 refs[2]{{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2}, {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2}};
+    for (uint32_t i = 0; i < 2; ++i) {
+        refs[i].attachment = i;
+        refs[i].layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
+    VkSubpassDescriptionDepthStencilResolve rs{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE};
+    rs.depthResolveMode = mode;
+    rs.stencilResolveMode = stencil ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+    rs.pDepthStencilResolveAttachment = &refs[1];
+    VkSubpassDescription2 sub{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2};
+    sub.pNext = &rs;
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.pDepthStencilAttachment = &refs[0];
+    // The resolve itself counts as colour attachment output (Vulkan, "Render Pass Multisample Resolve Operations").
+    constexpr VkPipelineStageFlags kStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    constexpr VkAccessFlags kOwn = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkSubpassDependency2 deps[2]{{VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2}, {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2}};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    deps[0].dstStageMask = kStages;
+    deps[0].dstAccessMask = kOwn;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = kStages;
+    deps[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    VkRenderPassCreateInfo2 ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
+    ci.attachmentCount = 2;
+    ci.pAttachments = ads;
+    ci.subpassCount = 1;
+    ci.pSubpasses = &sub;
+    ci.dependencyCount = 2;
+    ci.pDependencies = deps;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (s_create(g_vk->device(), &ci, nullptr, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
+    s_passes.emplace(key, rp);
+    return rp;
+}
+
+// The samples of a depth attachment into its resolve texture, both in their home layouts. Null = done, else why not.
+const char* store_depth(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolve& r) {
+    const VkImageLayout src_home = tex_home_layout(r.src), dst_home = tex_home_layout(r.dst);
+    if (!vk_format_is_depth(r.dst->vk_img.format)) return "the resolve texture is no depth texture";
+    if (r.src_mip < r.src->view_base_mip || r.src_layer < r.src->view_base_layer || r.dst_mip < r.dst->view_base_mip ||
+        r.dst_layer < r.dst->view_base_layer) {
+        return "level or slice outside the view";
+    }
+    VkExtent2D se{}, de{};
+    uint32_t sn = 1, dn = 1;
+    const VkImageView views[2] = {
+        render_target_view(r.src, r.src_mip - r.src->view_base_mip, r.src_layer - r.src->view_base_layer, se, r.layers, 0, &sn),
+        render_target_view(r.dst, r.dst_mip - r.dst->view_base_mip, r.dst_layer - r.dst->view_base_layer, de, r.layers, 0, &dn)};
+    if (views[0] == VK_NULL_HANDLE || views[1] == VK_NULL_HANDLE) return "no attachment view";
+    if (se.width != de.width || se.height != de.height) return "sizes differ";
+    const VkRenderPass rp = depth_pass(r.src->vk_img, r.dst->vk_img, src_home, dst_home, r.filter);
+    const VkFramebuffer fb = rp == VK_NULL_HANDLE ? VK_NULL_HANDLE : framebuffer_for(rp, se, std::min(sn, dn), views, 2);
+    if (fb == VK_NULL_HANDLE) return "the driver makes no pass for it";
+    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    bi.renderPass = rp;
+    bi.framebuffer = fb;
+    bi.renderArea.extent = se;
+    vkCmdBeginRenderPass(cb->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdEndRenderPass(cb->cmd);
+    set_layout(r.dst->vk_img, dst_home);
+    return nullptr;
+}
+
+// setColorStoreAction:atIndex: / setDepthStoreAction: on the encoder of the pass (the parallel root for a sub-encoder).
 void set_action(MlrMTLRenderCommandEncoder* enc, uint64_t index, uint64_t action) {
     if (enc && enc->parallel_child && enc->parallel_root) enc = enc->parallel_root;
     if (!enc) return;
@@ -432,8 +628,8 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     static std::atomic<uint32_t> s_warn{0};
     auto skip = [&](const char* why) {
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 16) {
-            MLR_LOGW(kTag, "MSAA resolve of color[%u] skipped (%s): src id=0x%llx fmt=%d %ux%u mips=%u -> resolve id=0x%llx "
-                     "fmt=%d %ux%u mips=%u", r.index, why, static_cast<unsigned long long>(src ? src->gpu_id : 0),
+            MLR_LOGW(kTag, "MSAA resolve of attachment %u (8 = depth) skipped (%s): src id=0x%llx fmt=%d %ux%u mips=%u -> "
+                     "resolve id=0x%llx fmt=%d %ux%u mips=%u", r.index, why, static_cast<unsigned long long>(src ? src->gpu_id : 0),
                      src ? static_cast<int>(src->vk_img.format) : 0, src ? src->vk_img.width : 0,
                      src ? src->vk_img.height : 0, src ? src->vk_img.mip_levels : 0,
                      static_cast<unsigned long long>(dst ? dst->gpu_id : 0), dst ? static_cast<int>(dst->vk_img.format) : 0,
@@ -448,6 +644,7 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     auto& di = dst->vk_img;
     if (si.image == di.image) return skip("both are one image");
     if (si.depth > 1 || di.depth > 1) return skip("a 3D texture");
+    if (di.samples > 1) return skip("the resolve texture is multisampled");
     if (r.src_mip >= si.mip_levels || r.dst_mip >= di.mip_levels || r.src_layer >= si.array_layers ||
         r.dst_layer >= di.array_layers) {
         return skip("level or slice outside the texture");
@@ -462,8 +659,18 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     const bool copy_ok = same_size && (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
     const bool blit_ok = !s_depth && !d_depth && (vk_format_features(si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                          (vk_format_features(di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
-    if (!copy_ok && !blit_ok) return skip("formats can be neither copied nor blitted");
-
+    if (!copy_ok && !blit_ok && !(s_depth && si.samples > 1)) return skip("formats can be neither copied nor blitted");
+    const bool samples = si.samples > 1 && !r.inside;
+    const uint32_t layers = std::min({std::max(1u, r.layers), si.array_layers - r.src_layer, di.array_layers - r.dst_layer});
+    const char* how = r.inside ? "the pass itself" : samples ? "a resolve" : copy_ok ? "a copy" : "a blit";
+    if (samples && s_depth) {
+        if (const char* why = store_depth(cb, r)) return skip(why);
+    } else if (!r.inside) {
+    // Straight into the resolve texture where the two images allow it, else through an image of the source's kind.
+    const bool direct = samples && same_size && image_format(src) == image_format(dst);
+    const VkImage flat = samples && !direct ? shadow3d::flat_for(src, image_format(src)) : VK_NULL_HANDLE;
+    if (samples && !direct && flat == VK_NULL_HANDLE) return skip("no image to resolve it into");
+    if (flat != VK_NULL_HANDLE) how = "a resolve and a conversion";
     const VkImageAspectFlags saspect = vk_attachment_aspect(si.format);
     const VkImageAspectFlags daspect = vk_attachment_aspect(di.format);
     const VkImageLayout src_home = tex_home_layout(src), dst_home = tex_home_layout(dst);
@@ -481,22 +688,43 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
     tex_hist::note(di.image, r.dst_mip, tex_hist::kTexCopy, static_cast<uint32_t>(src->gpu_id), r.src_mip, si.image);
-    if (copy_ok) {
+    if (samples) {
+        VkImageResolve ir{};
+        ir.srcSubresource = {saspect, r.src_mip, r.src_layer, layers};
+        ir.dstSubresource = direct ? VkImageSubresourceLayers{daspect, r.dst_mip, r.dst_layer, layers}
+                                   : VkImageSubresourceLayers{saspect, 0, r.src_layer, layers};
+        ir.extent = {sw, sh, 1};
+        if (!direct) {
+            shadow3d::barrier(cmd, flat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        vkCmdResolveImage(cmd, si.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, direct ? di.image : flat,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ir);
+        if (!direct) {
+            shadow3d::barrier(cmd, flat, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_ACCESS_TRANSFER_READ_BIT);
+        }
+    }
+    const VkImage from = flat != VK_NULL_HANDLE ? flat : si.image;
+    if (direct) {
+        // done
+    } else if (copy_ok) {
         VkImageCopy ic{};
-        ic.srcSubresource = {saspect, r.src_mip, r.src_layer, 1};
-        ic.dstSubresource = {daspect, r.dst_mip, r.dst_layer, 1};
+        ic.srcSubresource = {saspect, r.src_mip, r.src_layer, layers};
+        ic.dstSubresource = {daspect, r.dst_mip, r.dst_layer, layers};
         ic.extent = {sw, sh, 1};
-        vkCmdCopyImage(cmd, si.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vkCmdCopyImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1, &ic);
     } else {
         VkImageBlit ib{};
-        ib.srcSubresource = {saspect, r.src_mip, r.src_layer, 1};
+        ib.srcSubresource = {saspect, r.src_mip, r.src_layer, layers};
         ib.srcOffsets[1] = {static_cast<int32_t>(sw), static_cast<int32_t>(sh), 1};
-        ib.dstSubresource = {daspect, r.dst_mip, r.dst_layer, 1};
+        ib.dstSubresource = {daspect, r.dst_mip, r.dst_layer, layers};
         ib.dstOffsets[1] = {static_cast<int32_t>(dw), static_cast<int32_t>(dh), 1};
         // A format that is not filtered (integers, 32-bit floats on many devices) may only be blitted with NEAREST.
         const bool linear = vk_format_features(si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        vkCmdBlitImage(cmd, si.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1, &ib, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     {
@@ -508,17 +736,18 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     }
     set_layout(si, src_home);
     set_layout(di, dst_home);
+    }
     fsr_note_copy_write(dst);
     tex_level0_written(dst, 0, 0);
     const uint64_t n = g_copies.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4 || (n & (n - 1)) == 0) {
-        MLR_LOGI(kTag, "MSAA resolve #%llu: color[%u] id=0x%llx %s %ux%u (%llu samples asked) level %u -> resolve texture "
-                 "id=0x%llx %s %ux%u level %u%s, store action %llu, by %s",
+        MLR_LOGI(kTag, "MSAA resolve #%llu: attachment %u (8 = depth) id=0x%llx %s %ux%u (%llu samples asked, %u made) level %u -> "
+                 "resolve texture id=0x%llx %s %ux%u level %u%s, store action %llu, by %s",
                  static_cast<unsigned long long>(n), r.index, static_cast<unsigned long long>(src->gpu_id),
                  mtl_pixel_format_name(src->mtl_pixel_format), sw, sh, static_cast<unsigned long long>(src->sample_count),
-                 r.src_mip, static_cast<unsigned long long>(dst->gpu_id), mtl_pixel_format_name(dst->mtl_pixel_format), dw,
+                 si.samples, r.src_mip, static_cast<unsigned long long>(dst->gpu_id), mtl_pixel_format_name(dst->mtl_pixel_format), dw,
                  dh, r.dst_mip, dst->is_swapchain_image ? " (the drawable)" : "",
-                 static_cast<unsigned long long>(r.action), copy_ok ? "a copy" : "a blit");
+                 static_cast<unsigned long long>(r.action), how);
     }
 }
 }  // namespace msaa_resolve
@@ -527,7 +756,7 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
 // pass has a depth attachment and colour targets and is not the screen's (the game's 3D scene); 1 otherwise, so
 // post-processing, 2D UI and the screen's pass stay sharp. Depth-only passes run few or no fragment shaders: left at 1.
 uint8_t vrs_rate_for_pass(const RtSignature& sig, bool swapchain_pass, uint32_t w, uint32_t h) {
-    if (g_vrs_size < 2 || swapchain_pass || !vk_format_has_depth(sig.ds) || sig.color_count() == 0) return 1;
+    if (g_vrs_size < 2 || swapchain_pass || !vk_format_has_depth(sig.ds) || sig.color_count() == 0 || sig.samples > 1) return 1;
     if (g_vrs_passes.fetch_add(1, std::memory_order_relaxed) == 0) {
         MLR_LOGW(kTag, "Variable rate shading: first pass at %ux%u (%ux%u, %u colour targets)", g_vrs_size, g_vrs_size, w,
                  h, sig.color_count());
@@ -560,7 +789,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
             auto* a = rpd->color_attachments->atts[i];
             MlrMTLTexture* ctex = a ? a->texture : nullptr;
-            if (ctex && ctex->mtl_pixel_format == 65 && ctex->width == dtex->width && ctex->height == dtex->height &&
+            if (ctex && ctex->vk_img.samples == 1 && dtex->vk_img.samples == 1 &&
+                ctex->mtl_pixel_format == 65 && ctex->width == dtex->width && ctex->height == dtex->height &&
                 ctex->array_view != VK_NULL_HANDLE) {
                 enc->is_velocity_pass = true;
                 fg_snap_note_velocity(dtex, ctex);
@@ -588,7 +818,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         if (!has_ds) {
             for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
                 auto* a = rpd->color_attachments->atts[i];
-                if (a && a->texture && a->load_action == 1 && a->level == 0) {
+                if (a && a->texture && a->load_action == 1 && a->level == 0 && a->texture->vk_img.samples == 1) {
                     fsr_maybe_capture_hudless(cb, a->texture);
                     break;
                 }
@@ -660,6 +890,19 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         }
         return true;
     };
+    // One sample count for the whole pass, the first attachment's: Metal asks for that, and so does Vulkan. Two counts are
+    // left when a format had no multisampling (ms_image_samples).
+    auto samples_fit = [&](const MlrMTLTexture* tex) {
+        if (!have_ext) sig.samples = tex->vk_img.samples;
+        if (tex->vk_img.samples == sig.samples) return true;
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "Render pass attachment id=0x%llx %s has %u samples a pixel, the pass %u: attachment left out",
+                     static_cast<unsigned long long>(tex->gpu_id), mtl_pixel_format_name(tex->mtl_pixel_format),
+                     tex->vk_img.samples, sig.samples);
+        }
+        return false;
+    };
     MlrMTLTexture* swap_tex = nullptr;
     // Layered pass (renderTargetArrayLength): every attachment is viewed with that many layers / 3D slices and the
     // framebuffer gets the smallest count any of them holds (Vulkan: layers <= each attachment's layer count).
@@ -669,7 +912,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         auto* a = rpd->color_attachments ? rpd->color_attachments->atts[i] : nullptr;
         if (!a || !a->texture) continue;
         MlrMTLTexture* tex = a->texture;
-        if (!usable(tex, a->depth_plane)) continue;
+        if (!usable(tex, a->depth_plane) || !samples_fit(tex)) continue;
         VkExtent2D e{};
         uint32_t got_layers = 1;
         const RtShrink small = rt_shrink(a->level, tex->mip_skip);
@@ -718,7 +961,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     MlrMTLRenderPassColorAttachment* dsa = da ? da : sa;
     MlrMTLTexture* ds_tex = dsa ? dsa->texture : nullptr;
     VkImageView dsv = VK_NULL_HANDLE;
-    if (ds_tex && usable(ds_tex, dsa->depth_plane)) {
+    if (ds_tex && usable(ds_tex, dsa->depth_plane) && samples_fit(ds_tex)) {
         if (!vk_format_is_depth(ds_tex->vk_img.format)) {
             static std::atomic<uint32_t> s_warn{0};
             if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
@@ -743,6 +986,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         ext.width = static_cast<uint32_t>(std::min<uint64_t>(rpd->rt_width, 16384));
         ext.height = static_cast<uint32_t>(std::min<uint64_t>(rpd->rt_height, 16384));
         have_ext = true;
+        sig.samples = ms_samples(rpd->raster_samples);
         static std::atomic<uint32_t> s_info{0};
         if (s_info.fetch_add(1, std::memory_order_relaxed) < 5) {
             MLR_LOGI(kTag, "Attachment-less render pass %ux%u layers=%u", ext.width, ext.height, fb_layers);
@@ -838,7 +1082,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     if (probe_skip::skip_x_pass(frame_target, ext, sig, n_color)) return enc;
     // Auto-HUDLess: what this pass leaves in its colour texture (fsr_note_pass_end). A drawable counts with a depth
     // attachment too: the scene may be drawn straight into it.
-    if (catts[0] && catts[0]->texture && catts[0]->level == 0 &&
+    if (catts[0] && catts[0]->texture && catts[0]->level == 0 && sig.samples == 1 &&
         ((dsv == VK_NULL_HANDLE && n_color == 1) || catts[0]->texture->fg_drawable)) {
         enc->fg_color0 = catts[0]->texture;
         enc->fg_color0_load = (catts[0]->load_action == 1);
@@ -1009,6 +1253,12 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     PassAttList<VkClearValue> clears;
     PassAttList<MlrMTLTexture*> att_tex;  // per attachment, for the layout bookkeeping after the pass
     VkAttachmentReference crefs[kMaxColorAttachments];
+    // Resolves the pass does itself (msaa_resolve::). Not where it may be ended and begun again in between, nor over a part
+    // of the attachments.
+    VkAttachmentReference rrefs[kMaxColorAttachments];
+    VkImageView rviews[kMaxColorAttachments]{};
+    bool resolves_inside = false;
+    const bool may_resolve_inside = sig.samples > 1 && !partial_area && !enc->split && !pass_overlap::on() && !pass_join::on();
     const VkImageLayout color_layout = sig.fetch ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     for (uint32_t i = 0; i < n_color; ++i) {
         crefs[i] = {VK_ATTACHMENT_UNUSED, color_layout};
@@ -1017,7 +1267,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         MlrMTLTexture* tex = a->texture;
         VkAttachmentDescription ad{};
         ad.format = sig.color[i];
-        ad.samples = VK_SAMPLE_COUNT_1_BIT;
+        ad.samples = static_cast<VkSampleCountFlagBits>(sig.samples);
         // MTLLoadActionDontCare / MTLStoreActionDontCare map to DONT_CARE (Apple's tile GPUs discard too): on
         // Adreno that skips the GMEM load / resolve of the attachment for every bin. Unknown (4, set later through
         // setColorStoreAction:) and the resolve actions store.
@@ -1025,11 +1275,10 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
                     : (a->load_action == 0) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
                                             : VK_ATTACHMENT_LOAD_OP_LOAD;
         ad.storeOp = (a->store_action == 0) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-        // A resolveTexture: the multisample texture is a single-sampled image here, so MultisampleResolve (2) /
-        // StoreAndMultisampleResolve (3) is a copy into the resolve texture when the pass ends (msaa_resolve::). The
-        // action may still be Unknown (4) now and be named through setColorStoreAction:atIndex: (Unity), so every
-        // attachment with a resolve texture is remembered. Up to 0.2.33 nothing wrote the resolve texture: a Unity
-        // game with MSAA on showed a black frame (Soulstone Survivors, 2 samples).
+        // A resolveTexture: MultisampleResolve (2) / StoreAndMultisampleResolve (3) fill it when the pass ends
+        // (msaa_resolve::). The action may still be Unknown (4) now and be named through setColorStoreAction:atIndex:
+        // (Unity), so every attachment with a resolve texture is remembered. Up to 0.2.33 nothing wrote the resolve
+        // texture: a Unity game with MSAA on showed a black frame (Soulstone Survivors, 2 samples).
         if (a->resolve_texture && a->resolve_texture != tex && !shadowed[i] && enc->resolve_n < kMaxColorAttachments) {
             MlrMTLRenderCommandEncoder::MsaaResolve r;
             r.src = tex;
@@ -1039,7 +1288,13 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             r.src_layer = tex->view_base_layer + static_cast<uint32_t>(a->slice);
             r.dst_mip = r.dst->view_base_mip + static_cast<uint32_t>(a->resolve_level);
             r.dst_layer = r.dst->view_base_layer + static_cast<uint32_t>(a->resolve_slice);
+            r.layers = fb_layers;
             r.action = a->store_action;
+            if (may_resolve_inside) rviews[i] = msaa_resolve::view_inside(r, sig.color[i], ext);
+            if (rviews[i] != VK_NULL_HANDLE) {
+                r.inside = resolves_inside = true;
+                if (r.action == 2) ad.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;  // the samples are not kept
+            }
             enc->resolves[enc->resolve_n++] = r;
         }
         ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -1079,7 +1334,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         const bool has_s = vk_format_has_stencil(sig.ds);
         VkAttachmentDescription ad{};
         ad.format = sig.ds;
-        ad.samples = VK_SAMPLE_COUNT_1_BIT;
+        ad.samples = static_cast<VkSampleCountFlagBits>(sig.samples);
         // An aspect the pass does not name (stencil of a D32S8 texture bound only as depth, or the reverse) is
         // preserved; aspects the format lacks are don't-care.
         ad.loadOp = !has_d ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (da ? ds_load_op(da->load_action) : VK_ATTACHMENT_LOAD_OP_LOAD);
@@ -1098,12 +1353,45 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         cv.depthStencil.stencil = sa ? sa->clear_stencil : 0;
         clears.push_back(cv);
         att_tex.push_back(ds_tex);
+        if (da && da->resolve_texture && da->resolve_texture != ds_tex) {  // up to 0.5.95 nothing wrote it
+            MlrMTLRenderCommandEncoder::MsaaResolve r;
+            r.src = ds_tex;
+            r.dst = da->resolve_texture;
+            r.index = MlrMTLRenderCommandEncoder::kDepthResolve;
+            r.src_mip = ds_tex->view_base_mip + static_cast<uint32_t>(da->level);
+            r.src_layer = ds_tex->view_base_layer + static_cast<uint32_t>(da->slice);
+            r.dst_mip = r.dst->view_base_mip + static_cast<uint32_t>(da->resolve_level);
+            r.dst_layer = r.dst->view_base_layer + static_cast<uint32_t>(da->resolve_slice);
+            r.layers = fb_layers;
+            r.filter = static_cast<uint32_t>(da->depth_resolve_filter);
+            r.action = da->store_action;
+            enc->resolves[enc->resolve_n++] = r;
+        }
+    }
+    for (uint32_t i = 0; i < n_color && resolves_inside; ++i) {
+        rrefs[i] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        if (rviews[i] == VK_NULL_HANDLE) continue;
+        MlrMTLTexture* const dst = catts[i]->resolve_texture;
+        VkAttachmentDescription ad{};
+        ad.format = sig.color[i];
+        ad.samples = VK_SAMPLE_COUNT_1_BIT;
+        ad.loadOp = ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        ad.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;  // all of the level is written
+        ad.finalLayout = tex_home_layout(dst);
+        rrefs[i].attachment = static_cast<uint32_t>(ads.size());
+        ads.push_back(ad);
+        views.push_back(rviews[i]);
+        clears.push_back({});
+        att_tex.push_back(dst);
     }
 
     VkSubpassDescription sub{};
     sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     sub.colorAttachmentCount = n_color;
     sub.pColorAttachments = n_color ? crefs : nullptr;
+    sub.pResolveAttachments = resolves_inside ? rrefs : nullptr;
     sub.pDepthStencilAttachment = sig.ds != VK_FORMAT_UNDEFINED ? &dref : nullptr;
     if (sig.fetch) {  // the colour attachments are read as input attachments at the same index
         sub.inputAttachmentCount = n_color;
@@ -1203,7 +1491,6 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     // same key meanwhile, its object is used and ours destroyed (nothing recorded it yet).
     // Key buffers are reused per thread (no heap allocation on a cache hit; a miss moves the key into the cache).
     thread_local std::vector<uint32_t> t_rp_key;
-    thread_local std::vector<uint64_t> t_fb_key;
     const auto render_pass_for = [&](bool overlapping) -> VkRenderPass {
         VkSubpassDependency own[6];
         std::copy(std::begin(deps), std::end(deps), std::begin(own));
@@ -1224,10 +1511,11 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         }
         std::vector<uint32_t>& rp_key = t_rp_key;
         rp_key.clear();
-        rp_key.reserve(1 + n_color + ads.size() * 7);
+        rp_key.reserve(1 + 2 * n_color + ads.size() * 7);
         rp_key.push_back(n_color | (sig.fetch ? 0x80000000u : 0u) | (overlapping ? 0x40000000u : 0u) |
-                         (mesh_stages ? 0x20000000u : 0u));
+                         (resolves_inside ? 0x20000000u : 0u) | (mesh_stages ? 0x10000000u : 0u) | (sig.samples << 8));
         for (uint32_t i = 0; i < n_color; ++i) rp_key.push_back(crefs[i].attachment);
+        for (uint32_t i = 0; i < n_color && resolves_inside; ++i) rp_key.push_back(rrefs[i].attachment);
         for (const auto& ad : ads) {
             rp_key.insert(rp_key.end(), {static_cast<uint32_t>(ad.format), static_cast<uint32_t>(ad.loadOp),
                                          static_cast<uint32_t>(ad.storeOp), static_cast<uint32_t>(ad.stencilLoadOp),
@@ -1280,51 +1568,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         return enc;
     }
 
-    std::vector<uint64_t>& fb_key = t_fb_key;
-    fb_key.clear();
-    fb_key.reserve(3 + views.size());
-    fb_key.push_back(reinterpret_cast<uint64_t>(rp));
-    fb_key.push_back(ext.width);
-    fb_key.push_back(ext.height | (static_cast<uint64_t>(fb_layers) << 32));
-    for (VkImageView v : views) fb_key.push_back(reinterpret_cast<uint64_t>(v));
-    enc->active_fb = VK_NULL_HANDLE;
-    {
-        std::lock_guard fb_lock(g_rp_fb_mtx);
-        if (auto it = g_fb_cache.find(fb_key); it != g_fb_cache.end()) {
-            enc->active_fb = it->second;
-            g_stat_rp_cache_hits.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    if (enc->active_fb == VK_NULL_HANDLE) {
-        VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-        fbci.renderPass = rp;
-        fbci.attachmentCount = static_cast<uint32_t>(views.size());
-        fbci.pAttachments = views.data();
-        fbci.width = ext.width;
-        fbci.height = ext.height;
-        fbci.layers = fb_layers;
-        if (vkCreateFramebuffer(g_vk->device(), &fbci, nullptr, &enc->active_fb) != VK_SUCCESS ||
-            enc->active_fb == VK_NULL_HANDLE) {
-            enc->active_fb = VK_NULL_HANDLE;
-            MLR_LOGW(kTag, "vkCreateFramebuffer failed (%zu attachments, %ux%u): pass skipped", views.size(), ext.width,
-                     ext.height);
-            return enc;
-        }
-        VkFramebuffer lost = VK_NULL_HANDLE;
-        {
-            std::lock_guard fb_lock(g_rp_fb_mtx);
-            auto [it, inserted] = g_fb_cache.emplace(std::move(fb_key), enc->active_fb);
-            if (!inserted) {
-                lost = enc->active_fb;
-                enc->active_fb = it->second;
-            }
-        }
-        if (lost != VK_NULL_HANDLE) {
-            vkDestroyFramebuffer(g_vk->device(), lost, nullptr);
-        } else {
-            g_stat_fb_created.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    enc->active_fb = framebuffer_for(rp, ext, fb_layers, views.data(), views.size());
+    if (enc->active_fb == VK_NULL_HANDLE) return enc;
     enc->active_render_pass = rp;
     enc->active_sig = sig;
     enc->join_layers = fb_layers;

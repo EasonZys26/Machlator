@@ -753,6 +753,50 @@ bool wait_shared_event(std::atomic<uint64_t>* value, uint64_t v, uint64_t timeou
     return ok;
 }
 
+// MACHLATOR_EVEN_PRESENTS=1 (off by default): an ordinary present under a frame rate limit (or the thermal guard's 30 fps)
+// goes out on EvenGrid's grid instead of the moment the GPU finished it. The present thread only (present_gate::hold).
+namespace even_presents {
+EvenGrid g_grid;
+bool g_was = false;  // the frame before was on the grid
+std::atomic<uint64_t> g_frames{0}, g_held_ns{0};
+
+bool on() {
+    static const bool s_on = [] {
+        const bool v = env_flag("MACHLATOR_EVEN_PRESENTS");
+        if (v) MLR_LOGW(kTag, "Even presents (MACHLATOR_EVEN_PRESENTS=1): frames under a frame rate limit are shown on its grid");
+        return v;
+    }();
+    return s_on;
+}
+
+// `spaced`: the game spaces this present itself.
+void hold(bool spaced) {
+    if (!on()) return;
+    const int64_t now = mono_now_ns(), period = g_period_ns.load(std::memory_order_relaxed);
+    constexpr int64_t kOwnNs = 250'000'000;  // our own frame generation ran until just now: it spaces its frames
+    if (spaced || period == 0 || now - fg_present::g_fed_ns.load(std::memory_order_relaxed) < kOwnNs) {
+        if (std::exchange(g_was, false)) g_grid.reset();
+        return;
+    }
+    g_was = true;
+    const int64_t at = g_grid.slot(now, period, g_refresh_ns.load(std::memory_order_relaxed));
+    g_frames.fetch_add(1, std::memory_order_relaxed);
+    if (at <= now) return;
+    g_held_ns.fetch_add(static_cast<uint64_t>(at - now), std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::nanoseconds(at - now));
+}
+
+// For the "Present" log line: empty while switched off.
+std::string take_stats() {
+    const uint64_t n = g_frames.exchange(0, std::memory_order_relaxed), ns = g_held_ns.exchange(0, std::memory_order_relaxed);
+    if (n == 0) return {};
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), " | shown on the limit's grid %llu, held avg %.1f ms", static_cast<unsigned long long>(n),
+                  static_cast<double>(ns) / 1e6 / static_cast<double>(n));
+    return buf;
+}
+}  // namespace even_presents
+
 // The hold of a gated present (PresentGate above), on the present thread (fg_pacer) after the GPU finished the
 // command buffer. The game's pacing holds a real frame at most half of its 100 ms interval cap; kMaxHoldNs only keeps
 // a value that never comes (frame generation switched off with a present in flight) from stopping the display.
@@ -777,6 +821,7 @@ bool reached(const PresentGate& g) {
 // Blocks (no lock of the caller held) until every value of `g` is reached or kMaxHoldNs passed, then releases the
 // gate's events.
 void hold(const PresentGate& g) {
+    even_presents::hold(g.n != 0);
     if (g.n == 0) return;
     const int64_t t0 = mono_now_ns();
     bool ok = reached(g);
@@ -814,7 +859,8 @@ std::string take_stats() {
     const uint64_t sum = g_held_ns.exchange(0, std::memory_order_relaxed);
     const uint64_t mx = g_held_max_ns.exchange(0, std::memory_order_relaxed);
     const uint64_t tmo = g_timeouts.exchange(0, std::memory_order_relaxed);
-    if (held == 0 && not_held == 0) return {};
+    const std::string even = even_presents::take_stats();
+    if (held == 0 && not_held == 0) return even;
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   " | held for the game's event waits %llu (avg %.1f max %.1f ms, %llu gave up after %.0f ms), "
@@ -822,7 +868,7 @@ std::string take_stats() {
                   static_cast<unsigned long long>(held), held ? static_cast<double>(sum) / 1e6 / static_cast<double>(held) : 0.0,
                   static_cast<double>(mx) / 1e6, static_cast<unsigned long long>(tmo),
                   static_cast<double>(kMaxHoldNs) / 1e6, static_cast<unsigned long long>(not_held));
-    return buf;
+    return buf + even;
 }
 }  // namespace present_gate
 

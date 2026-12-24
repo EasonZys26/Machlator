@@ -81,6 +81,7 @@ struct VkAllocatedImage {
     uint32_t depth = 1;
     uint32_t mip_levels = 1;
     uint32_t array_layers = 1;
+    uint32_t samples = 1;  // a pixel (multisampling)
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDeviceSize alloc_bytes = 0;  // device memory behind it (VkContext's memory statistics)
 };
@@ -226,8 +227,9 @@ public:
         // VK_IMAGE_TYPE_3D even at depth 1 (Metal MTLTextureType3D 1x1x1: UE4's black / white volume textures).
         bool force_3d = false,
         // One more format for the views of a MUTABLE_FORMAT image, added to its format list (R64_UINT for the
-        // atomic views of RG32Uint textures); VK_FORMAT_UNDEFINED for none.
-        VkFormat extra_view_format = VK_FORMAT_UNDEFINED);
+        // atomic views of RG32Uint textures, the sRGB formats of R8 / R8G8); VK_FORMAT_UNDEFINED for none.
+        VkFormat extra_view_format = VK_FORMAT_UNDEFINED,
+        uint32_t samples = 1);  // a pixel; a count the device has for the format and usage
     void destroy_image(VkAllocatedImage& img);
     // A 2D image of one mip and one layer in LINEAR tiling, for another API on this GPU to draw into (graphics/gl: the
     // host's GL). `fd` is the caller's to close; `pitch` the bytes between rows. Created in VK_IMAGE_LAYOUT_UNDEFINED.
@@ -507,6 +509,8 @@ public:
     bool depth_bias_clamp_enabled() const { return has_depth_bias_clamp_; }
     // dualSrcBlend: Metal [[color(0), index(1)]] outputs and MTLBlendFactorSource1* blend factors.
     bool dual_src_blend_enabled() const { return has_dual_src_blend_; }
+    // Images may be made in VK_FORMAT_A8_UNORM_KHR (VK_KHR_maintenance5); what the format can do is asked for apart.
+    bool a8_format_enabled() const { return has_a8_format_; }
     bool depth_clamp_dynamic_enabled() const { return has_dyn_depth_clamp_; }
     // depthClamp feature (enabled whenever offered): depthClampEnable in a pipeline's rasterization state.
     bool depth_clamp_enabled() const { return has_depth_clamp_; }
@@ -730,6 +734,7 @@ private:
     bool swapchain_input_attachment_ = false;
     bool has_occlusion_precise_ = false;
     bool has_dual_src_blend_ = false;
+    bool has_a8_format_ = false;
     bool has_dyn_depth_clamp_ = false;
     bool has_sampler_aniso_ = false;
     float max_sampler_aniso_ = 1.0f;

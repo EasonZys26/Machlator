@@ -251,10 +251,14 @@ constexpr uint32_t kTranslatorAbOcclusionFar = 64u;
 //     joining such words, and what Qualcomm's compiler makes of them is not known. NBA 2K26's skinning shader on the PC's
 //     Turnip: 48 reads become 12. Which is faster on a phone has not been measured.
 constexpr uint32_t kTranslatorAbRowLoads = 128u;
+//   kTranslatorAbSingleSample (2026-12-24, MACHLATOR_MSAA=0, or a device without multisampled depth and colour): multisampled
+//     textures are made with one sample a pixel, as up to 0.5.95, so a read of any sample is a read of the texel,
+//     get_num_samples() is 1 and [[sample_id]] 0. Without the bit they are Vulkan's multisampled images.
+constexpr uint32_t kTranslatorAbSingleSample = 256u;
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
                                             kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar |
-                                            kTranslatorAbRowLoads;
+                                            kTranslatorAbRowLoads | kTranslatorAbSingleSample;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
 // Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer

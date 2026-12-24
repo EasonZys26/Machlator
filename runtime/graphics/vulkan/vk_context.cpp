@@ -69,6 +69,13 @@ constexpr VkStructureType kStypeMapPlacedProps = static_cast<VkStructureType>(10
 constexpr VkStructureType kStypeMapPlacedInfo = static_cast<VkStructureType>(1000272002);
 constexpr VkFlags kMapPlacedBit = 0x1;     // VK_MEMORY_MAP_PLACED_BIT_EXT
 constexpr VkFlags kUnmapReserveBit = 0x1;  // VK_MEMORY_UNMAP_RESERVE_BIT_EXT
+// VK_KHR_maintenance5, likewise (the headers of NDK r26 are 1.3.237).
+constexpr const char* kMaintenance5Ext = "VK_KHR_maintenance5";
+struct MlrMaintenance5Features {
+    VkStructureType sType = static_cast<VkStructureType>(1000470000);
+    void* pNext = nullptr;
+    VkBool32 maintenance5 = VK_FALSE;
+};
 struct MlrMemoryMapInfo {
     VkStructureType sType;
     const void* pNext;
@@ -1191,6 +1198,19 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
         has_dyn_depth_clamp_ = true;
     }
+    // VK_FORMAT_A8_UNORM_KHR: MTLPixelFormatA8Unorm as an image a pass or a shader can write (mtl_image_format_to_vk).
+    MlrMaintenance5Features en_m5;
+    if (avail_set.count(kMaintenance5Ext) && props.apiVersion >= VK_API_VERSION_1_3) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q.pNext = &en_m5;
+        vkGetPhysicalDeviceFeatures2(physical_device_, &q);
+        if (en_m5.maintenance5) {
+            *enable_tail = &en_m5;
+            enable_tail = &en_m5.pNext;
+            dev_exts.push_back(kMaintenance5Ext);
+            has_a8_format_ = true;
+        }
+    }
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR en_exec{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     if (exec_ext && exec_feat.pipelineExecutableInfo) {
@@ -1577,6 +1597,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         has_buffer_marker_ = has_device_fault_ = has_dyn_depth_clamp_ = has_exec_props_ = false;
         has_raster_order_color_ = has_gpl_ = gpl_fast_linking_ = has_module_ids_ = false;
         has_img_compression_query_ = has_image_atomic64_ = has_ray_query_ = false;
+        has_a8_format_ = has_barycentric_ = has_mesh_shaders_ = false;
+        mesh_off_reason_ = "the graphics driver refused the device with its extensions";
         has_dmabuf_export_ = has_memory_fd_ = has_cs_derivatives_ = has_android_buffers_ = false;
         sparse_heaps_ = placed_maps_ = unmap_reserve_ = ubo_cbuffers_ = ubo_cbuffers_exact_ = false;
         vrs_size_ = 0;
@@ -3474,7 +3496,8 @@ bool VkContext::create_image(
     bool reinterpret_views,
     const MemoryPlacer* placer,
     bool force_3d,
-    VkFormat extra_view_format) {
+    VkFormat extra_view_format,
+    uint32_t samples) {
     const bool is_3d = depth > 1 || force_3d;
     if (is_3d) depth = std::max(1u, depth);
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -3484,7 +3507,7 @@ bool VkContext::create_image(
     ici.extent = {std::max(1u, width), std::max(1u, height), is_3d ? depth : 1u};
     ici.mipLevels = std::max(1u, mip_levels);
     ici.arrayLayers = is_3d ? 1u : std::max(1u, array_layers);
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.samples = static_cast<VkSampleCountFlagBits>(std::max(1u, samples));
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3507,7 +3530,8 @@ bool VkContext::create_image(
         case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; break;
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_SRGB_BLOCK; break;
-        // One-way pairs (srgb_to_unorm only): the sRGB image is MUTABLE_FORMAT, its UNORM twin stays plain.
+        // One-way pairs (srgb_to_unorm only): the UNORM image gets its sRGB format as extra_view_format, where it may be
+        // viewed so (new_texture_plain), and is plain otherwise.
         case VK_FORMAT_R8_SRGB: view_formats[1] = VK_FORMAT_R8_UNORM; break;
         case VK_FORMAT_R8G8_SRGB: view_formats[1] = VK_FORMAT_R8G8_UNORM; break;
         default: break;
@@ -3534,17 +3558,25 @@ bool VkContext::create_image(
         fmt_list.pViewFormats = view_formats;
         ici.pNext = &fmt_list;
     }
-    // Storage images with mip levels are kept uncompressed (2026-12-16, Turnip v27 A8xx): Death Stranding's depth
-    // pyramid (R32Float 208x117, 7 levels, written level by level by compute) held the right level 0 in a GPU copy,
-    // while every level built from it by sampling level 0 and writing the next through a storage view stayed zero
-    // (0.4.35 log 232155). The driver compresses R32Float storage images (UBWC); this takes that out for such chains.
+    // Storage images with mip levels are kept uncompressed since 0.4.36: Death Stranding's depth pyramid (R32Float
+    // 208x117, 7 levels, written level by level by compute) held the right level 0 while the levels made from it stayed
+    // zero, and the driver's compression was suspected. It was not that: the next run was the same (0.4.36, log 234025),
+    // and the cause was a view swizzle of four zeros, taken for what it says until 0.4.39. Every version up to 0.4.35 let
+    // the driver compress them. What the rule costs is memory traffic for bloom chains, depth pyramids and the like.
+    // MACHLATOR_COMPRESS_MIPS=1 leaves them to the driver again, off until a phone has shown the pictures with it.
+    static const bool s_compress_mips = [] {
+        const char* v = std::getenv("MACHLATOR_COMPRESS_MIPS");
+        const bool on = v && std::strcmp(v, "1") == 0;
+        if (on) MLR_LOGW(kTag, "Storage images with mip levels may be compressed by the driver (MACHLATOR_COMPRESS_MIPS=1)");
+        return on;
+    }();
     VkImageCompressionControlEXT icc{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT};
     // t_image_uncompressed: see vk_context.hpp (a placement heap's texture at the game's offset).
     if (has_img_compression_query_ && t_image_uncompressed) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
-    } else if (has_img_compression_query_ && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
+    } else if (has_img_compression_query_ && !s_compress_mips && (usage & VK_IMAGE_USAGE_STORAGE_BIT) && ici.mipLevels > 1) {
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         icc.pNext = ici.pNext;
         ici.pNext = &icc;
@@ -3571,9 +3603,9 @@ bool VkContext::create_image(
         r != VK_SUCCESS) {
         static int warn = 0;
         if (warn++ < 20) {
-            MLR_LOGW(kTag, "vkCreateImage failed (%d): fmt=%d %ux%ux%u mips=%u layers=%u usage=0x%x flags=0x%x",
+            MLR_LOGW(kTag, "vkCreateImage failed (%d): fmt=%d %ux%ux%u mips=%u layers=%u samples=%u usage=0x%x flags=0x%x",
                      static_cast<int>(r), static_cast<int>(format), ici.extent.width, ici.extent.height,
-                     ici.extent.depth, ici.mipLevels, ici.arrayLayers, usage, flags);
+                     ici.extent.depth, ici.mipLevels, ici.arrayLayers, static_cast<unsigned>(ici.samples), usage, flags);
         }
         out_img.image = VK_NULL_HANDLE;
         return false;
@@ -3713,6 +3745,7 @@ bool VkContext::create_image(
     out_img.depth = ici.extent.depth;
     out_img.mip_levels = ici.mipLevels;
     out_img.array_layers = ici.arrayLayers;
+    out_img.samples = static_cast<uint32_t>(ici.samples);
     out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }

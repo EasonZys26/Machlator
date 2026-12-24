@@ -74,6 +74,8 @@ INT_CASES = [  # with signedness in the name; the arguments are the words
 class Kernel:
     """Loads arguments from buffer 0, stores results in buffer 1, a slot each."""
 
+    group_words = ""  # lengths of the threadgroup memory parameters, in words
+
     def __init__(self):
         self.decls, self.body, self.n = {}, [], 0
         self.globals, self.in_space = "", 1
@@ -191,6 +193,12 @@ def memory_kernel() -> Kernel:
   store float %second, ptr %to, align 4
   %back = load float, ptr %to, align 4
   %x = load float, ptr addrspace(2) %in, align 4
+  ; a whole struct with an array in it, from the buffer to the end of the results: floats 5 and 6 are its array's last two
+  %all = load %T, ptr addrspace(2) %in, align 4
+  %room = getelementptr inbounds i8, ptr addrspace(1) %out, i64 SPARE
+  store %T %all, ptr addrspace(1) %room, align 4
+  %there = getelementptr inbounds i8, ptr addrspace(1) %room, i64 16
+  %fifth = load float, ptr addrspace(1) %there, align 4
   %go = fcmp oeq float %x, 1.0
   br i1 %go, label %late, label %early
 early:
@@ -204,7 +212,9 @@ end:'''.splitlines()
     k.store("half", "%h", "a global of one half", "H", [0x3C3C])
     k.store("i32", "%t2", "a constant address with inrange", "I", [33])
     k.store("float", "%back", "a member of a loaded struct, stored elsewhere", "f", [2.0])
+    k.store("float", "%fifth", "a struct with an array, loaded and stored whole", "f", [5.0])
     k.store("i32", "%e", "blocks in another order", "I", [80])
+    k.body = [line.replace("SPARE", str(len(k.want) * SLOT)) for line in k.body]  # behind the results
     return k
 
 
@@ -249,8 +259,66 @@ def atomic64_kernel() -> Kernel:
     return k
 
 
+class GroupArgument(Kernel):
+    """`threadgroup Rec* tg [[threadgroup(0)]]` beside a device buffer 0, as SPIRV-Cross writes a hull kernel's gl_in: each
+    thread leaves a record there, and after the barrier reads its neighbour's, the first one, and buffer 0, which nobody wrote."""
+
+    group_words = "256"  # setThreadgroupMemoryLength: 32 records of 32 bytes
+
+    def __init__(self):
+        super().__init__()
+        self.input += struct.pack("<4I", 0xCAFE, 1, 2, 3)
+        for i in range(32):
+            self.want.append((f"thread {i}: its neighbour's record, the first one, buffer 0", "I", [(i + 1) % 32 * 3 + 7, 7, 0xCAFE, i], 0.0))
+
+    def ir(self) -> str:
+        return PRELUDE + r"""
+%Rec = type { <4 x float>, i32, [12 x i8] }
+declare void @air.wg.barrier(i32, i32)
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, ptr addrspace(3) %tg, i32 %id) {
+entry:
+  %i = zext i32 %id to i64
+  %f = uitofp i32 %id to float
+  %v = insertelement <4 x float> zeroinitializer, float %f, i64 0
+  %pv = getelementptr inbounds %Rec, ptr addrspace(3) %tg, i64 %i, i32 0
+  store <4 x float> %v, ptr addrspace(3) %pv, align 16
+  %n3 = mul i32 %id, 3
+  %n = add i32 %n3, 7
+  %pn = getelementptr inbounds %Rec, ptr addrspace(3) %tg, i64 %i, i32 1
+  store i32 %n, ptr addrspace(3) %pn, align 16
+  call void @air.wg.barrier(i32 2, i32 1)
+  %j1 = add i32 %id, 1
+  %j = and i32 %j1, 31
+  %jw = zext i32 %j to i64
+  %pj = getelementptr inbounds %Rec, ptr addrspace(3) %tg, i64 %jw, i32 1
+  %a = load i32, ptr addrspace(3) %pj, align 16
+  %p0 = getelementptr inbounds %Rec, ptr addrspace(3) %tg, i64 0, i32 1
+  %b = load i32, ptr addrspace(3) %p0, align 16
+  %c = load i32, ptr addrspace(1) %in, align 4
+  %whole = load <4 x float>, ptr addrspace(3) %tg, align 16
+  %w0 = extractelement <4 x float> %whole, i64 0
+  %z = fptoui float %w0 to i32
+  %d = add i32 %z, %id
+  %r0 = insertelement <4 x i32> undef, i32 %a, i64 0
+  %r1 = insertelement <4 x i32> %r0, i32 %b, i64 1
+  %r2 = insertelement <4 x i32> %r1, i32 %c, i64 2
+  %r3 = insertelement <4 x i32> %r2, i32 %d, i64 3
+  %po = getelementptr inbounds <4 x i32>, ptr addrspace(1) %out, i64 %i
+  store <4 x i32> %r3, ptr addrspace(1) %po, align 16
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"Rec", !"air.arg_name", !"tg"}
+!6 = !{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
+"""
+
 RUN = {"math_float": math_kernel(False), "math_half": math_kernel(True), "integers": int_kernel(), "memory": memory_kernel(),
-       "static_init": static_init_kernel(), "atomics_64": atomic64_kernel()}
+       "static_init": static_init_kernel(), "atomics_64": atomic64_kernel(), "group_argument": GroupArgument()}
 
 # --- modules that must be valid / refused --------------------------------------------------------------------------
 BUF = r'''
@@ -454,7 +522,7 @@ def run_kernel(exe: Path, work: Path, spv: Path, k: Kernel) -> list:
     image = (bytes(4096) + bytes(k.input)).ljust(out_at, b"\0") + bytes(len(k.want) * SLOT)
     (work / "mem.bin").write_bytes(image)
     r = subprocess.run([str(exe), str(spv), "32", "1", str(work / "mem.bin"), str(work / "out.bin"), "4096", str(out_at)],
-                       capture_output=True, text=True, timeout=60, env={**os.environ, "WAVE": "32"})
+                       capture_output=True, text=True, timeout=60, env={**os.environ, "WAVE": "32", "GROUP_WORDS": k.group_words})
     if r.returncode == 3:
         return None
     if r.returncode:

@@ -40,6 +40,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ZONE_BLOCKS", "0", str(R.string.switch_zone_blocks)),
             RuntimeSwitch("MACHLATOR_JOIN_PASSES", "1", str(R.string.switch_join_passes)),
             RuntimeSwitch("MACHLATOR_PASS_OVERLAP", "1", str(R.string.switch_pass_overlap)),
+            RuntimeSwitch("MACHLATOR_COMPRESS_MIPS", "1", str(R.string.switch_compress_mips)),
             RuntimeSwitch("MACHLATOR_MALI_CONST_HOIST", "0", str(R.string.switch_mali_const_hoist)),
             RuntimeSwitch("MACHLATOR_HOST_PROLOGUE", "0", str(R.string.switch_host_prologue), onByDefault = true),
             RuntimeSwitch("MACHLATOR_SG_FENCE_DROP", "1", str(R.string.switch_sg_fence_drop)))
@@ -50,6 +51,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
                 RuntimeSwitch("MACHLATOR_APPLE8", "1", str(R.string.switch_apple8)))),
         str(R.string.picture_checks) to listOf(
             RuntimeSwitch("MACHLATOR_EVENT_ORDER", "0", str(R.string.switch_event_order), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_A8_FORMAT", "0", str(R.string.switch_a8_format), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_MSAA", "0", str(R.string.switch_msaa), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_EVEN_PRESENTS", "1", str(R.string.switch_even_presents)),
             RuntimeSwitch("MACHLATOR_ICB_UNPACK", "1", str(R.string.switch_icb_unpack)),
             RuntimeSwitch("MACHLATOR_VRS", "1", str(R.string.test_the_game_s_3d_scene)),
             RuntimeSwitch("MACHLATOR_VRS_4X4", "1", str(R.string.the_same_test_at_4x4_pixels)),

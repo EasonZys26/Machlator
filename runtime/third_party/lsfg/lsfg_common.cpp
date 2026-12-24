@@ -142,7 +142,7 @@ void Buffer::Release() {
     memory = VK_NULL_HANDLE;
 }
 
-LsfgImage::LsfgImage(const Device& device_, VkExtent2D extent_, VkFormat format_)
+LsfgImage::LsfgImage(const Device& device_, VkExtent2D extent_, VkFormat format_, bool written)
     : device{device_.Handle()},
       extent{std::max(1u, extent_.width), std::max(1u, extent_.height)}, format{format_} {
     VkImageCreateInfo image_ci{};
@@ -155,7 +155,7 @@ LsfgImage::LsfgImage(const Device& device_, VkExtent2D extent_, VkFormat format_
     image_ci.samples = VK_SAMPLE_COUNT_1_BIT;
     image_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     image_ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                     VK_IMAGE_USAGE_SAMPLED_BIT | (written ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
     image_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     image_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkd.CreateImage(device, &image_ci, nullptr, &image) != VK_SUCCESS) {

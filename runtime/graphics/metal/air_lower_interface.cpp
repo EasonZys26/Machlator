@@ -832,6 +832,25 @@ void AirLowering::declare_stage_interface() {
                     spv.type_pointer(kSpvStorageInput, spv.type_array(t_u32, spv.const_u32(1))), kSpvStorageInput);
                 spv.add_decorate(in_sample_mask, kSpvDecBuiltIn, {20 /* SampleMask */});
                 iface_vars.push_back(in_sample_mask);
+            } else if (pm.is_sample_id() && !pm.unused && in_sample_id == 0 &&
+                       !(translator_ab() & kTranslatorAbSingleSample)) {
+                // [[sample_id]] -> BuiltIn SampleId: the shader runs once a sample then, as in Metal. SamplePosition is
+                // what get_sample_position() of that sample is (call_get_sample_position).
+                spv.add_capability(35 /* SampleRateShading */);
+                in_sample_id = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+                spv.add_decorate(in_sample_id, kSpvDecBuiltIn, {18 /* SampleId */});
+                spv.add_decorate(in_sample_id, 14 /* Flat */);
+                iface_vars.push_back(in_sample_id);
+                const bool asks_position = std::any_of(mod.insts.begin(), mod.insts.end(), [&](const AirInst& in) {
+                    return in.rec_code == 34 /* CALL */ && in.callee_val_idx < mod.values.size() &&
+                           mod.values[in.callee_val_idx].name.rfind("air.get_sample_position.", 0) == 0;
+                });
+                if (asks_position) {
+                    in_sample_pos = spv.add_variable(
+                        spv.type_pointer(kSpvStorageInput, spv.type_vector(t_f32, 2)), kSpvStorageInput);
+                    spv.add_decorate(in_sample_pos, kSpvDecBuiltIn, {19 /* SamplePosition */});
+                    iface_vars.push_back(in_sample_pos);
+                }
             } else if (is_fragment_lane_builtin(pm.semantic) && !pm.unused && in_sg_lane == 0) {
                 // Fragment [[thread_index_in_simdgroup]]: the lane of the 32-lane SIMD-group model (var_sg_lane). Read as 0
                 // until 0.4.89, so DXIL's IsHelperLane() as the shader converter writes it -- (1 << lane) & ballot(!helper)
@@ -1313,9 +1332,18 @@ bool AirLowering::call_interpolate(const AirInst& inst, const std::string& cname
         spv.add_capability(52 /* InterpolationFunction */);
         raw = spv.alloc_id();
         spv.emit_op(12 /* OpExtInst */, {t_v4f32, raw, glsl_ext, 78 /* InterpolateAtOffset */, var, off});
+    } else if (const bool centroid = cname.rfind("air.interpolate_centroid_", 0) == 0;
+               !(translator_ab() & kTranslatorAbSingleSample) &&
+               (centroid || (cname.rfind("air.interpolate_sample_", 0) == 0 && inst.args.size() >= 2))) {
+        spv.add_capability(52 /* InterpolationFunction */);
+        raw = spv.alloc_id();
+        if (centroid) {
+            spv.emit_op(12 /* OpExtInst */, {t_v4f32, raw, glsl_ext, 76 /* InterpolateAtCentroid */, var});
+        } else {
+            spv.emit_op(12 /* OpExtInst */, {t_v4f32, raw, glsl_ext, 77 /* InterpolateAtSample */, var, get_val(inst.args[1])});
+        }
     } else {
-        // Center, centroid and sample: the runtime renders single-sampled (MSAA textures are created with one
-        // sample), where all three are the pixel center.
+        // The center; with one sample a pixel the centroid and the sample are there too.
         raw = spv.alloc_id();
         spv.emit_op(61 /* OpLoad */, {t_v4f32, raw, var});
     }
@@ -1771,6 +1799,8 @@ void AirLowering::bind_parameters() {
                 MLR_LOGW("AIR2SPV", "%s: sample_mask input of unexpected type: reads as 0", fn.name.c_str());
                 v.spv_id = spv.const_null(spv_t);
             }
+        } else if (pm.is_sample_id() && in_sample_id != 0) {
+            v.spv_id = load_id(in_sample_id);
         } else if ((pm.semantic == "air.patch_id" || pm.semantic == "air.primitive_id") && in_patch_id != 0) {
             v.spv_id = load_id(in_patch_id);
         } else if (pm.semantic == "air.patch_control_point_input" && tess_eval) {
@@ -1853,8 +1883,8 @@ void AirLowering::bind_parameters() {
             spv.emit_op(128 /* OpIAdd */, {t_u64, handle, idx64, spv.const_u64(kSmpGpuIdBase)});
             v.spv_id = handle;
         } else {
-            // [[sample_id]]: every texture is single-sampled here (multisampling is not implemented), so 0 is its value.
-            if (!pm.unused && (!pm.unknown.empty() || !pm.semantic.empty()) && pm.unknown != "air.sample_id") {
+            // [[sample_id]]: 0 is its value where multisampled textures are made single-sampled (kTranslatorAbSingleSample).
+            if (!pm.unused && (!pm.unknown.empty() || !pm.semantic.empty()) && !pm.is_sample_id()) {
                 MLR_LOGW("AIR2SPV", "%s: parameter %u semantic '%s' is not materialized for this stage: reads as 0",
                          fn.name.c_str(), v.param_idx, (pm.unknown.empty() ? pm.semantic : pm.unknown).c_str());
             }

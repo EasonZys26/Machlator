@@ -449,6 +449,24 @@ int main() {
         check(!any, "a shadow atlas nobody fills as a whole stays one that is kept");
     }
     {
+        // A draw left out in the last frame of a pass: what it drew keeps the hole.
+        PassHistory h;
+        for (uint64_t f = 1; f < 10; ++f) {
+            for (uint64_t pass : {1, 2, 3}) h.redrawn(f, pass, 7, true);
+            if (f == 5) h.lacks(f, 1);
+            if (f == 9) h.lacks(f, 2);
+        }
+        check(h.not_again(9) == 0, "it may still be drawn again");
+        for (uint64_t f = 10; f < 400; ++f) h.redrawn(f, 3, 7, true);
+        check(h.not_again(9 + PassHistory::kAgain - 1) == 0, "for a while");
+        check(h.not_again(400) == 1 && h.not_again(1000) == 0, "the pass that never came back is told, once");
+        h.lacks(400, 99);
+        h.redrawn(401, 4, 7, true);
+        h.lacks(401, 4);
+        h.redrawn(900, 4, 7, true);  // drawn again after a long pause
+        check(h.not_again(2000) == 0, "one that came back late, or that nothing is known of, is not");
+    }
+    {
         // The pass's colours are cleared in every frame, its depth buffer is kept.
         constexpr bool kView = true;
         using Colour = PassHistory::Colour;

@@ -301,6 +301,10 @@ private:
         uint32_t img_t, var, texel_t;
         bool is_int;
     };
+    // Calls on a multisampled texture (texture2d_ms, depth2d_ms) with real multisampling: the view declared for them.
+    bool is_ms_call(const std::string& callee) const;
+    Tex2DView ms_view_for(const std::string& callee);
+    uint32_t load_ms_image(uint32_t texture_arg, const Tex2DView& view);
 
     // Level-of-detail / offset operands of an air.sample_texture_* call. AIR layouts (every signature in the
     // shadermetal + staticshadermetal corpora, collected with tools/air_call_sigs.py):
@@ -507,6 +511,7 @@ private:
     uint32_t in_front_facing{};
     uint32_t in_barycentric[2]{};  // [[barycentric_coord]]: perspective correct, linear on the screen
     uint32_t in_sample_mask{};  // BuiltIn SampleMask input (uint[1]) for a [[sample_mask]] parameter
+    uint32_t in_sample_id{}, in_sample_pos{};  // BuiltIn SampleId / SamplePosition for a [[sample_id]] parameter
     // Post-tessellation vertex function ([[patch(triangle|quad, N)]], mod.patch_type != 0): lowered as a
     // TessellationEvaluation shader. One Input array per control-point field (Location from the
     // patch_control_point_input list, read by MTL_CONTROL_POINT_FN calls), TessCoord, PrimitiveId.
@@ -573,6 +578,8 @@ private:
     // texture through the float-typed image is undefined in Vulkan (format numeric type must match the
     // OpTypeImage Sampled Type), so .u./.s. reads and gathers use these aliases instead.
     uint32_t t_img2d_arr_u{}, var_tex_u{}, t_img2d_arr_s{}, var_tex_s{};
+    // Multisampled views of binding 0 (a multisampled texture's descriptor is in the same slot): [0] float, [1] uint, [2] int.
+    uint32_t t_img2d_ms[3]{}, var_tex_ms[3]{};
     // The same for 3D (binding 3) and cube (binding 4) textures: [0] uint, [1] int.
     uint32_t t_img3d_i[2]{}, var_tex3d_i[2]{}, t_imgcube_i[2]{}, var_texcube_i[2]{};
 
@@ -900,6 +907,12 @@ private:
     uint32_t ro_block_ptr_type(uint32_t member_t);
     uint32_t ro_member_ptr(uint32_t member_t, uint32_t addr_u64);
     uint32_t emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded = false, bool read_only = false);
+    // Values of any type in buffer memory: structs and arrays part by part.
+    bool in_parts(uint32_t air_t) const;
+    template <class F>
+    void for_parts(uint32_t air_t, F&& part);
+    uint32_t emit_load_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, bool read_only);
+    void emit_store_of(uint32_t air_t, uint64_t align, uint32_t addr_u64, uint32_t value);
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
     uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
                             uint64_t align = 4, uint32_t dyn_vec4_reach = UINT32_MAX, uint32_t row_zeros = 0);

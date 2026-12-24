@@ -1030,13 +1030,12 @@ int darwin_fclose(FILE* f) {
 int darwin_dup2(int from, int to) {
     if (from != to && !guest_fd_check_replace(to, __builtin_return_address(0))) return -1;
     errno = 0;
-    const int r = ::dup2(from, to);
+    const int r = kqueue_dup2(from, to);
     if (r >= 0 && r != from) guest_fd_adopt(r);
     if (r < 0) {
         sync_darwin_errno_from_host();
         return r;
     }
-    kqueue_note_dup(from, r);
     if (r != from) vfs::dup_fd(from, r);
     return r;
 }

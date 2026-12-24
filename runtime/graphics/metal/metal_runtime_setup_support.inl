@@ -645,9 +645,9 @@ void key_pipeline_cache_by_driver() {
         std::error_code rec;
         const auto sz = fs::file_size(others[i].second, rec);
         fs::remove(others[i].second, rec);
-        // Its PSO warm-up lists (the variant is part of the stem; .warmed.txt = 0.1.60 and earlier) and the particle
-        // kernels built ahead.
-        for (const char* ext : {".warmed.v2.txt", ".ondisk.txt", ".warmed.txt", ".particles.pack"}) {
+        // Its PSO warm-up lists (the variant is part of the stem; .warmed.txt = 0.1.60 and earlier), the particle
+        // kernels built ahead and the pipelines it did not come back from.
+        for (const char* ext : {".warmed.v2.txt", ".ondisk.txt", ".warmed.txt", ".particles.pack", ".particles.ondisk.pack", ".begun.txt"}) {
             fs::path with_it = others[i].second;
             fs::remove(with_it.replace_extension(ext), rec);
         }

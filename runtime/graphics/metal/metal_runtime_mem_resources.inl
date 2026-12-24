@@ -13,18 +13,20 @@
 // their RetireTicket is ready and returns texture slots (re-pointed at the fallback descriptors) to a
 // free list. Views copy each other's VkImage/VkImageView handles, so an image and EVERY view created on
 // it are destroyed together, when the last texture referencing the image is released.
-struct ImageOwner {
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkDeviceSize alloc_bytes = 0;  // size of `memory`, returned to VkContext's statistics with it
-    uint64_t suballoc = 0;         // VkAllocatedImage::suballoc: a range of the GPU allocator's blocks (phase 3 M1)
-    uint32_t refs = 0;
-    uint8_t kind = 0;              // g_img_bytes_by_kind index: 1 render target, 2 texture; 0 = not counted there
-    std::vector<VkImageView> views;
-    // For the memory census (log_memory_census): what the game asked for.
+// For the memory census (log_memory_census): what the game asked for.
+struct ImageFacts {
+    uint8_t kind = 0;  // g_img_bytes_by_kind index: 1 render target, 2 texture; 0 = not counted there
     uint32_t w = 0, h = 0, layers = 0, mips = 0, samples = 0, fmt = 0, usage = 0, type = 0;
     uint64_t created_frame = 0;
     uint32_t caller = 0;  // g_image_callers index, 0 = not taken
     uint64_t object = 0;  // the MTLTexture it was made for, veiled (start_holder_search); never followed as a pointer
+};
+struct ImageOwner : ImageFacts {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize alloc_bytes = 0;  // size of `memory`, returned to VkContext's statistics with it
+    uint64_t suballoc = 0;         // VkAllocatedImage::suballoc: a range of the GPU allocator's blocks (phase 3 M1)
+    uint32_t refs = 0;
+    std::vector<VkImageView> views;
 };
 // Where in the game textures are made, for the census: the innermost three of its return addresses (game_addresses), by
 // number. Taken for images of kImageCallerBytes and more; guarded by g_release_mtx like the owners.
@@ -657,7 +659,7 @@ void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out
     // 4-byte default, giving wrong row pitches for their blits). Depth/stencil sizes are per copied aspect.
     switch (fmt) {
         case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
-        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT:
+        case VK_FORMAT_R8_SRGB: case VK_FORMAT_S8_UINT: case kVkFormatA8:
             out_block_bytes = 1; return;
         case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
         case VK_FORMAT_R8G8_SRGB:
@@ -877,7 +879,7 @@ uint64_t dev_arg_buf_tier(MlrMTLDevice*, objc::SEL) { return 1; }  // Tier 2 = 1
 uint64_t dev_max_arg_samplers(MlrMTLDevice*, objc::SEL) { return 64; }
 uint64_t dev_rw_tex_tier(MlrMTLDevice*, objc::SEL) { return 1; }
 bool dev_supports_sample_count(MlrMTLDevice*, objc::SEL, uint64_t sc) {
-    return sc == 1 || sc == 2 || sc == 4;
+    return sc == 1 || ((sc == 2 || sc == 4) && (!msaa_on() || (ms_counts() & sc)));
 }
 // MTLFeatureSet answers like a Mac's own device: every set up to the highest one that exists - macOS GPU family 2,
 // version 1 (10005). MTLDevice.h numbers the macOS sets macOS_GPUFamily1_v1..v4 = 10000, 10001, 10003, 10004 with
@@ -1760,6 +1762,24 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL s, MlrMTLTextureDescriptor* d
     return v;
 }
 
+// The VkFormat of a new texture's image: that of its pixel format. An A8Unorm texture stays R8 (mtl_image_format_to_vk)
+// where the alpha format would take something away: views in the other 8-bit formats (MTLTextureUsagePixelFormatView;
+// Vulkan keeps the alpha format in a class of its own), shader writes on a driver that cannot do them in it, a
+// buffer's memory.
+VkFormat texture_image_format(const MlrMTLTextureDescriptor* d) {
+    const VkFormat f = mtl_image_format_to_vk(d->pixel_format);
+    if (f != kVkFormatA8) return f;
+    const bool written = (d->usage & 0x26) != 0;  // ShaderWrite, RenderTarget, ShaderAtomic
+    if (!(d->usage & 0x10) && !t_tbuf_backing && (!(d->usage & 0x22) || format_supports_storage(f))) return f;
+    static std::atomic<uint32_t> s_logs{0};
+    if (written && s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW(kTag, "A8Unorm texture %llux%llu, usage 0x%llx, stays R8: passes and shaders writing it store red, not alpha",
+                 static_cast<unsigned long long>(d->width), static_cast<unsigned long long>(d->height),
+                 static_cast<unsigned long long>(d->usage));
+    }
+    return mtl_pixel_format_to_vk(d->pixel_format);
+}
+
 void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc) {
     auto* tex = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
     tex->device = dev;
@@ -1840,15 +1860,8 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
         }
         return tex;
     }
-    if (tex->sample_count > 1) {
-        static std::atomic<uint32_t> s_msaa{0};
-        if (s_msaa.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGW(kTag, "MSAA texture (%s, %llu samples) created single-sampled: multisampling not implemented",
-                     mtl_pixel_format_name(desc->pixel_format), static_cast<unsigned long long>(tex->sample_count));
-        }
-    }
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        VkFormat vk_fmt = mtl_pixel_format_to_vk(desc->pixel_format);
+        VkFormat vk_fmt = texture_image_format(desc);
         bool is_depth = vk_format_is_depth(vk_fmt);
         VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         // Attachment usage wherever the format can be an attachment, whatever MTLTextureUsage says: Apple GPUs often
@@ -1957,6 +1970,26 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
             img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             tex->mutable_srgb = true;
         }
+        // R8Unorm / RG8Unorm viewed as their sRGB formats: Unreal makes the pages of virtual textures as R8Unorm without a
+        // usage and reads them through an R8Unorm_sRGB view (544x136, 544x1768 in logs of two games up to 0.5.38). The view
+        // kept the image's format, so greyscale colours were read without the sRGB decode, too bright. Only for textures
+        // that are not declared as render targets or written by shaders: older Adrenos compress single-format 8-bit
+        // images, and a second format would end that for masks and the like.
+        VkFormat narrow_srgb = VK_FORMAT_UNDEFINED;
+        if ((desc->usage & 0x26) == 0 && !t_tbuf_backing) {
+            narrow_srgb = desc->pixel_format == 10   ? VK_FORMAT_R8_SRGB
+                          : desc->pixel_format == 30 ? VK_FORMAT_R8G8_SRGB
+                                                     : VK_FORMAT_UNDEFINED;
+            // The view takes over the image's usage, so the format has to allow all of it.
+            const VkFormatFeatureFlags need =
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                ((u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0u);
+            if ((vk_format_features(narrow_srgb) & need) != need) narrow_srgb = VK_FORMAT_UNDEFINED;
+        }
+        if (narrow_srgb != VK_FORMAT_UNDEFINED) {
+            img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            tex->mutable_srgb = true;
+        }
         // 0x10 PixelFormatView: views may reinterpret the texels in another format of the same size class.
         const bool reinterpret = (desc->usage & 0x10) && !is_depth && !vk::reinterpret_view_formats(vk_fmt).empty();
         if (reinterpret) {
@@ -1981,6 +2014,16 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                               (vk_fmt == VK_FORMAT_R32G32_UINT || vk_fmt == VK_FORMAT_R32G32_SINT);
         if (want_r64) img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         tex->vk_usage = u;
+        const uint32_t samples = ms_image_samples(vk_fmt, u, img_flags, tex->sample_count);
+        if (tex->sample_count > 1) {
+            static std::atomic<uint32_t> s_msaa{0};
+            if (s_msaa.fetch_add(1, std::memory_order_relaxed) < 12) {
+                MLR_LOGI(kTag, "Multisampled texture id=0x%llx %s %llux%llu usage=0x%llx: %llu samples asked, %u made",
+                         static_cast<unsigned long long>(tex->gpu_id), mtl_pixel_format_name(desc->pixel_format),
+                         static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                         static_cast<unsigned long long>(desc->usage), static_cast<unsigned long long>(tex->sample_count), samples);
+            }
+        }
         const VkImageUsageFlags own_view_usage = view_usage_for(tex, vk_fmt);
         // From -[MTLHeap newTexture...]: placed in the heap's memory (heapmem).
         const vk::MemoryPlacer placer{&heapmem::place, &heapmem::cancel, const_cast<void*>(heapmem::t_heap),
@@ -2072,7 +2115,8 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 reinterpret,
                 heapmem::t_heap ? &placer : pooled ? &pool : nullptr,
                 vol1,
-                want_r64 ? VK_FORMAT_R64_UINT : VK_FORMAT_UNDEFINED);
+                want_r64 ? VK_FORMAT_R64_UINT : narrow_srgb,
+                samples);
         };
         const uint64_t about = tex->width * tex->height * std::max<uint64_t>(1, tex->depth) * layers * 4;
         // Formats the device cannot hold keep the object without an image, as before (logged by create_image).
@@ -2085,6 +2129,15 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
             log_image_compression(tex->vk_img.image, vk_fmt, u, view_aspect, desc->pixel_format, list_kind,
                                   static_cast<uint32_t>(tex->width), static_cast<uint32_t>(tex->height));
             tex->img_3d = is_3d;
+            // An A8Unorm volume stored as R8 (Unity's 4x4x16 dither mask) is read through a swizzled view, as 2D ones are:
+            // up to 0.5.95 its alpha read as 1. Not one a pass draws into: attachment views have no swizzle.
+            if (is_3d && desc->pixel_format == 1 && vk_fmt == VK_FORMAT_R8_UNORM && !(desc->usage & 0x4)) {
+                if (VkImageView alpha = create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect, tex->vk_img.mip_levels, 1,
+                                                             0, 0, VK_IMAGE_VIEW_TYPE_3D, own_view_usage, true)) {
+                    vkDestroyImageView(g_vk->device(), tex->vk_img.view, nullptr);
+                    tex->vk_img.view = alpha;
+                }
+            }
             tex->array_view = is_3d ? VK_NULL_HANDLE
                                     : create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect,
                                                            tex->vk_img.mip_levels, tex->vk_img.array_layers, 0, 0,
@@ -2093,7 +2146,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
             if (is_cube) {
                 tex->cube_view = create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect, tex->vk_img.mip_levels,
                                                       tex->vk_img.array_layers, 0, 0, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
-                                                      own_view_usage);
+                                                      own_view_usage, desc->pixel_format == 1);
                 if (tex->cube_view == VK_NULL_HANDLE) {
                     MLR_LOGW(kTag, "Cube-array view creation failed (fmt=%d %ux%u layers=%u); cube sampling unbound",
                              static_cast<int>(vk_fmt), tex->vk_img.width, tex->vk_img.height, tex->vk_img.array_layers);
@@ -2158,7 +2211,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 register_bindless_texture_id(tex->gpu_id, tex->array_view ? tex->array_view : tex->vk_img.view,
                                              home, tex->storage_view);
                 if (tex->r64_view) register_bindless_r64_view(tex->gpu_id, tex->r64_view);
-                if (tex->array_view) {
+                if (tex->array_view && samples == 1) {  // comparing samplers read no multisampled textures
                     register_bindless_depth_texture_id(tex->gpu_id, tex->array_view, vk_fmt, view_aspect, home);
                 }
                 if (tex->cube_view) register_bindless_texture_id(tex->gpu_id, tex->cube_view, home, VK_NULL_HANDLE, 4);
@@ -2490,7 +2543,9 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         levels.length = end > std::max(first, skip) ? end - std::max(first, skip) : 1;
     }
     if (t && t->vk_img.image != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        VkFormat vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
+        VkFormat vk_fmt = mtl_image_format_to_vk(v->mtl_pixel_format);
+        // An A8Unorm view of an R8 image (texture_image_format) reads through the swizzle.
+        if (vk_fmt == kVkFormatA8 && t->vk_img.format != kVkFormatA8) vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
         bool is_depth = vk_format_is_depth(vk_fmt);
         auto in_class = [&](VkFormat a, VkFormat b) {
             const std::vector<VkFormat> cls = vk::reinterpret_view_formats(a);
@@ -2576,7 +2631,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         if (t->vk_img.depth > 1 || t->img_3d) {
             // View of a 3D texture: only a 3D view of the same image is valid (no 2D-array aliasing).
             VkImageView v3d = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, 1, base_mip, 0,
-                                                   VK_IMAGE_VIEW_TYPE_3D, vusage, false, swz);
+                                                   VK_IMAGE_VIEW_TYPE_3D, vusage, v->mtl_pixel_format == 1, swz);
             v->array_view = VK_NULL_HANDLE;
             v->vk_img.view = v3d ? v3d : t->vk_img.view;
             if (t->storage && format_supports_storage(storage_fmt)) {
@@ -2600,11 +2655,11 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
                                                    base_layer, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_USAGE_STORAGE_BIT);
                 if (v->r64_view) register_bindless_r64_view(v->gpu_id, v->r64_view);
             }
-            if (new_arr) register_bindless_depth_texture_id(v->gpu_id, new_arr, vk_fmt, aspect, home);
+            if (new_arr && t->vk_img.samples == 1) register_bindless_depth_texture_id(v->gpu_id, new_arr, vk_fmt, aspect, home);
             const bool cube_type = v->texture_type == 5 || v->texture_type == 6;
             if (cube_type && t->cube_compat && layers >= 6 && (layers % 6) == 0) {
                 v->cube_view = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, layers, base_mip, base_layer,
-                                                    VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vusage, false, swz);
+                                                    VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vusage, v->mtl_pixel_format == 1, swz);
                 if (v->cube_view) register_bindless_texture_id(v->gpu_id, v->cube_view, home, VK_NULL_HANDLE, 4);
             }
             if (cube_type && !v->cube_view) {
@@ -2754,21 +2809,25 @@ void log_memory_census() {
     std::lock_guard one(s_one);
     struct Img {
         uint64_t bytes;
-        ImageOwner o;
+        ImageFacts o;
     };
     std::vector<Img> imgs;
     uint64_t rt_full = 0, rt_full_n = 0, rt_bytes = 0, tex_big = 0, tex_big_n = 0;
     uint32_t max_w = 0, max_h = 0;
     std::vector<ImageCaller> callers;
+    size_t about = 0;
     {
         std::lock_guard lock(g_release_mtx);
+        about = g_image_owners.size();
+    }
+    imgs.reserve(about + 256);
+    {
+        // Every release of a texture takes this lock and this thread has a low priority: nothing but the copy is in it.
+        std::lock_guard lock(g_release_mtx);
         callers = g_image_callers;
-        imgs.reserve(g_image_owners.size());
         for (const auto& [img, o] : g_image_owners) {
             if (o.kind == 0 || o.alloc_bytes == 0) continue;
-            Img e{o.alloc_bytes, o};
-            e.o.views.clear();
-            imgs.push_back(std::move(e));
+            imgs.push_back(Img{o.alloc_bytes, o});
             if (o.kind == 1) {
                 max_w = std::max(max_w, o.w);
                 max_h = std::max(max_h, o.h);
@@ -2792,7 +2851,7 @@ void log_memory_census() {
     std::string top;
     const uint64_t now = g_present_count.load(std::memory_order_relaxed);
     for (size_t i = 0; i < imgs.size() && i < 16; ++i) {
-        const ImageOwner& o = imgs[i].o;
+        const ImageFacts& o = imgs[i].o;
         char one[128];
         std::snprintf(one, sizeof(one), "%s%.1f %s %ux%ux%u fmt%u mip%u%s%s age %llu",
                       i ? "; " : "", static_cast<double>(imgs[i].bytes) / (1 << 20), o.kind == 1 ? "RT" : "tex", o.w,
@@ -2818,7 +2877,7 @@ void log_memory_census() {
     std::map<uint32_t, Sum> places;
     std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> piles;  // (frame, object) of the large ones
     for (const Img& e : imgs) {
-        const ImageOwner& o = e.o;
+        const ImageFacts& o = e.o;
         char what[96];
         std::snprintf(what, sizeof(what), "%s %ux%ux%u fmt%u mip%u%s%s", o.kind == 1 ? "RT" : "tex", o.w, o.h, o.layers, o.fmt,
                       o.mips, o.samples > 1 ? " MSAA" : "", (o.usage & 0x2) ? " W" : "");

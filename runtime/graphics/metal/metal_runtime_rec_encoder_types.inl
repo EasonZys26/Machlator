@@ -191,18 +191,21 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     };
     Shadow3d shadow3d[kMaxColorAttachments]{};
     uint32_t shadow3d_n = 0;
-    // Colour attachments of this pass that have a resolveTexture (msaa_resolve::). A multisample texture is a
-    // single-sampled image here, so its resolve is a copy into the resolve texture after the pass. `action` starts as
-    // the descriptor's store action and follows setColorStoreAction:atIndex: (Unity leaves MTLStoreActionUnknown in
-    // the descriptor and names the real action before endEncoding); 2 / 3 at the end of the pass = copy.
+    // Attachments of this pass that have a resolveTexture (msaa_resolve::). `action` starts as the descriptor's store
+    // action and follows setColorStoreAction:atIndex: / setDepthStoreAction: (Unity leaves MTLStoreActionUnknown in the
+    // descriptor and names the real action before endEncoding); 2 / 3 at the end of the pass = resolve.
+    static constexpr uint32_t kDepthResolve = kMaxColorAttachments;  // MsaaResolve::index of the depth attachment
     struct MsaaResolve {
         MlrMTLTexture* src = nullptr;
         MlrMTLTexture* dst = nullptr;
-        uint32_t index = 0;  // colour attachment index
+        uint32_t index = 0;  // colour attachment index, or kDepthResolve
         uint32_t src_mip = 0, src_layer = 0, dst_mip = 0, dst_layer = 0;  // absolute, inside the images
+        uint32_t layers = 1;
+        uint32_t filter = 0;  // of depth: MTLMultisampleDepthResolveFilter
+        bool inside = false;  // the render pass resolves it itself, at its end
         uint64_t action = 0;
     };
-    MsaaResolve resolves[kMaxColorAttachments]{};
+    MsaaResolve resolves[kMaxColorAttachments + 1]{};
     uint32_t resolve_n = 0;
     MlrMTLTexture* probe_tex[kMaxColorAttachments + 1]{};
     uint32_t probe_mip[kMaxColorAttachments + 1]{};

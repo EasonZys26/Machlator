@@ -60,6 +60,7 @@ std::string psolib_fn_path(const std::string& dir, uint64_t key) {
 // asks for after a job. g_psolib_listed: in the file, or in g_psolib_built and waiting for the next save of the cache.
 std::unordered_set<std::string> g_psolib_listed;  // guarded by g_psolib_mtx
 std::vector<std::string> g_psolib_built;         // guarded by g_psolib_mtx
+BegunPipelines* g_psolib_begun = nullptr;        // set with g_psolib_loaded; never destroyed: a compile thread may outlive exit()
 // Of a driver that keeps its pipelines itself (open_pipeline_cache): what it has there, in a list of its own.
 std::string psolib_list_path() {
     const std::string& cache_path = g_debug_opts.pipeline_cache_path;
@@ -109,6 +110,9 @@ bool psolib_load_locked() {
             std::fclose(f);
         }
     }
+    const std::string& cache_path = g_debug_opts.pipeline_cache_path;
+    g_psolib_begun = new BegunPipelines(
+        cache_path.empty() ? std::string() : std::filesystem::path(cache_path).replace_extension(".begun.txt").string());
     g_psolib_loaded = true;
     MLR_LOGI(kTag, "PSO library: %zu pipeline states, %zu functions (%s)", g_psolib_states.size(),
              g_psolib_fns.size(), dir.c_str());
@@ -188,10 +192,6 @@ bool psolib_read_file(const std::string& dir, uint64_t key, uint32_t version, Me
     std::fclose(f);
     return ok;
 }
-bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out) {
-    return psolib_read_file(dir, key, kPsoLibFnVersion, out) && psolib_fn_key_of(out) == key;
-}
-
 // The key of a vertex function with what is linked into it: `parts` = its own key, then those of the linked functions.
 uint64_t psolib_linked_key(const std::vector<uint64_t>& parts) {
     uint64_t key = parts[0];
@@ -204,26 +204,66 @@ uint64_t psolib_linked_key(const std::vector<uint64_t>& parts) {
     return key ? key : 1;
 }
 
+bool psolib_read_air(const std::string& dir, uint64_t key, MetallibFunction& out) {
+    return psolib_read_file(dir, key, kPsoLibFnVersion, out) && psolib_fn_key_of(out) == key;
+}
+// The file of a linked function: `out` without AIR, `parts` = the keys of what it was made of.
+bool psolib_read_linked(const std::string& dir, uint64_t key, MetallibFunction& out, std::vector<uint64_t>& parts) {
+    if (!psolib_read_file(dir, key, kPsoLibLinkedVersion, out) || out.bitcode.size() < 2 * sizeof(uint64_t) ||
+        out.bitcode.size() % sizeof(uint64_t) != 0) {
+        return false;
+    }
+    parts.resize(out.bitcode.size() / sizeof(uint64_t));
+    std::memcpy(parts.data(), out.bitcode.data(), out.bitcode.size());
+    out.bitcode.clear();
+    return psolib_linked_key(parts) == key;
+}
+
+// A file that does not give its function back is thrown away, and written again when the game next makes the function. The
+// library knew it by its name alone: at every start the function gave up its AIR for that file (drop_fn_sources), and what
+// needs the AIR later (a stage-in function, an argument encoder's reflection, a damaged cache entry) went without.
+void psolib_drop_damaged(const std::string& dir, uint64_t key) {
+    std::lock_guard lock(g_psolib_mtx);
+    if (!psolib_load_locked() || !g_psolib_fns.count(key)) return;
+    const std::string path = psolib_fn_path(dir, key);
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        std::fclose(f);
+        MetallibFunction fn;
+        std::vector<uint64_t> parts;
+        // Whole after all: another thread has written it meanwhile.
+        if (psolib_read_air(dir, key, fn) || psolib_read_linked(dir, key, fn, parts)) return;
+        std::remove(path.c_str());
+    } else if (errno != ENOENT) {
+        return;
+    }
+    g_psolib_fns.erase(key);
+    MLR_LOGW(kTag, "PSO library: %s is damaged or gone; it is written again when the game next asks for its function", path.c_str());
+}
+
+// The AIR of a function of the library.
+bool psolib_load_fn(const std::string& dir, uint64_t key, MetallibFunction& out) {
+    if (psolib_read_air(dir, key, out)) return true;
+    psolib_drop_damaged(dir, key);
+    return false;
+}
+
 // The SPIR-V of a function of the library, translated again or from the disk cache. `meta`: of it, without the AIR of a
 // linked one. `parts`: what that was made of, else empty.
 bool psolib_translate(const std::string& dir, uint64_t key, MetallibFunction& meta, std::vector<uint64_t>& parts,
                       std::vector<uint32_t>& spirv, std::string& err, ShaderTranslateInfo& info) {
     parts.clear();
-    if (psolib_load_fn(dir, key, meta)) return translate_air_to_spirv(meta, spirv, err, &info);
-    if (!psolib_read_file(dir, key, kPsoLibLinkedVersion, meta) || meta.bitcode.size() < 2 * sizeof(uint64_t) ||
-        meta.bitcode.size() % sizeof(uint64_t) != 0) {
+    if (psolib_read_air(dir, key, meta)) return translate_air_to_spirv(meta, spirv, err, &info);
+    if (!psolib_read_linked(dir, key, meta, parts)) {
+        psolib_drop_damaged(dir, key);
         return false;
     }
-    parts.resize(meta.bitcode.size() / sizeof(uint64_t));
-    std::memcpy(parts.data(), meta.bitcode.data(), meta.bitcode.size());
-    meta.bitcode.clear();
     std::vector<MetallibFunction> air(parts.size());
     std::vector<const MetallibFunction*> linked;
     for (size_t i = 0; i < parts.size(); ++i) {
         if (!psolib_load_fn(dir, parts[i], air[i])) return false;
         if (i != 0) linked.push_back(&air[i]);
     }
-    return psolib_linked_key(parts) == key && translate_linked_vertex_to_spirv(air[0], linked, spirv, err, &info);
+    return translate_linked_vertex_to_spirv(air[0], linked, spirv, err, &info);
 }
 
 // A game function keeps its AIR bitcode (~13 KiB average) and translated SPIR-V (~35 KiB) only while nothing else
@@ -485,9 +525,11 @@ void psolib_record_compute(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t 
 }
 
 // PSO library graphics state, line format "R" (0.1.23+; MRT + depth/stencil):
-//   R <vs> <fs> <raster> <ds_fmt> <n> {<fmt> <blendEnable> <srcC> <dstC> <opC> <srcA> <dstA> <opA> <mask>} x n [DC] [V2:...]
+//   R <vs> <fs> <raster> <ds_fmt> <n> {<fmt> <blendEnable> <srcC> <dstC> <opC> <srcA> <dstA> <opA> <mask>} x n [DC] [AC]
+//     [MS<samples>] [V2:...]
 // DC (0.1.234+): the static depth-clamp variant (g_static_depth_clamp); older builds reject such a line.
 // AC (Machlator 0.1.93+): alphaToCoverage on (BlendStates::alpha_to_coverage); likewise rejected by older builds.
+// MS2, MS4 (0.5.96+): the samples a pixel of a multisampled pass; likewise.
 // Older "G" lines (single color attachment, no depth) are still read by the warm-up.
 std::string psolib_graphics_line(uint64_t kv, uint64_t kf, bool raster, const RtSignature& sig, const BlendStates& blend,
                                  const VertexInputState* vin, bool depth_clamp) {
@@ -506,6 +548,7 @@ std::string psolib_graphics_line(uint64_t kv, uint64_t kf, bool raster, const Rt
     }
     if (depth_clamp) state += " DC";
     if (blend.alpha_to_coverage) state += " AC";
+    if (sig.samples > 1) state += " MS" + std::to_string(sig.samples);
     if (vin) state += " " + vin->key;
     return state;
 }
@@ -599,7 +642,7 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
         if (sig.color[i] == VK_FORMAT_UNDEFINED) continue;
         VkAttachmentDescription a{};
         a.format = sig.color[i];
-        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.samples = static_cast<VkSampleCountFlagBits>(sig.samples);
         a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -613,7 +656,7 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     if (sig.ds != VK_FORMAT_UNDEFINED) {
         VkAttachmentDescription a{};
         a.format = sig.ds;
-        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.samples = static_cast<VkSampleCountFlagBits>(sig.samples);
         a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -721,7 +764,7 @@ struct GfxFixedState {
         rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
         rs.lineWidth = 1.0f;
 
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(sig.samples);
         ms.alphaToCoverageEnable = (blend.alpha_to_coverage && rasterization_enabled) ? VK_TRUE : VK_FALSE;
 
         // One blend state per subpass color slot. Blending is dropped where the format cannot blend (integer
@@ -1368,6 +1411,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     // Attachment signature and per-slot blend state from the descriptor (Metal: a slot whose pixelFormat is
     // Invalid is unused; the PSO must match the render pass formats it is used with).
     RtSignature sig;
+    sig.samples = ms_samples(desc->sample_count);
     BlendStates blend{};
     static std::atomic<uint32_t> s_odd_pso_logs{0};
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
@@ -1376,7 +1420,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
         cba.colorWriteMask = 0;
         if (!ca || ca->pixel_format == 0) continue;
         audit_format_use(ca->pixel_format, 16u, "renderPSO.color");
-        sig.color[i] = mtl_pixel_format_to_vk(ca->pixel_format);
+        sig.color[i] = mtl_image_format_to_vk(ca->pixel_format);
         if (sig.color[i] == VK_FORMAT_UNDEFINED) {
             MLR_LOGW(kTag, "Render PSO color[%u]: pixel format %llu has no Vulkan format, slot dropped (fs=%s)", i,
                      static_cast<unsigned long long>(ca->pixel_format), fn_name_or(desc->fragment_fn, "none"));
@@ -1441,6 +1485,14 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     bool fetch = false;
     if (desc->fragment_fn && desc->fragment_fn->isa == g_cls_function && desc->fragment_fn->fb_fetch_mask &&
         desc->rasterization_enabled) {
+        if (sig.samples > 1) {
+            // Its input attachments are declared for one sample a pixel: which one it gets is the driver's choice.
+            static std::atomic<uint32_t> s_warn{0};
+            if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGW(kTag, "Render PSO reading its colour attachments in a pass of %u samples a pixel (fs=%s): one sample is read",
+                         sig.samples, fn_name_or(desc->fragment_fn, "none"));
+            }
+        }
         if (g_fetch_pipeline_layout == VK_NULL_HANDLE) {
             MLR_LOGW(kTag, "Render PSO fs=%s reads colour attachments (mask 0x%x) but the fetch pipeline layout is "
                      "missing: pipeline not created", fn_name_or(desc->fragment_fn, "none"),
@@ -2187,7 +2239,9 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
             const int c2 = parse_blend_fields(p, s.blend[i]);
             if (c2 < 0) return false;
             p += c2;
-            s.sig.color[i] = static_cast<VkFormat>(fmt);
+            // Recorded with another driver or another setting of MACHLATOR_A8_FORMAT: as the pipeline would be made now.
+            const bool no_a8 = fmt == static_cast<int>(kVkFormatA8) && !a8_images();
+            s.sig.color[i] = no_a8 ? VK_FORMAT_R8_UNORM : static_cast<VkFormat>(fmt);
         }
         s.sig.ds = static_cast<VkFormat>(ds);
         while (*p == ' ') ++p;
@@ -2199,6 +2253,11 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
         if (p[0] == 'A' && p[1] == 'C' && (p[2] == ' ' || p[2] == '\0')) {  // alphaToCoverage (0.1.93+)
             s.blend.alpha_to_coverage = g_debug_opts.alpha_to_coverage;
             p += 2;
+        }
+        while (*p == ' ') ++p;
+        if (p[0] == 'M' && p[1] == 'S' && p[2] >= '2' && p[2] <= '8' && (p[3] == ' ' || p[3] == '\0')) {
+            s.sig.samples = ms_samples(static_cast<uint64_t>(p[2] - '0'));
+            p += 3;
         }
         if (!parse_warm_vin(p, s)) return false;
         s.fn0 = a;
@@ -2275,6 +2334,7 @@ struct WarmCounts {
     // States that differ only in which of several functions with the same SPIR-V they name are one pipeline to the driver.
     // The first of them is built; the driver, asked for the others at the same moment, would compile each.
     std::atomic<uint32_t> same{0};
+    std::atomic<uint32_t> fatal{0};  // left to the game: an earlier run did not come back from the same shaders and state
     bool first_of_its_kind(std::string shaders_and_state) {
         std::lock_guard lock(mtx);
         return seen.insert(std::move(shaders_and_state)).second;
@@ -2335,9 +2395,10 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
         count.skipped.fetch_add(1);
         return f1 && f1->fb_fetch_mask;
     }
+    std::string same;  // "" = not known
     if ((!f0 || f0->spv_hash) && (!f1 || f1->spv_hash)) {
         // "U <function> ..." and "R <vertex> <fragment> ...", 16 digits each, with the shaders in place of the functions.
-        std::string same = *s.line;
+        same = *s.line;
         const auto put = [&same](size_t at, const MlrMTLFunction* f) {
             char hex[17];
             std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(f ? f->spv_hash : 0));
@@ -2346,12 +2407,17 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
         put(2, f0);
         // Shadow and depth passes of one vertex function differ in fragment functions that are left out: one pipeline.
         if (!s.compute) put(19, leaves_out_fragment_stage(f1, s.raster, s.sig, s.blend) ? nullptr : f1);
-        if (!count.first_of_its_kind(std::move(same))) {
+        if (g_psolib_begun->leave_out_kind(*s.line, same)) {
+            count.fatal.fetch_add(1);
+            return false;
+        }
+        if (!count.first_of_its_kind(same)) {
             count.same.fetch_add(1);
             return true;
         }
     }
     VkPipeline pipe = VK_NULL_HANDLE;
+    g_psolib_begun->begin(*s.line, same);
     t_psolib_warmup = true;
     if (s.compute) {
         const ComputeLimits& lim = compute_limits();
@@ -2367,6 +2433,7 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
                                                 s.clamp && g_static_depth_clamp, /*cache_only=*/false, /*no_stub_retry=*/true);
     }
     t_psolib_warmup = false;
+    g_psolib_begun->end(*s.line, same);
     (pipe != VK_NULL_HANDLE ? count.built : count.failed).fetch_add(1);
     if (pipe == VK_NULL_HANDLE) return false;
     vkDestroyPipeline(g_vk->device(), pipe, nullptr);  // only the VkPipelineCache entry is wanted
@@ -2557,9 +2624,13 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
     res.recorded = static_cast<uint32_t>(lines.size());
     std::vector<WarmState> todo;
     std::unordered_set<uint64_t> fn_keys;
-    uint32_t legacy_lines = 0, created_only_cs = 0;
+    uint32_t legacy_lines = 0, created_only_cs = 0, never_ended = 0;
     for (const auto& l : lines) {
         if (warmed.count(l)) continue;
+        if (g_psolib_begun->left_out(l)) {
+            ++never_ended;
+            continue;
+        }
         // "C": a compute state recorded when its pipeline was compiled, also by the compiles ahead of a first dispatch
         // that most often never came (Lies of P, 0.1.55: 25 of 483 used, then 0 of 170). Only "U" (used by a
         // dispatch, 0.1.57+) is built before the game starts; a "C" state the game uses comes back as "U".
@@ -2582,6 +2653,10 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
         todo.push_back(s);
     }
     res.pending = static_cast<uint32_t>(todo.size());
+    if (never_ended) {
+        MLR_LOGW(kTag, "PSO warm-up: %u recorded pipelines are left to the game: an earlier run ended while this driver was "
+                 "building them", never_ended);
+    }
     if (created_only_cs) {
         MLR_LOGI(kTag, "PSO warm-up: %u compute states recorded at creation (before 0.1.57, not known to be used) "
                  "skipped; those a dispatch uses are recorded again", created_only_cs);
@@ -2622,6 +2697,9 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
              "missing) of %u in %.1f s", res.built, count.same.load(), res.failed, res.skipped, res.pending, res.seconds);
     if (const uint32_t left = res.pending - count.gone_through.load()) {
         MLR_LOGI(kTag, "PSO warm-up: %u of %u left%s", left, res.pending, g_skip_compiling ? ", cut short by the player" : "");
+    }
+    if (const uint32_t n = count.fatal.load()) {
+        MLR_LOGW(kTag, "PSO warm-up: %u more are left to the game: the same shaders and state as one an earlier run ended in", n);
     }
     compile_gov::log_summary("the PSO warm-up");
     if (game_follows && (how == StartupBuild::kRestInGame || g_skip_compiling)) build_rest_in_game(left_states);

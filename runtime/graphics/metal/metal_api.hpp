@@ -633,6 +633,10 @@ void request_diag_window(const char* why);
 
 // Maps Apple MTLPixelFormat enum to VkFormat (unmapped formats log once and return RGBA8Unorm).
 VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt);
+// The same for images, their views and colour attachments: A8Unorm is kVkFormatA8 there where the driver has it.
+VkFormat mtl_image_format_to_vk(uint64_t mtl_fmt);
+// VK_FORMAT_A8_UNORM_KHR; Vulkan headers before 1.3.263 do not name it.
+constexpr VkFormat kVkFormatA8 = static_cast<VkFormat>(1000470001);
 // Metal enum name without the "MTLPixelFormat" prefix ("?" when unknown).
 const char* mtl_pixel_format_name(uint64_t mtl_fmt);
 

@@ -117,6 +117,8 @@ struct AirInst {
 struct AirParamMeta {
     uint32_t arg_idx = 0;
     std::string semantic;     // "air.position", "air.vertex_id", "air.buffer", "air.indirect_buffer", etc.
+    // [[sample_id]]: a kind the metallib decoder does not know, a semantic from the source compiler.
+    bool is_sample_id() const { return unknown == "air.sample_id" || semantic == "air.sample_id"; }
     std::string unknown;      // first "air.*" attribute when it is not a semantic we materialize (logged)
     uint32_t location_idx = UINT32_MAX;
     uint32_t location_count = 1;  // array<texture2d<...>, N>: N slots from location_idx on

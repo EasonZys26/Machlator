@@ -125,7 +125,7 @@ std::vector<Chain> g_chains;                                            // under
 std::unordered_map<std::string, std::vector<size_t>> g_chain_kernels;   // kernel tag -> indices into g_chains
 uint32_t chain_bpp(int fmt) {
     switch (fmt) {
-        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_UINT: return 1;
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_UINT: case kVkFormatA8: return 1;
         case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_UINT: case VK_FORMAT_R8G8_UNORM: return 2;
         case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM:
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
@@ -283,7 +283,7 @@ uint32_t g_snap_count = 0, g_snap_w = 0, g_snap_h = 0, g_snap_levels = 0;
 std::atomic<bool> g_snap_pending{false};
 // Caller holds the command buffer's recording lock; the image is in TRANSFER_SRC_OPTIMAL.
 void snap_record(VkCommandBuffer cmd, const MlrMTLTexture* src, const void* cb) {
-    if (!src || g_img.load(std::memory_order_relaxed) != reinterpret_cast<uint64_t>(src->vk_img.image)) return;
+    if (!src || src->vk_img.samples > 1 || g_img.load(std::memory_order_relaxed) != reinterpret_cast<uint64_t>(src->vk_img.image)) return;
     const uint64_t f = frame();
     std::lock_guard l(g_mtx);
     if (g_snap_failed || g_snap_cb || g_snap_count >= 40 || f < g_snap_next) return;

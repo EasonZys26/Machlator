@@ -63,6 +63,12 @@ std::atomic<uint32_t> g_fps_limit{0};  // frames per second, 0 = off
 // (perf_hint::on_present, docs/runtime-audit.md V2).
 std::atomic<int64_t> g_paced_period_ns{0};
 
+// What pace_next_drawable leaves for the presents of the frames it starts (hold, metal_runtime_submit_completion.inl).
+namespace even_presents {
+std::atomic<int64_t> g_period_ns{0};   // the limit in whole refreshes; 0 = none, or its frames are spaced elsewhere
+std::atomic<int64_t> g_refresh_ns{0};  // the panel's; 0 = not known
+}  // namespace even_presents
+
 // Battery saver of the game's frame generation (MetalDebugOptions::mtlfx_fg_eco): the game frame period it asks for
 // now, 0 = none. Defined after the GPU statistics it reads.
 namespace fg_eco {
@@ -275,6 +281,7 @@ void pace_next_drawable() {
             s_shown.reset();
             g_paced_period_ns.store(0, std::memory_order_relaxed);
             limit_at_present::g_period_ns.store(0, std::memory_order_relaxed);
+            even_presents::g_period_ns.store(0, std::memory_order_relaxed);
             return;
         }
         const int64_t now = mono_now_ns();
@@ -292,6 +299,9 @@ void pace_next_drawable() {
         g_paced_period_ns.store(period, std::memory_order_relaxed);
         at_present = limit_at_present::g_on.load(std::memory_order_relaxed) && !fg && !by_timer && !framegen::wanted();
         limit_at_present::g_period_ns.store(at_present ? period : 0, std::memory_order_relaxed);
+        even_presents::g_refresh_ns.store(panel, std::memory_order_relaxed);
+        // One of the two holds a picture, not both.
+        even_presents::g_period_ns.store(by_timer || fg || at_present ? 0 : period, std::memory_order_relaxed);
         if (at_present) {
             static bool s_told = false;
             if (!std::exchange(s_told, true)) {

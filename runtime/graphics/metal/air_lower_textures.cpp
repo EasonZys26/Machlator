@@ -170,6 +170,26 @@ bool AirLowering::is_rw_texbuf_read(const AirInst& ins) {
     return !is_const_u32(ins.args[2], 1 /* access::read */) && !const_is_zero(ins.args[2] /* access::sample */);
 }
 
+bool AirLowering::is_ms_call(const std::string& callee) const {
+    return callee.find("_2d_ms") != std::string::npos && !(translator_ab() & kTranslatorAbSingleSample);
+}
+
+AirLowering::Tex2DView AirLowering::ms_view_for(const std::string& callee) {
+    const uint32_t k = callee.find(".u.") != std::string::npos ? 1 : callee.find(".s.") != std::string::npos ? 2 : 0;
+    return {t_img2d_ms[k], var_tex_ms[k], k == 0 ? t_v4f32 : spv.type_vector(k == 1 ? t_u32 : t_i32, 4), k != 0};
+}
+
+uint32_t AirLowering::load_ms_image(uint32_t texture_arg, const Tex2DView& view) {
+    const uint32_t slot = emit_handle_slot(texture_arg, kTexGpuIdBase);
+    const uint32_t ptr = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, view.img_t), ptr, view.var, slot});
+    nonuniform(ptr, slot);
+    const uint32_t img = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {view.img_t, img, ptr});
+    nonuniform(img, slot);
+    return img;
+}
+
 AirLowering::Tex2DView AirLowering::tex2d_view_for(const std::string& callee) {
     if (var_tex_u && callee.find(".u.") != std::string::npos) {
         return {t_img2d_arr_u, var_tex_u, spv.type_vector(t_u32, 4), true};
@@ -1167,10 +1187,11 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
     uint32_t xy = texel_coord(inst.args[1]);
     uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
     // air.read_texture_1d (Global cs Main_000045d4, CACAO's texture1d<uint> g_LoadCounter): a scalar coordinate; 1D
-    // textures are 2D images of height 1. air.read_texture_2d_ms: multisampled textures are created single-sampled
-    // (MSAA is not implemented; the game creates none), so every sample reads the texel itself (cache v59).
+    // textures are 2D images of height 1. air.read_texture_2d_ms(texture, coordinate, [layer,] sample, access): the sample
+    // of a multisampled view; where such textures are made single-sampled every sample reads the texel itself.
     const bool is_1d = cname.rfind("air.read_texture_1d", 0) == 0;
     const bool is_ms = cname.find("_ms") != std::string::npos;
+    const bool by_sample = is_ms_call(cname);
     uint32_t x0 = 0, y0 = 0;
     if (is_1d) {
         x0 = xy;
@@ -1191,7 +1212,15 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
     uint32_t xyz = spv.alloc_id();
     spv.emit_op(80, {t_v3u32, xyz, x0, y0, z0});
     uint32_t col = spv.alloc_id();
-    if (is_rw_tex_read_2d(inst, cname)) {
+    if (by_sample) {
+        const Tex2DView view = ms_view_for(cname);
+        const uint32_t img = load_ms_image(inst.args[0], view);
+        const size_t at = cname.find("array") != std::string::npos ? 3u : 2u;
+        const uint32_t sample = inst.args.size() > at ? texel_coord(inst.args[at]) : spv.const_u32(0);
+        const uint32_t texel = view.is_int ? spv.alloc_id() : col;
+        spv.emit_op(95 /* OpImageFetch */, {view.is_int ? view.texel_t : t_v4f32, texel, img, xyz, 0x40 /* Sample */, sample});
+        if (view.is_int) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, texel});
+    } else if (is_rw_tex_read_2d(inst, cname)) {
         const bool is_sint = cname.find(".s.") != std::string::npos;
         const bool is_uint = cname.find(".u.") != std::string::npos;
         const uint32_t simg_t = is_sint ? t_simg_s : (is_uint ? t_simg_u : t_simg_f);
@@ -1488,30 +1517,36 @@ bool AirLowering::call_texture_levels_2d(const AirInst& inst, const std::string&
     return true;
 }
 
-// air.get_width_texture_2d, air.get_height_texture_2d, air.get_array_size_texture_2d_array
+// air.get_width_texture_2d, air.get_height_texture_2d, air.get_array_size_texture_2d_array, and of a multisampled texture
 bool AirLowering::call_texture_size_2d(const AirInst& inst, const std::string& cname) {
     if (!((cname.rfind("air.get_width_texture_2d", 0) == 0 || cname.rfind("air.get_height_texture_2d", 0) == 0 ||
-        cname.rfind("air.get_array_size_texture_2d_array", 0) == 0) &&
+        cname.rfind("air.get_array_size_texture_2d_array", 0) == 0 ||
+        cname.rfind("air.get_array_size_texture_2d_ms_array", 0) == 0) &&
         !inst.args.empty() && inst.val_idx != ~0u)) {
         return false;
     }
     spv.add_capability(50 /* ImageQuery */);
-    uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
-    uint32_t tex_ptr = spv.alloc_id();
-    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr), tex_ptr, var_textures, tid32});
-    nonuniform(tex_ptr, tid32);
-    uint32_t tex_obj = spv.alloc_id();
-    spv.emit_op(61, {t_img2d_arr, tex_obj, tex_ptr});
-    nonuniform(tex_obj, tid32);
-    uint32_t lod = spv.const_u32(0);
-    if (inst.args.size() > 1) {
-        uint32_t lt = mod.values[inst.args[1]].type_id;
-        if (lt < mod.types.size() && mod.types[lt].kind == AirType::Int && mod.types[lt].bits == 32) {
-            lod = get_val(inst.args[1]);
-        }
-    }
     uint32_t sz = spv.alloc_id();
-    spv.emit_op(103 /* OpImageQuerySizeLod */, {t_v3u32, sz, tex_obj, lod});
+    if (is_ms_call(cname)) {
+        const uint32_t img = load_ms_image(inst.args[0], ms_view_for(cname));
+        spv.emit_op(104 /* OpImageQuerySize */, {t_v3u32, sz, img});
+    } else {
+        uint32_t tid32 = emit_handle_slot(inst.args[0], kTexGpuIdBase);
+        uint32_t tex_ptr = spv.alloc_id();
+        spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr), tex_ptr, var_textures, tid32});
+        nonuniform(tex_ptr, tid32);
+        uint32_t tex_obj = spv.alloc_id();
+        spv.emit_op(61, {t_img2d_arr, tex_obj, tex_ptr});
+        nonuniform(tex_obj, tid32);
+        uint32_t lod = spv.const_u32(0);
+        if (inst.args.size() > 1) {
+            uint32_t lt = mod.values[inst.args[1]].type_id;
+            if (lt < mod.types.size() && mod.types[lt].kind == AirType::Int && mod.types[lt].bits == 32) {
+                lod = get_val(inst.args[1]);
+            }
+        }
+        spv.emit_op(103 /* OpImageQuerySizeLod */, {t_v3u32, sz, tex_obj, lod});
+    }
     uint32_t comp = cname.find("get_width") != std::string::npos ? 0u : (cname.find("get_height") != std::string::npos ? 1u : 2u);
     uint32_t res = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, res, sz, comp});
@@ -2811,12 +2846,12 @@ void AirLowering::declare_images() {
                 n.rfind("air.sample_texture_1d", 0) != 0) {
                 continue;
             }
-            if (is_rw_tex_read_2d(ins, n)) continue;
+            if (is_rw_tex_read_2d(ins, n) || is_ms_call(n)) continue;
             (is_s ? want_s : want_u) = true;
         }
         auto declare_int_view = [&](uint32_t elem_t, uint32_t& out_t, uint32_t& out_var, uint32_t dim = 1 /* Dim2D */,
-                                    uint32_t arrayed = 1, uint32_t binding = 0) {
-            out_t = spv.type_image(elem_t, dim, 0, arrayed, 0, 1 /* sampled */, 0 /* Unknown */);
+                                    uint32_t arrayed = 1, uint32_t binding = 0, uint32_t ms = 0) {
+            out_t = spv.type_image(elem_t, dim, 0, arrayed, ms, 1 /* sampled */, 0 /* Unknown */);
             out_var = spv.add_variable(spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(out_t)),
                                        kSpvStorageUniformConstant);
             spv.add_decorate(out_var, kSpvDecDescriptorSet, {0});
@@ -2829,6 +2864,15 @@ void AirLowering::declare_images() {
         }
         if (want_u) declare_int_view(t_u32, t_img2d_arr_u, var_tex_u);
         if (want_s) declare_int_view(t_i32, t_img2d_arr_s, var_tex_s);
+        bool want_ms[3] = {false, false, false};
+        for (const AirInst* call : image_calls) {
+            const std::string& n = mod.values[call->callee_val_idx].name;
+            if (is_ms_call(n)) want_ms[n.find(".u.") != std::string::npos ? 1 : n.find(".s.") != std::string::npos ? 2 : 0] = true;
+        }
+        const uint32_t ms_elem[3] = {t_f32, t_u32, t_i32};
+        for (uint32_t k = 0; k < 3; ++k) {
+            if (want_ms[k]) declare_int_view(ms_elem[k], t_img2d_ms[k], var_tex_ms[k], 1 /* Dim2D */, 1, 0, 1);
+        }
     }
 }
 

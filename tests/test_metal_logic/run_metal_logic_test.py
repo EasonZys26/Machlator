@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = {
     "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
                          "runtime/graphics/metal/compile_governor.cpp"],
+    "begun_pipelines": ["tests/test_metal_logic/begun_pipelines_test.cpp"],
     "bake_skip": ["tests/test_metal_logic/bake_skip_test.cpp"],
     "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "draw_trail": ["tests/test_metal_logic/draw_trail_test.cpp"],
@@ -62,6 +63,7 @@ TESTS = {
     "gpu_profile": ["tests/test_metal_logic/gpu_profile_test.cpp"],
     "device_readings": ["tests/test_metal_logic/device_readings_test.cpp"],
     "buffer_cover": ["tests/test_metal_logic/buffer_cover_test.cpp"],
+    "xfer_ranges": ["tests/test_metal_logic/xfer_ranges_test.cpp"],
 }
 # A folder for each checkout: tests of several worktrees may run at the same time.
 OUT = "/tmp/mlr_metal_logic_test_" + hashlib.sha1(str(ROOT).lower().encode()).hexdigest()[:8]

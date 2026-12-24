@@ -91,7 +91,7 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
         cb->cur_prim_restart = -1;
         cb->compute_finish_pending = false;
         cb->xfer_pending = false;
-        cb->xfer_n = 0;
+        cb->xfer_ranges.clear();
         cb->upload_image = VK_NULL_HANDLE;
         cb->upload_n = 0;
         if (cb->readback) cb->readback->clear();

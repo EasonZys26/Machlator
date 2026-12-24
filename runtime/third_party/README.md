@@ -75,7 +75,12 @@ player downloads them on the launcher's Components page (`NpuFiles.kt`) or insta
   - `fsr3/gpu/frameinterpolation/ffx_frameinterpolation.h` (2026-12-16): `SampleTextureBilinear` is one sample through the
     linear sampler instead of four texel reads;
   - `fsr3/gpu/opticalflow/ffx_opticalflow_callbacks_glsl.h` and `ffx_opticalflow_prepare_luma.h` (2026-12-16): when the
-    flow's size is below the frame's (the runtime's half-size motion search), the luma is the mean of 2x2 frame pixels.
+    flow's size is below the frame's (the runtime's half-size motion search), the luma is the mean of 2x2 frame pixels;
+  - (2026-12-24) the same frames to the last bit with fewer reads, writes and barriers: gathers through a sampler of ours
+    (`s_PointClamp`, both callback headers) in `ffx_frameinterpolation_reconstruct_dilated_velocity_and_previous_depth.h`,
+    `ffx_frameinterpolation_disocclusion_mask.h`, `ffx_frameinterpolation_common.h` and the block search;
+    `ffx_frameinterpolation_setup.h` and its pass clear only what a later pass reads; the block search
+    (`ffx_opticalflow_compute_optical_flow_v5.h`) shares one entry per block and needs 9 barriers a group instead of 20.
 
   The upscaler's changed files are `fsr3/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h` and, for the last three
   points, `ffx_fsr3upscaler_reproject.h`, `ffx_fsr3upscaler_upsample.h` and `ffx_fsr3upscaler_prepare_reactivity.h` with its
@@ -98,6 +103,13 @@ player downloads them on the launcher's Components page (`NpuFiles.kt`) or insta
   - (2026-12-23) `prepare_reactivity` reads the game's motion vectors as well (binding 15): where a pixel's own vector and
     the dilated one lie half an input pixel or more apart (the outline of an object that moves on its own) the pixel
     counts as disoccluded.
+  - (2026-12-24) the same pictures to the last bit with fewer reads: `prepare_inputs` (`ffx_fsr3upscaler_prepare_inputs.h`)
+    and `prepare_reactivity` take the 3x3 of depth and luma and the four previous depths by gathers through AMD's
+    `s_PointClamp`; `rcas` (`ffx_fsr3upscaler_rcas.h`) sharpens four neighbouring pixels in a thread, which share their
+    reads, instead of four that lie eight apart;
+  - `fsr3/gpu/fsr3upscaler/mlr_fsr3upscaler_small_pyramid.h` and `fsr3/passes/mlr_fsr3upscaler_small_pyramid_pass.glsl` are
+    not AMD's but ours (MIT; 2026-12-24): one pass that makes the four images a frame reads of `luma_pyramid` and
+    `shading_change_pyramid`, in place of both (AMD's `luma_pyramid` still runs for automatic exposure).
 
 ## What this means for the licence
 

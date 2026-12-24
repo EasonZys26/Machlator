@@ -1219,7 +1219,10 @@ extern "C" int darwin_open_mode(const char* path, int oflag, int mode_arg) {
 }
 
 static FILE* opened_game_stream(FILE* f, const std::string& mapped, const char* mode) {
-    MLR_LOGI(kTag, "fopen ok: '%s' (%s)", mapped.c_str(), mode ? mode : "");
+    // Once per path and mode: Baldur's Gate 3 opened one file 2,272 times in three seconds.
+    if (log_first_time(("fopen:" + mapped + ":" + (mode ? mode : "")).c_str())) {
+        MLR_LOGI(kTag, "fopen ok: '%s' (%s) (logged once per path)", mapped.c_str(), mode ? mode : "");
+    }
     guest_fd_stdio_seen(::fileno(f));  // the game's FILE: its descriptor is not a closed number of the game's
     darwin_note_opened_file(f, mapped.c_str(), mode);  // darwin_crt.cpp: the game's own log is copied
     sd_reads_opened(f, mode);
@@ -2161,7 +2164,6 @@ constexpr int64_t kFdQuarantineNs = 3'000'000'000LL;
 std::mutex g_fdq_mtx;
 std::array<std::pair<int, int64_t>, kFdQuarantineMax> g_fdq{};  // ring: number, time it was closed
 size_t g_fdq_head = 0, g_fdq_size = 0;
-int g_fd_null = -2;  // /dev/null, opened at the first close (-1: could not be opened, numbers are released at once)
 std::atomic<uint64_t> g_fdq_held{0};
 std::atomic<bool> g_fdq_fail_logged{false};
 
@@ -2175,13 +2177,14 @@ int64_t fd_now_ns() {
 int release_game_fd(int fd) {
     if (vfs::active()) vfs::forget_fd(fd);  // before the number can be reused
     if (fd >= 0 && fd < kGuestFdSlots) {
-        std::vector<int> expired;
-        bool held = false;
-        {
-            std::lock_guard lock(g_fdq_mtx);
-            if (g_fd_null == -2) g_fd_null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-            if (g_fd_null >= 0 && ::dup3(g_fd_null, fd, O_CLOEXEC) == fd) {
-                held = true;
+        // -1: could not be opened, numbers are released at once.
+        static const int s_null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        // Not under the lock: this closes the game's file, and that waits for the shared storage's service, or for the
+        // whole of a written file to reach it, while other threads want to close theirs.
+        if (s_null >= 0 && ::dup3(s_null, fd, O_CLOEXEC) == fd) {
+            std::vector<int> expired;
+            {
+                std::lock_guard lock(g_fdq_mtx);
                 const int64_t now = fd_now_ns();
                 while (g_fdq_size > 0 && (g_fdq_size == kFdQuarantineMax ||
                                           now - g_fdq[g_fdq_head].second >= kFdQuarantineNs)) {
@@ -2192,18 +2195,16 @@ int release_game_fd(int fd) {
                 g_fdq[(g_fdq_head + g_fdq_size) % kFdQuarantineMax] = {fd, now};
                 ++g_fdq_size;
             }
-        }
-        for (int old : expired) {
-            if (old >= 0) ::close(old);  // still the /dev/null copy: nothing else could have taken the number
-        }
-        if (held) {
+            for (int old : expired) {
+                if (old >= 0) ::close(old);  // still the /dev/null copy: nothing else could have taken the number
+            }
             g_fdq_held.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
         if (!g_fdq_fail_logged.exchange(true)) {
             const int saved = errno;
             MLR_LOGW(kTag, "close(%d): the number cannot be held back (/dev/null fd %d, errno %d): numbers the game "
-                     "closes are reused at once (logged once)", fd, g_fd_null, saved);
+                     "closes are reused at once (logged once)", fd, s_null, saved);
             errno = saved;
         }
     }

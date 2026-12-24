@@ -373,7 +373,7 @@ MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
     FunctionRecord r;
     if (!g_fn_index.find(key, air_hash_of(f), f.bitcode.size(), r) || r.id_size == 0 ||
         r.id_size > VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT || gpu_fault_denied(f) || relaxed_precision_applies(f) ||
-        !psolib_has_fn(key) || shader_audit_enabled()) {
+        sg_fence_drop_applies(f) || !psolib_has_fn(key) || shader_audit_enabled()) {
         return nullptr;
     }
     auto* fn = objc::make_object<MlrMTLFunction>(g_cls_function);
@@ -758,6 +758,7 @@ void rpatt_copy_values(MlrMTLRenderPassColorAttachment* dst, const MlrMTLRenderP
     dst->depth_plane = src->depth_plane;
     dst->resolve_level = src->resolve_level;
     dst->resolve_slice = src->resolve_slice;
+    dst->depth_resolve_filter = src->depth_resolve_filter;
     dst->clear_color = src->clear_color;
     dst->clear_depth = src->clear_depth;
     dst->clear_stencil = src->clear_stencil;

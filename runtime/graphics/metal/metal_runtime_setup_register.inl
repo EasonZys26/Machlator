@@ -1880,7 +1880,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
     }));
     objc::register_method(g_cls_rp_desc, "rasterizationRateMap", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor*, objc::SEL) -> void* { return nullptr; }));
-    objc::register_method(g_cls_rp_desc, "setDefaultRasterSampleCount:",reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor*, objc::SEL, uint64_t) {}));
+    objc::register_method(g_cls_rp_desc, "setDefaultRasterSampleCount:",reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL, uint64_t n) { if (d) d->raster_samples = n; }));
+    objc::register_method(g_cls_rp_desc, "defaultRasterSampleCount", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL) -> uint64_t { return d ? d->raster_samples : 0; }));
     objc::register_method(g_cls_rp_desc, "setRenderTargetArrayLength:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL, uint64_t n) { if (d) d->rt_array_length = n; }));
     objc::register_method(g_cls_rp_desc, "renderTargetArrayLength", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassDescriptor* d, objc::SEL) -> uint64_t { return d ? d->rt_array_length : 0; }));
 
@@ -2312,7 +2313,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             note_late_store_action("color", sa, idx);
         }));
     objc::register_method(cls_parallel_enc, "setDepthStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc*, objc::SEL, uint64_t sa) { note_late_store_action("depth", sa, 0); }));
+        reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL, uint64_t sa) {
+            if (pe) msaa_resolve::set_action(pe->root_enc, MlrMTLRenderCommandEncoder::kDepthResolve, sa);
+            note_late_store_action("depth", sa, 0);
+        }));
     objc::register_method(cls_parallel_enc, "setStencilStoreAction:",
         reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc*, objc::SEL, uint64_t sa) { note_late_store_action("stencil", sa, 0); }));
     objc::register_method(cls_parallel_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
@@ -3220,12 +3224,17 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }
 
+        if (si.samples != di.samples) {  // invalid in Metal too: that is what a resolve is for
+            problem("sample counts differ, skipped");
+            g_stat_tex_copy[kTcSkipped].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         uint32_t sbb = 4, sbd = 1, dbb = 4, dbd = 1;
         vk_format_block_info(si.format, sbb, sbd);
         vk_format_block_info(di.format, dbb, dbd);
         const bool s_depth = vk_format_is_depth(si.format), d_depth = vk_format_is_depth(di.format);
         // vkCmdCopyImage reinterprets size-compatible formats (Metal copies need the same format anyway).
-        const bool blit_ok = !s_depth && !d_depth &&
+        const bool blit_ok = !s_depth && !d_depth && si.samples == 1 &&
                              (vk_format_features(si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                              (vk_format_features(di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
         // A swapchain image has the screen's format (RGBA8), whatever format the game's layer has: BGR10A2 or BGRA8 bits
@@ -3949,14 +3958,17 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_render_enc, "setVisibilityResultMode:offset:", reinterpret_cast<objc::IMP>(&enc_set_visibility_result_mode));
     // Deferred store actions (UE4 FMetalRenderPass and Unity set MTLStoreActionUnknown, then the real one at pass
     // end): Unknown already maps to STORE when the render pass begins, so the late action is only recorded, except
-    // for a colour attachment with a resolve texture, whose resolve happens when the pass ends (msaa_resolve::).
+    // for an attachment with a resolve texture, whose resolve happens when the pass ends (msaa_resolve::).
     objc::register_method(g_cls_render_enc, "setColorStoreAction:atIndex:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa, uint64_t idx) {
             msaa_resolve::set_action(enc, idx, sa);
             note_late_store_action("color", sa, idx);
         }));
     objc::register_method(g_cls_render_enc, "setDepthStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, uint64_t sa) { note_late_store_action("depth", sa, 0); }));
+        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa) {
+            msaa_resolve::set_action(enc, MlrMTLRenderCommandEncoder::kDepthResolve, sa);
+            note_late_store_action("depth", sa, 0);
+        }));
     objc::register_method(g_cls_render_enc, "setStencilStoreAction:",
         reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, uint64_t sa) { note_late_store_action("stencil", sa, 0); }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
@@ -4490,7 +4502,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::ObjcClass* rp_stencil = objc::register_class("MTLRenderPassStencilAttachmentDescriptor", g_cls_rp_color, sizeof(MlrMTLRenderPassColorAttachment));
     for (objc::ObjcClass* c : {rp_depth, rp_stencil}) {
         objc::register_method(c, "setResolveFilter:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, uint64_t) {}));
-        objc::register_method(c, "setDepthResolveFilter:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, uint64_t) {}));
+        objc::register_method(c, "setDepthResolveFilter:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassColorAttachment* a, objc::SEL, uint64_t f) { if (a) a->depth_resolve_filter = f; }));
+        objc::register_method(c, "depthResolveFilter", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderPassColorAttachment* a, objc::SEL) -> uint64_t { return a ? a->depth_resolve_filter : 0; }));
         objc::register_method(c, "setStencilResolveFilter:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, uint64_t) {}));
     }
     // -copy of the descriptors (NSCopying): an object of its own. Until 0.3.8 -copy answered the same object, so changing the
