@@ -28,6 +28,7 @@ TESTS = {
     "driver_crowd": ["tests/test_metal_logic/driver_crowd_test.cpp"],
     "driver_heap": ["tests/test_metal_logic/driver_heap_test.cpp"],
     "heat_hold": ["tests/test_metal_logic/heat_hold_test.cpp"],
+    "hid_pad": ["tests/test_metal_logic/hid_pad_test.cpp"],  # the gamepad's: no other test here has its headers
     "group_loops": ["tests/test_metal_logic/group_loops_test.cpp"],
     "group_rules": ["tests/test_metal_logic/group_rules_test.cpp"],
     "group_size": ["tests/test_metal_logic/group_size_test.cpp"],

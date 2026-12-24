@@ -219,6 +219,11 @@ bool gamepad_present();
 // at `caller` opens a HID manager that looks for controllers; true = a controller that is present is shown at once, not
 // with the player's first press. `values_taken(cb)`: the game's queue callback `cb` has just run, on this thread.
 void set_hid_game_hooks(bool (*pad_from_start)(const void* caller), void (*values_taken)(const void* cb));
+// The HID pad for a Windows game converted to a Mac build. Its buttons and axes are listed in the order of an XInput pad on
+// Windows, not in that of the 360Controller driver (a game numbers them by their place in the list; hid_pad_layout.hpp has
+// both). And it is shown whether or not GameController has been asked for the pad: such a game does not know GameController,
+// what asks is something the converter added. Before the pad is first shown; later it changes nothing.
+void set_hid_pad_as_on_windows();
 // Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
 // -capture): the HID pad is then not shown, or every press would reach the game twice.
 bool gc_gamepad_read_by_game();

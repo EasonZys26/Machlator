@@ -7,6 +7,7 @@ object RuntimeVars {
     const val SPARSE_HEAPS = "MACHLATOR_SPARSE_HEAPS"
     const val COLD_MEMORY = "MACHLATOR_COLD_MEMORY"
     const val TURNIP_NOLRZ = "MACHLATOR_TURNIP_NOLRZ"
+    const val PAD_XINPUT_ORDER = "MACHLATOR_PAD_XINPUT_ORDER"
 
     /** The texture quality setting: the longest side of a texture, 0 = as the game made it. */
     val TEXTURE_SIDES = listOf(0, 1024, 512, 256)
@@ -26,6 +27,15 @@ object RuntimeVars {
 
     /** What the field gets for the switch when its box is [ticked] or not; null = no line. */
     fun valueFor(ticked: Boolean, value: String, onByDefault: Boolean): String? = if (ticked != onByDefault) value else null
+
+    /**
+     * Whether the runtime sets [PAD_XINPUT_ORDER] by itself for a Unity game with these files in Data/Managed: Rewired's part
+     * for Windows without the one for the Mac, a converted game. The rule is runtime/engines/unity/rewired_files.hpp's: change both.
+     */
+    fun windowsRewired(managed: List<String>): Boolean {
+        val dlls = managed.filter { it.endsWith(".dll") }
+        return dlls.any { it.startsWith("Rewired_Windows") } && dlls.none { it.startsWith("Rewired_OSX") }
+    }
 
     /** What [moveOut] leaves in the field, and the texture limit it found there (0 = none). */
     class Moved(val text: String, val textureSide: Int)

@@ -513,6 +513,24 @@ fragment O f(V v [[stage_in]]) {
     EXPECT_EQ(spirv("less_common_math", src), "");
 }
 
+// The precise and fast forms of a function by their full names, as Unity's shaders write them (Risk of Rain 2).
+TEST(MslCompile, PreciseAndFastFunctionsByTheirFullNames) {
+    const std::string src = std::string(kPrelude) + R"(
+struct V { float4 pos [[position]]; float4 c [[user(c)]]; };
+struct O { float4 c [[color(0)]]; };
+fragment O f(V v [[stage_in]]) {
+    O o;
+    float4 a = metal::precise::min(v.c, float4(0.5));
+    a = precise::max(a, v.c.wzyx);
+    a.xy = fast::clamp(a.xy, 0.0, 1.0) + metal::fast::normalize(v.c.zw);
+    a.z = precise::clamp(precise::min(a.z, a.w), metal::max(0.1, v.c.x), 1.0) * precise::sqrt(fast::abs(v.c.y));
+    o.c = a;
+    return o;
+}
+)";
+    EXPECT_EQ(spirv("precise_and_fast", src), "");
+}
+
 TEST(MslCompile, HelperWhoseSwitchReturnsOnEveryLabel) {
     const std::string src = std::string(kPrelude) + R"(
 static inline float4 cfr(constant float4 *cf, int i) {
