@@ -49,7 +49,9 @@
 #include "metal_runtime_scene_rule.hpp"
 #include "bake_skip.hpp"
 #include "copy_wait.hpp"
+#include "heap_reserve.hpp"
 #include "heat_hold.hpp"
+#include "spirv_draw_merge.hpp"
 #include "split_pass.hpp"
 #include "vis_slots.hpp"
 #include "lost_pipelines.hpp"
@@ -201,6 +203,9 @@ vk::VkContext* g_vk = nullptr;
 // Driver self-test, bindless infrastructure and the args ring: metal_runtime_core_bindless.inl
 #include "metal_runtime_core_bindless.inl"
 
+// Heap memory made ahead of the game's next heap (a switch): metal_runtime_mem_heap_reserve.inl
+#include "metal_runtime_mem_heap_reserve.inl"
+
 // MTLHeap placement and the texture memory pool: metal_runtime_mem_heaps.inl
 #include "metal_runtime_mem_heaps.inl"
 
@@ -258,11 +263,17 @@ vk::VkContext* g_vk = nullptr;
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"
 
+// Occlusion results the draws write themselves (a switch): metal_runtime_rec_vis_mark.inl
+#include "metal_runtime_rec_vis_mark.inl"
+
 // Skinning, LRZ stencil and compute threadgroup statistics: metal_runtime_diag_draw_stats.inl
 #include "metal_runtime_diag_draw_stats.inl"
 
 // Draws put off to the end of their render pass: metal_runtime_rec_postponed.inl
 #include "metal_runtime_rec_postponed.inl"
+
+// Runs of small draws recorded as one (a switch): metal_runtime_rec_draw_merge.inl
+#include "metal_runtime_rec_draw_merge.inl"
 
 // Draws, end of encoding, the compute encoder and dispatches: metal_runtime_rec_draw_dispatch.inl
 #include "metal_runtime_rec_draw_dispatch.inl"
@@ -525,6 +536,7 @@ void on_memory_trim(int level) {
     }
     const vk::VkContext::MemoryStats ms = g_vk->memory_stats();
     g_vk->trim_memory();  // wakes the allocator's thread: it frees every empty block and the queued dedicated memory
+    heap_reserve::trim();
     MLR_LOGI(kTag, "onTrimMemory(%d): GPU memory %llu MiB, of it %llu MiB free inside GPU allocator blocks: %s", level,
              static_cast<unsigned long long>(ms.device_total() >> 20),
              static_cast<unsigned long long>((ms.pool_blocks > ms.pool_used ? ms.pool_blocks - ms.pool_used : 0) >> 20),

@@ -25,6 +25,8 @@ struct ImageOwner : ImageFacts {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize alloc_bytes = 0;  // size of `memory`, returned to VkContext's statistics with it
     uint64_t suballoc = 0;         // VkAllocatedImage::suballoc: a range of the GPU allocator's blocks (phase 3 M1)
+    uint32_t mem_type = UINT32_MAX;  // VkAllocatedImage::mem_type and memory_bytes: `memory` may stay for the next image
+    VkDeviceSize memory_bytes = 0;
     uint32_t refs = 0;
     std::vector<VkImageView> views;
 };
@@ -144,6 +146,8 @@ void image_owner_create(MlrMTLTexture* tex, std::initializer_list<VkImageView> v
     o.memory = tex->vk_img.memory;
     o.alloc_bytes = tex->vk_img.alloc_bytes;
     o.suballoc = tex->vk_img.suballoc;
+    o.mem_type = tex->vk_img.mem_type;
+    o.memory_bytes = tex->vk_img.memory_bytes;
     o.refs = 1;
     o.kind = 0;
     o.w = static_cast<uint32_t>(tex->width);
@@ -565,6 +569,8 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             gone.memory = d.owner.memory;
             gone.alloc_bytes = d.owner.alloc_bytes;
             gone.suballoc = d.owner.suballoc;
+            gone.mem_type = d.owner.mem_type;
+            gone.memory_bytes = d.owner.memory_bytes;
             if (d.owner.kind != 0) {
                 g_img_bytes_by_kind[d.owner.kind].fetch_sub(d.owner.alloc_bytes, std::memory_order_relaxed);
                 g_img_count_by_kind[d.owner.kind].fetch_sub(1, std::memory_order_relaxed);
@@ -2118,7 +2124,8 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 heapmem::t_heap ? &placer : pooled ? &pool : nullptr,
                 vol1,
                 want_r64 ? VK_FORMAT_R64_UINT : narrow_srgb,
-                samples);
+                samples,
+                /*reuse_memory=*/true);
         };
         const uint64_t about = tex->width * tex->height * std::max<uint64_t>(1, tex->depth) * layers * 4;
         // Formats the device cannot hold keep the object without an image, as before (logged by create_image).
@@ -2174,6 +2181,7 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                 }
             }
             const VkImageLayout home = tex_home_layout(tex);
+            VkBuffer zeroed_through = VK_NULL_HANDLE;
             {
                 // Recorded into the init batch: submitted (without waiting) before the next commit. The texture is not
                 // published yet: the init batch's own lock is all it needs (g_vk_cmd_mtx exclusively until 2026-11-30).
@@ -2188,6 +2196,11 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                     init_zero_locked(whole, zoff, zsize, zsize);
                     g_stat_tex_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
                     g_stat_tex_gpu_zeroed_bytes.fetch_add(zsize, std::memory_order_relaxed);
+                } else if (tex->vk_img.to_zero != VK_NULL_HANDLE) {  // the memory of a released texture (MACHLATOR_KEEP_MEMORY)
+                    zeroed_through = std::exchange(tex->vk_img.to_zero, VkBuffer(VK_NULL_HANDLE));
+                    init_zero_locked(zeroed_through, 0, VK_WHOLE_SIZE, tex->vk_img.alloc_bytes);
+                    g_stat_tex_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
+                    g_stat_tex_gpu_zeroed_bytes.fetch_add(tex->vk_img.alloc_bytes, std::memory_order_relaxed);
                 }
                 // machlator_clear_new_cubes (A/B, 0.1.69): colour cube textures get defined (zero) contents.
                 bool clear = false;
@@ -2202,6 +2215,13 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                                          tex->vk_img.array_layers, home, clear,
                                          aliased ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED);
                 if (clear) g_stat_cleared_cubes.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (zeroed_through != VK_NULL_HANDLE) {  // goes once the init batch is through
+                DeferredRelease d;
+                d.ticket = make_retire_ticket();
+                d.buf.buffer = zeroed_through;
+                std::lock_guard lock(g_release_mtx);
+                g_releases.push_back(std::move(d));
             }
             tex->vk_img.current_layout = home;
             image_owner_create(tex, {tex->vk_img.view, tex->array_view, tex->cube_view, tex->storage_view, tex->r64_view});

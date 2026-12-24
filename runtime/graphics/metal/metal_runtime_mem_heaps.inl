@@ -607,7 +607,8 @@ bool place_fixed_locked(const std::shared_ptr<Heap>& hp, const vk::MemoryPlaceRe
     }
     if (!blk) {
         auto nb = std::make_unique<Block>();
-        if (!g_vk->allocate_block(bsize, r.mem_type, nb->mem)) {
+        nb->mem = heap_reserve::take(bsize, r.mem_type);  // MACHLATOR_HEAP_RESERVE: made ahead, no wait here
+        if (nb->mem == VK_NULL_HANDLE && !g_vk->allocate_block(bsize, r.mem_type, nb->mem)) {
             ++g_st.pfb_alloc;
             log_fb("block allocation failed");
             return false;

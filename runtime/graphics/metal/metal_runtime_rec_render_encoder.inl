@@ -111,6 +111,15 @@ std::atomic<uint32_t> g_vis_pools_created{0};
 // reserves (and resets) queries only if the pass with the same attachments (att_hash) did last time: this many.
 // A pass that begins queries without a reservation writes its slots "visible" once and reserves from then on.
 std::unordered_map<uint64_t, uint32_t> g_vis_pass_need;  // guarded by g_vis_mtx
+// The encoder whose pool and slots the queries of `enc` use.
+MlrMTLRenderCommandEncoder* vis_owner(MlrMTLRenderCommandEncoder* enc) {
+    return enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
+}
+namespace vis_mark {  // metal_runtime_rec_vis_mark.inl
+void clear_locked(VkCommandBuffer cmd, VisQueryPool* p, uint32_t first, uint32_t count);
+void before_draw_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_class);
+}
+namespace draw_merge { void encoder_gone(MlrMTLRenderCommandEncoder* enc); }  // metal_runtime_rec_draw_merge.inl
 
 void drop_postponed(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_postponed.inl
 namespace icb {
@@ -126,6 +135,7 @@ void render_encoder_dtor(objc::ObjcObject* o) {
     drop_postponed(enc);
     icb::drop_put_off(enc);
     if (enc->mesh) meshdesc::encoder_gone(enc);
+    if (enc->merge_runs) draw_merge::encoder_gone(enc);
     std::lock_guard lock(g_vis_mtx);
     if (enc->vis_pool && enc->vis_pool_owner) g_vis_pool_free.push_back(enc->vis_pool);
     enc->vis_pool = nullptr;
@@ -207,6 +217,7 @@ void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer*
     enc->vis_reset = reserve;
     cb->vis_pool_next += reserve;
     vkCmdResetQueryPool(cb->cmd, p->pool, enc->vis_base, reserve);
+    vis_mark::clear_locked(cb->cmd, p, enc->vis_base, reserve);
 }
 
 // --- Render passes into 3D textures through a 2D-array shadow image (0.2.22, Frostpunk 2) ---------------------------------
@@ -1942,6 +1953,8 @@ void apply_raster_state_locked(MlrMTLRenderCommandEncoder* enc, VkPipeline by_cl
     EncoderRasterState& r = enc->raster;
     VkCommandBuffer cmd = enc->rec->cmd;
     if (__builtin_expect(trail::g_on, 0)) trail::before_draw_locked(enc);  // every draw comes by here
+    if (__builtin_expect(enc->vis_how != 0, 0)) vis_mark::before_draw_locked(enc, by_class);
+    ++enc->draw_seq;
     if (__builtin_expect(pass_overlap::on() || pass_join::on(), 0) && enc->overlap_pso != enc->active_pso) {
         enc->overlap_pso = enc->active_pso;
         if (pass_join::on()) pass_join::before_draw_locked(enc);  // first: it may give the encoder a pass of its own

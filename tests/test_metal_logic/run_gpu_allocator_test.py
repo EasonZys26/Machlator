@@ -55,7 +55,7 @@ inline VkDeviceAddress vkGetBufferDeviceAddress(VkDevice, const VkBufferDeviceAd
 namespace machlator::gfx::vk {
 class VkContext {
 public:
-    enum AllocKind { kAllocBuffer, kAllocPool };
+    enum AllocKind { kAllocBuffer, kAllocImage, kAllocPool };
     VkDevice device() { return nullptr; }
     uint32_t memory_type_flags(uint32_t) { return VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT; }
     bool allocate_pool_block(VkDeviceSize s, uint32_t, VkDeviceMemory& m) {
@@ -65,10 +65,11 @@ public:
         return true;
     }
     void free_pool_block(VkDeviceMemory, VkDeviceSize s, bool) { now -= s; }
-    void free_device_memory(VkDeviceMemory, VkDeviceSize, uint8_t) {}
+    void note_pool_block(VkDeviceSize s, bool was_made) { now += was_made ? s : -s; }
+    void free_device_memory(VkDeviceMemory, VkDeviceSize s, uint8_t) { freed += s; }
     bool supports_bda() { return true; }
     static void mark_background_alloc_thread() {}
-    uint64_t made = 0, now = 0;
+    uint64_t made = 0, now = 0, freed = 0;
 };
 }  // namespace machlator::gfx::vk
 """

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -198,6 +199,13 @@ struct RunnerConfig {
 // one. Installs crash signal handlers that dump registers and a Mach-O backtrace to the log file. Returns the game's
 // main() result, or 1 when it could not be started.
 int run_game(const RunnerConfig& cfg);
+
+// A Mesa Turnip driver, recognised by its folder / library name like the launcher does (DriverStore.isMesa).
+inline bool is_turnip_driver(const RunnerConfig& cfg) {
+    std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
+    for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return !cfg.vk_driver_lib.empty() && (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
+}
 
 // The runtime's crash report for a fatal signal (registers, guest call chain, memory at the registers, file IO,
 // pipelines in flight), written to the log. `follow_up` is the sentence the report ends with - the guest's crash

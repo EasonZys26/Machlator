@@ -1261,6 +1261,8 @@ VkPipeline compile_graphics_pipeline_for_rp(
 
 // What a pipeline is built from, held for a background thread: metal_runtime_pso_build.inl
 #include "metal_runtime_pso_build.inl"
+// The same with one stage replaced, for two switches: metal_runtime_pso_draw_variants.inl
+#include "metal_runtime_pso_draw_variants.inl"
 // Pipeline libraries, cache-only lookups and the background compile thread: metal_runtime_pso_gpl.inl
 #include "metal_runtime_pso_gpl.inl"
 // Pipelines built without stopping the frame: metal_runtime_pso_compile_pool.inl

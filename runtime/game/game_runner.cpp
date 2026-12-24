@@ -1983,14 +1983,6 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              on_off(RunnerConfig::kExpParallelInline), cpu_text);
 }
 
-// A Mesa Turnip driver, recognised by its folder / library name like the launcher does (DriverStore.isMesa).
-bool is_turnip_driver(const RunnerConfig& cfg) {
-    std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-    for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return !cfg.vk_driver_lib.empty() &&
-           (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
-}
-
 // The launcher's switch "MACHLATOR_TURNIP_NO_SCALAR_ALU" (configure_driver).
 bool no_scalar_alu_wanted() {
     const char* v = std::getenv("MACHLATOR_TURNIP_NO_SCALAR_ALU");

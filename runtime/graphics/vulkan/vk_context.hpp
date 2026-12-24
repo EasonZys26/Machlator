@@ -84,6 +84,12 @@ struct VkAllocatedImage {
     uint32_t samples = 1;  // a pixel (multisampling)
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDeviceSize alloc_bytes = 0;  // device memory behind it (VkContext's memory statistics)
+    // create_image with `reuse_memory`: the memory type and whole size of `memory`, which destroy_image may keep for the
+    // next such image (type UINT32_MAX: it is freed). to_zero: `memory` held another image. The caller fills its first
+    // alloc_bytes with zeros through this buffer before the image's first use, and destroys it when the GPU is past that.
+    uint32_t mem_type = UINT32_MAX;
+    VkDeviceSize memory_bytes = 0;
+    VkBuffer to_zero = VK_NULL_HANDLE;
 };
 
 // Placement of a new buffer / image inside a larger allocation the caller owns (Metal heaps: heapmem in
@@ -229,7 +235,10 @@ public:
         // One more format for the views of a MUTABLE_FORMAT image, added to its format list (R64_UINT for the
         // atomic views of RG32Uint textures, the sRGB formats of R8 / R8G8); VK_FORMAT_UNDEFINED for none.
         VkFormat extra_view_format = VK_FORMAT_UNDEFINED,
-        uint32_t samples = 1);  // a pixel; a count the device has for the format and usage
+        uint32_t samples = 1,  // a pixel; a count the device has for the format and usage
+        // Memory of its own may be a released image's, and is kept for the next one (MACHLATOR_KEEP_MEMORY=1;
+        // VkAllocatedImage::to_zero).
+        bool reuse_memory = false);
     void destroy_image(VkAllocatedImage& img);
     // A 2D image of one mip and one layer in LINEAR tiling, for another API on this GPU to draw into (graphics/gl: the
     // host's GL). `fd` is the caller's to close; `pitch` the bytes between rows. Created in VK_IMAGE_LAYOUT_UNDEFINED.
@@ -365,6 +374,8 @@ public:
     // For GpuAllocator: its blocks (counted as memory_stats().pool_blocks) and dedicated memory it frees.
     bool allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out);
     void free_pool_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
+    // A block made of memory that was kept (`made`), or one whose memory is kept: the statistics alone.
+    void note_pool_block(VkDeviceSize size, bool made);
     void free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind);
     // The calling thread allocates in the background: its vkAllocateMemory / vkFreeMemory time is not game-thread time
     // (AllocWindow::bg_*, alloc_busy_ns()).

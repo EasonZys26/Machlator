@@ -875,7 +875,7 @@ VkPipelineLayout pipeline_layout() {
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.bindingCount = 1;
     li.pBindings = &b;
-    const VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, sizeof(PushConstantsData)};
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, shared_push_range()};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2;
     pl.pushConstantRangeCount = 1;
