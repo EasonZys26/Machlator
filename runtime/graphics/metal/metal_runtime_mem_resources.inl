@@ -13,18 +13,20 @@
 // their RetireTicket is ready and returns texture slots (re-pointed at the fallback descriptors) to a
 // free list. Views copy each other's VkImage/VkImageView handles, so an image and EVERY view created on
 // it are destroyed together, when the last texture referencing the image is released.
-struct ImageOwner {
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkDeviceSize alloc_bytes = 0;  // size of `memory`, returned to VkContext's statistics with it
-    uint64_t suballoc = 0;         // VkAllocatedImage::suballoc: a range of the GPU allocator's blocks (phase 3 M1)
-    uint32_t refs = 0;
-    uint8_t kind = 0;              // g_img_bytes_by_kind index: 1 render target, 2 texture; 0 = not counted there
-    std::vector<VkImageView> views;
-    // For the memory census (log_memory_census): what the game asked for.
+// For the memory census (log_memory_census): what the game asked for.
+struct ImageFacts {
+    uint8_t kind = 0;  // g_img_bytes_by_kind index: 1 render target, 2 texture; 0 = not counted there
     uint32_t w = 0, h = 0, layers = 0, mips = 0, samples = 0, fmt = 0, usage = 0, type = 0;
     uint64_t created_frame = 0;
     uint32_t caller = 0;  // g_image_callers index, 0 = not taken
     uint64_t object = 0;  // the MTLTexture it was made for, veiled (start_holder_search); never followed as a pointer
+};
+struct ImageOwner : ImageFacts {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize alloc_bytes = 0;  // size of `memory`, returned to VkContext's statistics with it
+    uint64_t suballoc = 0;         // VkAllocatedImage::suballoc: a range of the GPU allocator's blocks (phase 3 M1)
+    uint32_t refs = 0;
+    std::vector<VkImageView> views;
 };
 // Where in the game textures are made, for the census: the innermost three of its return addresses (game_addresses), by
 // number. Taken for images of kImageCallerBytes and more; guarded by g_release_mtx like the owners.
@@ -2808,21 +2810,25 @@ void log_memory_census() {
     std::lock_guard one(s_one);
     struct Img {
         uint64_t bytes;
-        ImageOwner o;
+        ImageFacts o;
     };
     std::vector<Img> imgs;
     uint64_t rt_full = 0, rt_full_n = 0, rt_bytes = 0, tex_big = 0, tex_big_n = 0;
     uint32_t max_w = 0, max_h = 0;
     std::vector<ImageCaller> callers;
+    size_t about = 0;
     {
         std::lock_guard lock(g_release_mtx);
+        about = g_image_owners.size();
+    }
+    imgs.reserve(about + 256);
+    {
+        // Every release of a texture takes this lock and this thread has a low priority: nothing but the copy is in it.
+        std::lock_guard lock(g_release_mtx);
         callers = g_image_callers;
-        imgs.reserve(g_image_owners.size());
         for (const auto& [img, o] : g_image_owners) {
             if (o.kind == 0 || o.alloc_bytes == 0) continue;
-            Img e{o.alloc_bytes, o};
-            e.o.views.clear();
-            imgs.push_back(std::move(e));
+            imgs.push_back(Img{o.alloc_bytes, o});
             if (o.kind == 1) {
                 max_w = std::max(max_w, o.w);
                 max_h = std::max(max_h, o.h);
@@ -2846,7 +2852,7 @@ void log_memory_census() {
     std::string top;
     const uint64_t now = g_present_count.load(std::memory_order_relaxed);
     for (size_t i = 0; i < imgs.size() && i < 16; ++i) {
-        const ImageOwner& o = imgs[i].o;
+        const ImageFacts& o = imgs[i].o;
         char one[128];
         std::snprintf(one, sizeof(one), "%s%.1f %s %ux%ux%u fmt%u mip%u%s%s age %llu",
                       i ? "; " : "", static_cast<double>(imgs[i].bytes) / (1 << 20), o.kind == 1 ? "RT" : "tex", o.w,
@@ -2872,7 +2878,7 @@ void log_memory_census() {
     std::map<uint32_t, Sum> places;
     std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> piles;  // (frame, object) of the large ones
     for (const Img& e : imgs) {
-        const ImageOwner& o = e.o;
+        const ImageFacts& o = e.o;
         char what[96];
         std::snprintf(what, sizeof(what), "%s %ux%ux%u fmt%u mip%u%s%s", o.kind == 1 ? "RT" : "tex", o.w, o.h, o.layers, o.fmt,
                       o.mips, o.samples > 1 ? " MSAA" : "", (o.usage & 0x2) ? " W" : "");
