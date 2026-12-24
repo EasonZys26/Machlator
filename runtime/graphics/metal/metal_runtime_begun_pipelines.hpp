@@ -8,6 +8,9 @@
 // ended is left to the game from then on, which asks for it only when it needs it. The same is written when the player ends the
 // program meanwhile: that costs the few pipelines in work their place in the start.
 //
+// Several lines can be one pipeline to the driver: other functions, the same shaders and state. The kind they share is noted
+// with the line ("S <kind>"); else each of them would cost a start of its own.
+//
 // No Vulkan here: tests/test_metal_logic/begun_pipelines_test.cpp runs it on a PC.
 #pragma once
 
@@ -42,14 +45,24 @@ public:
     // By an earlier run.
     bool left_out(const std::string& name) const { return not_ended_.count(name) != 0; }
 
-    void begin(const std::string& name) { note('+', name); }  // any thread
-    void end(const std::string& name) { note('-', name); }
+    // Any thread. `kind`: what the driver tells it by, "" = not known.
+    void begin(const std::string& name, const std::string& kind = {}) { note('+', name, kind); }
+    void end(const std::string& name, const std::string& kind = {}) { note('-', name, kind); }
+    // An earlier run did not come back from one of this kind: `name` is not to be built, and is left out from now on.
+    bool leave_out_kind(const std::string& name, const std::string& kind) {
+        if (kind.empty() || !left_out(kKind + kind)) return false;
+        note('+', name, {});
+        return true;
+    }
 
 private:
-    void note(char what, const std::string& name) {
+    static constexpr const char* kKind = "S ";
+    void note(char what, const std::string& name, const std::string& kind) {
+        std::string lines = what + name + '\n';
+        if (!kind.empty()) lines += what + (kKind + kind) + '\n';
         std::lock_guard lock(mtx_);
         if (path_.empty() || (!f_ && !open_locked())) return;
-        std::fprintf(f_, "%c%s\n", what, name.c_str());
+        std::fputs(lines.c_str(), f_);
         std::fflush(f_);  // the process may not live to the next line
     }
     // Anew, with nothing but what is left out: under another name until that is in it.

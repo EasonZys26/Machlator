@@ -71,6 +71,30 @@ void test(const std::string& path) {
     }
     ::unlink(path.c_str());
     {
+        BegunPipelines b(path);
+        check(!b.leave_out_kind(name(1), "shaders A") && !b.leave_out_kind(name(1), ""), "nothing is known of a kind yet");
+        b.begin(name(1), "shaders A");
+        b.begin(name(2), "shaders B");
+        b.end(name(2), "shaders B");
+    }  // it ended in 1
+    {
+        BegunPipelines b(path);
+        check(b.left_out(name(1)) && !b.left_out(name(2)) && !b.left_out(name(3)), "its line is left out, no other");
+        check(b.leave_out_kind(name(3), "shaders A"), "another line of the same shaders and state is not built");
+        check(!b.leave_out_kind(name(4), "shaders B") && !b.leave_out_kind(name(5), ""), "other ones are, and those of no known kind");
+        b.begin(name(4), "shaders B");
+        b.begin(name(5));
+        b.end(name(4), "shaders B");
+        b.end(name(5));
+    }
+    {
+        BegunPipelines b(path);
+        check(b.left_out(name(3)) && b.left_out(name(1)) && !b.left_out(name(4)) && !b.left_out(name(5)),
+              "after that it is left out by its own line");
+        check(b.leave_out_kind(name(6), "shaders A"), "and the kind stays known");
+    }
+    ::unlink(path.c_str());
+    {
         BegunPipelines b("");
         b.begin(name(1));
         b.end(name(1));

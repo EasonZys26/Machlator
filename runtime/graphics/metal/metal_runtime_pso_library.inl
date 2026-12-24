@@ -2330,6 +2330,7 @@ struct WarmCounts {
     // States that differ only in which of several functions with the same SPIR-V they name are one pipeline to the driver.
     // The first of them is built; the driver, asked for the others at the same moment, would compile each.
     std::atomic<uint32_t> same{0};
+    std::atomic<uint32_t> fatal{0};  // left to the game: an earlier run did not come back from the same shaders and state
     bool first_of_its_kind(std::string shaders_and_state) {
         std::lock_guard lock(mtx);
         return seen.insert(std::move(shaders_and_state)).second;
@@ -2390,9 +2391,10 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
         count.skipped.fetch_add(1);
         return f1 && f1->fb_fetch_mask;
     }
+    std::string same;  // "" = not known
     if ((!f0 || f0->spv_hash) && (!f1 || f1->spv_hash)) {
         // "U <function> ..." and "R <vertex> <fragment> ...", 16 digits each, with the shaders in place of the functions.
-        std::string same = *s.line;
+        same = *s.line;
         const auto put = [&same](size_t at, const MlrMTLFunction* f) {
             char hex[17];
             std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(f ? f->spv_hash : 0));
@@ -2401,13 +2403,17 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
         put(2, f0);
         // Shadow and depth passes of one vertex function differ in fragment functions that are left out: one pipeline.
         if (!s.compute) put(19, leaves_out_fragment_stage(f1, s.raster, s.sig, s.blend) ? nullptr : f1);
-        if (!count.first_of_its_kind(std::move(same))) {
+        if (g_psolib_begun->leave_out_kind(*s.line, same)) {
+            count.fatal.fetch_add(1);
+            return false;
+        }
+        if (!count.first_of_its_kind(same)) {
             count.same.fetch_add(1);
             return true;
         }
     }
     VkPipeline pipe = VK_NULL_HANDLE;
-    g_psolib_begun->begin(*s.line);
+    g_psolib_begun->begin(*s.line, same);
     t_psolib_warmup = true;
     if (s.compute) {
         const ComputeLimits& lim = compute_limits();
@@ -2423,7 +2429,7 @@ bool build_warm_state(const WarmState& s, Function&& function, WarmCounts& count
                                                 s.clamp && g_static_depth_clamp, /*cache_only=*/false, /*no_stub_retry=*/true);
     }
     t_psolib_warmup = false;
-    g_psolib_begun->end(*s.line);
+    g_psolib_begun->end(*s.line, same);
     (pipe != VK_NULL_HANDLE ? count.built : count.failed).fetch_add(1);
     if (pipe == VK_NULL_HANDLE) return false;
     vkDestroyPipeline(g_vk->device(), pipe, nullptr);  // only the VkPipelineCache entry is wanted
@@ -2683,6 +2689,9 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
              "missing) of %u in %.1f s", res.built, count.same.load(), res.failed, res.skipped, res.pending, res.seconds);
     if (const uint32_t left = res.pending - count.gone_through.load()) {
         MLR_LOGI(kTag, "PSO warm-up: %u of %u left%s", left, res.pending, g_skip_compiling ? ", cut short by the player" : "");
+    }
+    if (const uint32_t n = count.fatal.load()) {
+        MLR_LOGW(kTag, "PSO warm-up: %u more are left to the game: the same shaders and state as one an earlier run ended in", n);
     }
     compile_gov::log_summary("the PSO warm-up");
     if (game_follows && (how == StartupBuild::kRestInGame || g_skip_compiling)) build_rest_in_game(left_states);
