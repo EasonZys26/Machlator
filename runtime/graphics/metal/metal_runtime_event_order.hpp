@@ -23,6 +23,7 @@ namespace machlator::gfx::metal {
 // In the MTLEvent: the highest value signalled by work that is in the Vulkan queue.
 struct EventValue {
     uint64_t submitted = 0;
+    uint64_t taken = 0;  // ... or stands in the next vkQueueSubmit (EventOrder::done, `in_queue`); only next() goes by it
 };
 
 // One -encodeSignalEvent: or -encodeWaitForEvent: of a command buffer, in the order they were encoded.
@@ -71,6 +72,14 @@ public:
         return event->submitted < value && !own_signal(uses, uses.size(), event, value);
     }
 
+    // Must what `chunk` holds already go into the queue without the wait that comes behind it? Only when it gives a signal:
+    // somebody may need that before the awaited value can come. Without one nothing outside knows of it before the whole
+    // buffer is done, and the chunk may wait as a whole: one VkCommandBuffer less. (It then goes later than it could. That
+    // costs nothing where the awaited work is committed soon after: mtl_events::encode_wait.)
+    static bool cut_needed(const std::vector<EventUse>& uses, uint32_t chunk) {
+        return std::any_of(uses.begin(), uses.end(), [chunk](const EventUse& u) { return !u.wait && u.chunk == chunk; });
+    }
+
     void add(Buffer b) { held_.push_back(std::move(b)); }
 
     // The next chunks that may go; b == nullptr: none. The buffer stays where it is until done().
@@ -88,9 +97,19 @@ public:
     }
 
     // The step's chunks are in the Vulkan queue. After a `last` one the buffer is gone from here (`uses`: gets its events).
-    void done(const Step& s, int64_t now, std::vector<EventUse>* uses = nullptr) {
+    // `in_queue` false (never with a `last` step): they are taken, and go with the vkQueueSubmit of a later step or before
+    // settle(). What comes after them in this order may be taken as well. Nobody else may go by their signals yet: a thread
+    // that encodes a wait would find it met, and its buffer could reach the queue in front of them.
+    void done(const Step& s, int64_t now, std::vector<EventUse>* uses = nullptr, bool in_queue = true) {
+        if (in_queue) settle();  // what was taken went with it
         for (const EventUse& u : s.b->uses) {
-            if (!u.wait && u.chunk >= s.from && u.chunk < s.to) u.event->submitted = std::max(u.event->submitted, u.value);
+            if (u.wait || u.chunk < s.from || u.chunk >= s.to) continue;
+            u.event->taken = std::max(u.event->taken, u.value);
+            if (in_queue) {
+                u.event->submitted = std::max(u.event->submitted, u.value);
+            } else {
+                taken_.push_back({u.event, u.value});
+            }
         }
         s.b->sent = s.to;
         if (!s.last) return;
@@ -100,6 +119,12 @@ public:
         if (behind != held_.end()) behind->since = std::max(behind->since, now);
         if (uses) *uses = std::move(it->uses);
         held_.erase(it);
+    }
+
+    // Everything taken is in the queue.
+    void settle() {
+        for (const Taken& t : taken_) t.event->submitted = std::max(t.event->submitted, t.value);
+        taken_.clear();
     }
 
     // The wait that holds `b` back where it stands; nullptr: none (it is behind another one, or may go).
@@ -169,7 +194,8 @@ private:
     }
     bool met(const Buffer& b, size_t i) const {
         const EventUse& u = b.uses[i];
-        return ignore_ || b.forced || u.event->submitted >= u.value || own_signal(b.uses, i, u.event, u.value);
+        return ignore_ || b.forced || std::max(u.event->submitted, u.event->taken) >= u.value ||
+               own_signal(b.uses, i, u.event, u.value);
     }
     // The first chunk from `sent` on that has to wait, or the number of chunks. Waits of earlier chunks were met.
     uint32_t ready_up_to(const Buffer& b) const {
@@ -181,7 +207,14 @@ private:
         return to;
     }
 
+    // A signal of chunks that were taken. Its event lives: the buffer is held until its last step, which settles it.
+    struct Taken {
+        EventValue* event;
+        uint64_t value;
+    };
+
     std::list<Buffer> held_;  // in the order of -commit
+    std::vector<Taken> taken_;
     bool ignore_ = false;
 };
 

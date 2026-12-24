@@ -15,7 +15,11 @@
 #include "compile_governor.hpp"
 #include "metal_bg3fx.hpp"
 #include "metal_runtime_begun_pipelines.hpp"
+#include "metal_runtime_compute_run.hpp"
+#include "metal_runtime_cpu_copy.hpp"
+#include "metal_runtime_empty_fragment.hpp"
 #include "metal_runtime_event_order.hpp"
+#include "metal_runtime_flash_rule.hpp"
 #include "metal_runtime_group_loops.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"
@@ -23,6 +27,7 @@
 #include "metal_runtime_heap_rules.hpp"
 #include "metal_runtime_icb_batches.hpp"
 #include "metal_runtime_memory_views.hpp"
+#include "metal_runtime_mesh_passes.hpp"
 #include "metal_runtime_mesh_stages.hpp"
 #include "metal_runtime_only_drawn.hpp"
 #include "metal_runtime_particles.hpp"
@@ -680,6 +685,9 @@ void set_debug_options(const MetalDebugOptions& opts) {
                                                            : "");
     if (opts.translator_ab & kTranslatorAbRowLoads) {
         MLR_LOGW(kTag, "Shaders read vectors at computed addresses whole, not word by word (MACHLATOR_ROW_LOADS=1)");
+    }
+    if (opts.translator_ab & kTranslatorAbOwnChecks) {
+        MLR_LOGW(kTag, "Shaders check every field of a buffer's element by itself, as they are written (MACHLATOR_FIELD_CHECKS=0)");
     }
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);

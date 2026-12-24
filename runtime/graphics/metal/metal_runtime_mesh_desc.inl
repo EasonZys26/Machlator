@@ -230,26 +230,24 @@ void dump_stages(const std::vector<MlrMTLFunction*>& fns) {
 }
 
 // Does the device take threadgroups of these sizes? "" = yes.
-std::string beyond_limits(const Build& m) {
-    const VkPhysicalDeviceMeshShaderPropertiesEXT& p = g_vk->mesh_shader_props();
+std::string beyond_size(const char* what, const uint32_t (&s)[3], const uint32_t (&most)[3], uint32_t all) {
+    if (s[0] <= most[0] && s[1] <= most[1] && s[2] <= most[2] && uint64_t{s[0]} * s[1] * s[2] <= all) return {};
     char b[160];
-    const auto size = [&](const char* what, const uint32_t (&s)[3], const uint32_t (&most)[3], uint32_t all) -> std::string {
-        if (s[0] <= most[0] && s[1] <= most[1] && s[2] <= most[2] && uint64_t{s[0]} * s[1] * s[2] <= all) return {};
-        std::snprintf(b, sizeof(b), "%s threadgroups of %ux%ux%u, the graphics driver has %ux%ux%u, %u in all", what, s[0], s[1],
-                      s[2], most[0], most[1], most[2], all);
-        return b;
-    };
-    if (m.stage[kObject]) {
-        if (auto t = size("object", m.shape.object, p.maxTaskWorkGroupSize, p.maxTaskWorkGroupInvocations); !t.empty()) return t;
-        uint64_t words = 0;
-        for (uint32_t w : m.shape.memory_words) words += w;
-        if (words * 4 > p.maxTaskSharedMemorySize) {
-            std::snprintf(b, sizeof(b), "%llu bytes of object threadgroup memory, the graphics driver has %u",
-                          static_cast<unsigned long long>(words * 4), p.maxTaskSharedMemorySize);
-            return b;
-        }
-    }
-    return size("mesh", m.shape.mesh, p.maxMeshWorkGroupSize, p.maxMeshWorkGroupInvocations);
+    std::snprintf(b, sizeof(b), "%s threadgroups of %ux%ux%u, the graphics driver has %ux%ux%u, %u in all", what, s[0], s[1], s[2],
+                  most[0], most[1], most[2], all);
+    return b;
+}
+std::string object_beyond_limits(const Build& m) {
+    if (!m.stage[kObject]) return {};
+    const VkPhysicalDeviceMeshShaderPropertiesEXT& p = g_vk->mesh_shader_props();
+    if (auto t = beyond_size("object", m.shape.object, p.maxTaskWorkGroupSize, p.maxTaskWorkGroupInvocations); !t.empty()) return t;
+    uint64_t words = 0;
+    for (uint32_t w : m.shape.memory_words) words += w;
+    if (words * 4 <= p.maxTaskSharedMemorySize) return {};
+    char b[160];
+    std::snprintf(b, sizeof(b), "%llu bytes of object threadgroup memory, the graphics driver has %u",
+                  static_cast<unsigned long long>(words * 4), p.maxTaskSharedMemorySize);
+    return b;
 }
 
 void note_failed(const GfxBuild& b, const std::string& why) {
@@ -281,7 +279,7 @@ VkPipeline compile(const GfxBuild& b) {
         return VkPipeline(VK_NULL_HANDLE);
     };
     if (!g_vk->mesh_shaders_enabled() || b.rp == VK_NULL_HANDLE || b.layout == VK_NULL_HANDLE) return fail("no device for it");
-    if (const std::string why = beyond_limits(m); !why.empty()) return fail(why);
+    if (const std::string why = object_beyond_limits(m); !why.empty()) return fail(why);
 
     std::vector<uint32_t> words[2];
     MeshOutputs facts[2];
@@ -307,6 +305,18 @@ VkPipeline compile(const GfxBuild& b) {
                          fn_text(fs).c_str(), gap, fn_text(m.stage[kMesh]->fn.fn).c_str());
             }
         }
+    }
+
+    // A mesh threadgroup larger than the driver's: the same work by fewer threads, several times each (metal_runtime_mesh_passes.hpp).
+    uint32_t mesh_size[3] = {m.shape.mesh[0], m.shape.mesh[1], m.shape.mesh[2]};
+    MeshPasses passes;
+    const VkPhysicalDeviceMeshShaderPropertiesEXT& limits = g_vk->mesh_shader_props();
+    if (const std::string large = beyond_size("mesh", mesh_size, limits.maxMeshWorkGroupSize, limits.maxMeshWorkGroupInvocations);
+        !large.empty()) {
+        passes = fold_mesh_threads(words[kMesh], mesh_size, std::min(limits.maxMeshWorkGroupInvocations, limits.maxMeshWorkGroupSize[0]));
+        if (!passes.passes) return fail(large + "; not in passes: " + passes.why_not);
+        mesh_size[0] = passes.threads;
+        mesh_size[1] = mesh_size[2] = 1;
     }
 
     std::vector<VkShaderModule> temp;
@@ -343,7 +353,7 @@ VkPipeline compile(const GfxBuild& b) {
             c.entry[n] = {id, n * 4, 4};
             ++n;
         };
-        for (uint32_t i = 0; i < 3; ++i) put(i, s == kObject ? m.shape.object[i] : m.shape.mesh[i]);
+        for (uint32_t i = 0; i < 3; ++i) put(i, s == kObject ? m.shape.object[i] : mesh_size[i]);
         for (uint32_t i = 0; s == kObject && i < kMeshThreadgroupSlots; ++i) {
             // A parameter the draw gave no memory keeps the few bytes the translator left it.
             if ((facts[s].threadgroup_params >> i & 1u) && m.shape.memory_words[i]) put(kMeshThreadgroupSpecBase + i, m.shape.memory_words[i]);
@@ -362,6 +372,8 @@ VkPipeline compile(const GfxBuild& b) {
         }
         if (mod == VK_NULL_HANDLE) mod = fn_module_for_compile(fs, temp);
         add(VK_SHADER_STAGE_FRAGMENT_BIT, mod, nullptr);
+    } else if (b.raster && b.sig.color_count() == 0 && !b.blend.alpha_to_coverage && empty_fragment_stage(stages[n_stages])) {
+        ++n_stages;
     }
 
     VkPipeline out = VK_NULL_HANDLE;
@@ -421,11 +433,13 @@ VkPipeline compile(const GfxBuild& b) {
     const uint64_t n = s_made.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16 || (n & (n - 1)) == 0) {
         const MeshOutputs& f = facts[kMesh];
-        MLR_LOGI(kTag, "Mesh pipeline variant #%llu: object %s %ux%ux%u, mesh %s %ux%ux%u (at most %u vertices, %u primitives), "
-                 "fragment %s%s, %.1f ms", static_cast<unsigned long long>(n),
+        char in_passes[64] = "";
+        if (passes.passes) std::snprintf(in_passes, sizeof(in_passes), " in %u passes of %u threads", passes.passes, passes.threads);
+        MLR_LOGI(kTag, "Mesh pipeline variant #%llu: object %s %ux%ux%u, mesh %s %ux%ux%u%s (at most %u vertices, %u primitives, "
+                 "Locations 0x%x), fragment %s%s, %.1f ms", static_cast<unsigned long long>(n),
                  m.stage[kObject] ? fn_text(m.stage[kObject]->fn.fn).c_str() : "none", m.shape.object[0], m.shape.object[1],
                  m.shape.object[2], fn_text(m.stage[kMesh]->fn.fn).c_str(), m.shape.mesh[0], m.shape.mesh[1], m.shape.mesh[2],
-                 f.max_vertices, f.max_primitives, fs ? fn_text(fs).c_str() : "none",
+                 in_passes, f.max_vertices, f.max_primitives, f.mask, fs ? fn_text(fs).c_str() : "none",
                  m.shape.threads ? ", cut to a grid of threads" : "", static_cast<double>(ns) * 1e-6);
     }
     return out;

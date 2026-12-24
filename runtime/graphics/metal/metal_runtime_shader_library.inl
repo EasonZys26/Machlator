@@ -242,6 +242,35 @@ uint32_t vk_color_format_numeric_kind(VkFormat f) {
     }
 }
 
+// The fragment stage of a depth-only pipeline whose game gave it none, or one that writes only colours: on Turnip an empty
+// function, so that the driver drops what the vertex function puts out for it (metal_runtime_empty_fragment.hpp). False: the
+// pipeline goes without the stage. MACHLATOR_EMPTY_FRAGMENT=0: always, as up to 0.6.6.
+bool empty_fragment_stage(VkPipelineShaderStageCreateInfo& stage) {
+    static const VkShaderModule s_module = [] {
+        const char* e = std::getenv("MACHLATOR_EMPTY_FRAGMENT");
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (g_vk->is_mesa_turnip() && !(e && *e == '0')) {
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smci.codeSize = sizeof(kEmptyFragment);
+            smci.pCode = kEmptyFragment;
+            if (vkCreateShaderModule(g_vk->device(), &smci, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+        }
+        MLR_LOGI(kTag, "Depth-only pipelines: %s", m != VK_NULL_HANDLE
+                 ? "an empty fragment stage, so that the driver drops the vertex function's unused outputs"
+                 : "no fragment stage");
+        return m;
+    }();
+    if (s_module == VK_NULL_HANDLE) return false;
+    static std::atomic<uint64_t> s_n{0};
+    const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) MLR_LOGI(kTag, "Depth-only pipelines with an empty fragment stage: %llu", static_cast<unsigned long long>(n));
+    stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stage.module = s_module;
+    stage.pName = "main";
+    return true;
+}
+
 // G-buffer null-FS experiment (marker machlator_gbuffer_null_fs): a fragment shader that stands in for `fs` with
 // the same varying inputs and interpolation, sums them (so the driver keeps every vertex output the game's shader
 // receives: the vertex side costs the same) and writes the sum to every color slot of `sig`, typed for the slot's
@@ -475,6 +504,38 @@ void dump_function_locked(MlrMTLFunction* fn, const char* why) {
         MLR_LOGW(kTag, "Shader dump (%s) write failed: %s (spv=%d air=%d errno=%d)",
                  why, base.c_str(), spv_ok ? 1 : 0, air_ok ? 1 : 0, errno);
     }
+}
+
+// The same, written by a thread of its own: the readback trace asks for every kernel of a frame at once, from the thread that
+// records it. Up to 0.6.6 they were written there: about 300 kernels, one stop of 3.5 - 6 s in each run of Assassin's Creed
+// Shadows with performance diagnostics.
+void dump_function_later(MlrMTLFunction* fn, const char* why) {
+    static std::mutex s_mtx;  // a leaf: the three below
+    static std::unordered_set<const void*> s_asked;
+    static std::vector<std::pair<MlrMTLFunction*, const char*>> s_list;
+    static bool s_running = false;
+    std::lock_guard lock(s_mtx);
+    if (!s_asked.insert(fn).second) return;
+    s_list.emplace_back(fn, why);
+    if (std::exchange(s_running, true)) return;
+    std::thread([] {
+        ::pthread_setname_np(::pthread_self(), "mlr-shader-dump");
+        for (;;) {
+            std::vector<std::pair<MlrMTLFunction*, const char*>> now;
+            {
+                std::lock_guard lock(s_mtx);
+                now.swap(s_list);
+                if (now.empty()) {
+                    s_running = false;
+                    return;
+                }
+            }
+            for (const auto& [f, reason] : now) {
+                std::lock_guard lock(g_dump_mtx);
+                dump_function_locked(f, reason);
+            }
+        }
+    }).detach();
 }
 
 // The shader GPU forensics blamed (a hang or DEVICE_LOST): its name in the log and its AIR / SPIR-V in the dump folder,

@@ -157,19 +157,30 @@ struct MlrMTLTexture : objc::ObjcObject {
     // texture. A view (tex_new_view) has none of its own.
     MlrMTLBuffer* cpu_shadow = nullptr;
     uint32_t cpu_shadow_bpp = 0;
-    bool cpu_shadow_old = false;  // written past the copy since it was made (tex_level0_written; __atomic)
+    bool cpu_shadow_old = false;  // written past the copy since it was last whole (tex_level0_written; __atomic)
     // Resource lifetime (see "Resource lifetime"): kTexOwn* bits. 0 = nothing is released when the
     // game drops the texture (swapchain images, creation paths not audited yet).
     uint8_t own_mask = 0;
 };
-// A pass, an upload or a copy that does not fill the CPU copy writes level `level` / slice `slice` of `t`: from now on
-// getBytes: asks the GPU. Until 0.5.83 it went on answering with the texels of its first call.
-inline void tex_level0_written(MlrMTLTexture* t, uint64_t level, uint64_t slice) {
+// A pass, an upload or a copy that does not fill the CPU copy writes level `level` / slice `slice` of `t`: until something
+// fills the whole copy (tex_cpu_copy_whole) getBytes: asks the GPU, which stops the game until all it has committed is
+// done. Until 0.5.83 it went on answering with the texels of its first call. `by`: for the log.
+inline void tex_level0_written(MlrMTLTexture* t, uint64_t level, uint64_t slice, const char* by) {
     if (!t || t->view_base_mip + level != 0 || t->view_base_layer + slice != 0) return;
     for (; t; t = t->parent) {  // a view writes into the image of the texture it was made of
-        if (__atomic_load_n(&t->cpu_shadow, __ATOMIC_RELAXED)) __atomic_store_n(&t->cpu_shadow_old, true, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&t->cpu_shadow, __ATOMIC_RELAXED)) continue;
+        if (__atomic_exchange_n(&t->cpu_shadow_old, true, __ATOMIC_ACQ_REL)) continue;
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 12) {
+            MLR_LOGI(kTag, "getBytes: the CPU copy of texture id=0x%llx (%ux%u) is old now, written past by %s: read from the GPU "
+                     "until the whole of it is copied again", static_cast<unsigned long long>(t->gpu_id), t->vk_img.width,
+                     t->vk_img.height, by);
+        }
     }
 }
+// A copy recorded just now fills the whole CPU copy of `t`: getBytes: is answered from it again. (Of two command buffers
+// recorded at the same time on two threads the one recorded last counts, not the one committed last.)
+inline void tex_cpu_copy_whole(MlrMTLTexture* t) { __atomic_store_n(&t->cpu_shadow_old, false, __ATOMIC_RELEASE); }
 constexpr uint8_t kTexOwnImageRef = 1;     // holds a reference on vk_img.image (g_image_owners)
 constexpr uint8_t kTexOwnSlot = 2;         // gpu_id's bindless slot returns to the free list on release
 constexpr uint8_t kTexOwnTbufBacking = 4;  // holds a reference on tbuf_backing, dropped on release
@@ -603,20 +614,28 @@ struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
 
 // The VkCommandBuffer a Metal command buffer records into. With MACHLATOR_JOIN_PASSES (pass_join, metal_runtime_rec_pass_join.inl)
 // the render pass of an ended encoder may still be open in it, for the next encoder to go on with. Whoever takes the handle
-// to record anything ends that pass first, so nobody else has to know; comparing and assigning touch nothing.
+// to record anything ends that pass first, so nobody else has to know; comparing and assigning touch nothing. In the same way
+// the barrier behind the dispatches of an ended compute encoder is only owed (metal_runtime_compute_run.hpp).
+void cenc_finish_dispatch(VkCommandBuffer cmd);  // metal_runtime_rec_draw_dispatch.inl
 struct CmdHandle {
     VkCommandBuffer raw = VK_NULL_HANDLE;
     bool left_open = false;
+    bool owes = false;
     operator VkCommandBuffer() {
         if (__builtin_expect(left_open, 0)) {
             left_open = false;
             vkCmdEndRenderPass(raw);
+        }
+        if (__builtin_expect(owes, 0)) {
+            owes = false;
+            cenc_finish_dispatch(raw);
         }
         return raw;
     }
     CmdHandle& operator=(VkCommandBuffer c) {
         raw = c;
         left_open = false;
+        owes = false;
         return *this;
     }
     bool operator==(VkCommandBuffer c) const { return raw == c; }

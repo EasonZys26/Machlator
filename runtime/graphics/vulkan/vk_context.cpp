@@ -1458,9 +1458,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (has_mesh_shaders_) {
         const auto& mp = mesh_props_;
         MLR_LOGI(kTag, "Mesh shaders (VK_EXT_mesh_shader): on; mesh %u vertices / %u primitives / %u threads / %u bytes of "
-                 "memory, object %u threads / payload %u / memory %u / both %u, groups %u (object) %u (mesh), wave 64 for "
+                 "memory / %u of outputs / %u with the payload, object %u threads / payload %u / memory %u / both %u, groups %u (object) %u (mesh), wave 64 for "
                  "stages 0x%x", mp.maxMeshOutputVertices, mp.maxMeshOutputPrimitives, mp.maxMeshWorkGroupInvocations,
-                 mp.maxMeshSharedMemorySize, mp.maxTaskWorkGroupInvocations, mp.maxTaskPayloadSize,
+                 mp.maxMeshSharedMemorySize, mp.maxMeshOutputMemorySize, mp.maxMeshPayloadAndOutputMemorySize, mp.maxTaskWorkGroupInvocations, mp.maxTaskPayloadSize,
                  mp.maxTaskSharedMemorySize, mp.maxTaskPayloadAndSharedMemorySize, mp.maxTaskWorkGroupTotalCount,
                  mp.maxMeshWorkGroupTotalCount,
                  wave64_pinned_stages_ & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT));

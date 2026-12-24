@@ -1307,7 +1307,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (at < t->tbuf_bytes) std::memcpy(t->tbuf_host + at, bytes, static_cast<size_t>(std::min(n, t->tbuf_bytes - at)));
             return;
         }
-        tex_level0_written(t, level, slice);
+        tex_level0_written(t, level, slice, "an upload");
         if (t && bytes) {
             log_video_sized_upload(t->vk_img.image == VK_NULL_HANDLE ? "replaceRegion (NO IMAGE)" : "replaceRegion", t,
                                    region.size.width, region.size.height, static_cast<const uint8_t*>(bytes), bytes_per_row);
@@ -2604,7 +2604,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             return;
         }
         be->cmd_buf->scratch_draws.used(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff);
-        tex_level0_written(dst, dlevel, dslice);
+        tex_level0_written(dst, dlevel, dslice, "a copy from a buffer");
         // A region past the destination level is invalid in Metal and undefined in Vulkan (the copy may write past
         // the image into whatever shares its memory). 0.1.78 met it in UE4's buffer route of RHICopyTexture (virtual
         // texture tiles of Lies of P and Stray: 544x544 at 5576,5576 of a 5712x5712 pool). Only the part inside the
@@ -3267,7 +3267,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         // Level 0 / layer 0 of a Shared or Managed texture: the written region also goes to its CPU copy (getBytes:).
         MlrMTLBuffer* const shadow =
             (!same_image && !d3d && dmip == 0 && dlayer == 0 && dst->view_levels == 0) ? tex_cpu_shadow_wanted(dst) : nullptr;
-        if (!shadow && dmip == 0 && dlayer == 0) tex_level0_written(dst, 0, 0);
+        if (!shadow && dmip == 0 && dlayer == 0) tex_level0_written(dst, 0, 0, "a copy through a view");
         // Recording mode unless either texture is a swapchain image (blit_needs_exclusive).
         RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(src, dst), kExBlitTexCopy);
         // A drawable whose swapchain went away (while this thread waited for the lock, or earlier): the copy is left out.
@@ -3384,6 +3384,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                      nullptr, 0, nullptr);
                 keep_for_cb(be->cmd_buf, shadow);              // alive until the GPU finished the copy
                 host_read_note_write(be->cmd_buf, shadow);     // getBytes: waits for this command buffer (0.2.15)
+                if (cpu_copy::whole_level(x0, y0, w, h, W, H)) tex_cpu_copy_whole(dst);
                 g_stat_cpu_shadow_copies.fetch_add(1, std::memory_order_relaxed);
             }
         }

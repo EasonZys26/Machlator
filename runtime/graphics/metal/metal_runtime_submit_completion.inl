@@ -577,10 +577,14 @@ int64_t game_period_ns(int64_t now) {
 //   * Disarmed after kSplitHeavyComputeIdleNs without a command buffer with heavy dispatches above
 //     kSplitHeavyComputeKeepNs (all its chunks together: the fence is on the last one). A second arming stays for
 //     the rest of the run: the load that needs the splitting has then shown that it comes back.
+//   * A command buffer that ends within kAfterFaultNs of a GPU fault does not count: the kernel's recovery holds the queue
+//     for 1.6 - 1.9 s (Assassin's Creed Shadows on 0.6.6, log 202846: armed 1.7 s after two of its four faults, and the
+//     frame went from 14 submissions to 45 - 52 for the rest of the run).
 constexpr uint32_t kHeavyDispatchGroups = 1024;
 constexpr int64_t kSplitHeavyComputeAfterNs = 1'000'000'000;
 constexpr int64_t kSplitHeavyComputeKeepNs = 250'000'000;
 constexpr int64_t kSplitHeavyComputeIdleNs = 20'000'000'000;
+constexpr int64_t kAfterFaultNs = 5'000'000'000;
 std::atomic<bool> g_split_heavy_compute{false};
 
 // Completion thread only. `ran_ns`: from the command buffer's last vkQueueSubmit (or the previous completion) to its
@@ -589,9 +593,18 @@ void split_heavy_compute_update(const MlrMTLCommandBuffer* cb, int64_t ran_ns, i
     static int64_t s_last_long_ns = 0;
     static uint32_t s_armings = 0, s_other_logs = 0;
     const bool heavy = cb->heavy_dispatches != 0;
-    if (heavy && ran_ns > kSplitHeavyComputeKeepNs) s_last_long_ns = done_ns;
+    const int64_t fault_ns = g_fault_seen_ns.load(std::memory_order_relaxed);
+    const bool after_fault = fault_ns != 0 && done_ns - fault_ns < kAfterFaultNs;
+    if (heavy && ran_ns > kSplitHeavyComputeKeepNs && !after_fault) s_last_long_ns = done_ns;
     if (!g_split_heavy_compute.load(std::memory_order_relaxed)) {
         if (ran_ns <= kSplitHeavyComputeAfterNs) return;
+        if (after_fault) {
+            if (s_other_logs++ < 8) {
+                MLR_LOGW(kTag, "Command buffer #%llu took %.0f ms right after a GPU fault: the kernel's recovery, not heavy "
+                         "compute", static_cast<unsigned long long>(cb->submit_seq), static_cast<double>(ran_ns) * 1e-6);
+            }
+            return;
+        }
         const double commit_ms = static_cast<double>(std::max<int64_t>(0, cb->queued_ns - cb->submit_ns)) * 1e-6;
         const int compiling = g_pipeline_compile_depth.load(std::memory_order_relaxed);
         if (!heavy) {

@@ -743,8 +743,35 @@ struct RtAgg {
     uint64_t draws = 0;
     uint32_t fmt = 0, n_color = 0;
     int ds = 0;
+    uint32_t targets = 1;  // how many textures the row stands for (rt_rows_by_kind)
 };
 std::unordered_map<std::string, RtAgg> g_ts_rt;
+
+// Rows of g_ts_rt for the report, the longest first. A game that makes its targets anew every frame has thousands of them, each
+// with next to no time (Assassin's Creed Shadows): then all of one size, format and number of colours are one row.
+std::vector<std::pair<std::string, RtAgg>> rt_rows_by_kind(const std::unordered_map<std::string, RtAgg>& rt) {
+    std::vector<std::pair<std::string, RtAgg>> rows(rt.begin(), rt.end());
+    if (rows.size() > 48) {
+        std::map<std::string, RtAgg> kinds;
+        for (const auto& [key, a] : rows) {
+            const size_t size_at = key.find(' ');  // "0x<id> <W>x<H> mip<n>"
+            const std::string kind = key.substr(size_at == std::string::npos ? 0 : size_at + 1) + " fmt" + std::to_string(a.fmt) +
+                                     " n" + std::to_string(a.n_color) + (a.ds ? " ds" : "");
+            const auto [it, first] = kinds.try_emplace(kind, a);
+            if (first) continue;
+            RtAgg& k = it->second;
+            k.sum_ms += a.sum_ms;
+            k.passes += a.passes;
+            k.loads += a.loads;
+            k.draws += a.draws;
+            ++k.targets;
+        }
+        rows.clear();
+        for (const auto& [kind, a] : kinds) rows.emplace_back(kind.substr(0, kind.find(" fmt")), a);
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
+    return rows;
+}
 
 // "render pass: [rt id=0x.. fmt=.. WxH mip=a/b layer=c/d load=L n=N ds=D] {d=.. v=..} ..." -> per-target row.
 void note_render_target_time(const std::string& d, double ms) {
@@ -772,7 +799,8 @@ void note_render_target_time(const std::string& d, double ms) {
     a.ds |= ds;
 }
 
-// Aggregation key of a breadcrumb description: render passes by attachment signature + first two pipelines,
+// Aggregation key of a breadcrumb description: render passes by attachment signature (without the texture's id: some games
+// make their targets anew every frame, and one pass was then a thousand rows of nothing) + first two pipelines,
 // dispatches by kind + compute shader tag; `cat` = 0 render pass, 1 compute, 2 other.
 std::string profile_unit_key(const std::string& d, int& cat) {
     auto token_end = [&](size_t p) {
@@ -784,6 +812,9 @@ std::string profile_unit_key(const std::string& d, int& cat) {
         const size_t rb = d.find(']');
         size_t p = rb == std::string::npos ? token_end(0) : rb + 1;
         std::string key = d.substr(0, p);
+        if (const size_t id = key.find("[rt id=0x"); id != std::string::npos) {
+            if (const size_t end = key.find(' ', id + 9); end != std::string::npos) key.erase(id + 4, end - id - 3);
+        }
         for (int k = 0; k < 2 && p < d.size();) {
             while (p < d.size() && d[p] == ' ') ++p;
             if (p < d.size() && d[p] == '{') {  // "{d=.. v=..}" draw counts are not part of the key
@@ -1009,11 +1040,34 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
         if (i < 6) dump_heavy_shaders(rows[i].first, a.sum_ms / fdiv);
         note_hot_pipelines(rows[i].first, a.sum_ms / fdiv);  // all 16 rows: save_hot_pipelines picks per category
     }
+    // The kernels that did not get a row, in short: a game with hundreds of small dispatches a frame spends more in them
+    // together than in the few above.
+    std::string rest;
+    size_t kinds = 0, listed = 0;
+    double rest_ms = 0.0, rest_n = 0.0;
+    for (size_t i = 16; i < rows.size(); ++i) {
+        const std::string& key = rows[i].first;
+        if (key.rfind("dispatch", 0) != 0) continue;
+        const ProfileAgg& a = rows[i].second;
+        ++kinds;
+        rest_ms += a.sum_ms;
+        rest_n += static_cast<double>(a.count);
+        if (listed >= 48) continue;
+        ++listed;
+        const size_t cs = key.find("cs:");
+        char one[80];
+        std::snprintf(one, sizeof(one), " %.12s x%.1f %.3f", cs == std::string::npos ? "?" : key.c_str() + cs + 3,
+                      static_cast<double>(a.count) / fdiv, a.sum_ms / fdiv);
+        rest += one;
+    }
+    if (kinds != 0) {
+        MLR_LOGI(kTag, "  GPU other kernels: %.2f ms/frame in %.0f dispatches of %zu kinds (kernel, times a frame, ms a frame; the "
+                 "first %zu):%s",
+                 rest_ms / fdiv, rest_n / fdiv, kinds, listed, rest.c_str());
+    }
     save_hot_pipelines();
     if (!rt.empty()) {
-        std::vector<std::pair<std::string, RtAgg>> rows_rt(rt.begin(), rt.end());
-        std::sort(rows_rt.begin(), rows_rt.end(),
-                  [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
+        const std::vector<std::pair<std::string, RtAgg>> rows_rt = rt_rows_by_kind(rt);
         const uint32_t null_fs = g_null_fs_pipelines.load(std::memory_order_relaxed);
         const std::string null_note =
             (g_gbuffer_null_fs || g_gbuffer_null_vs || g_gbuffer_raster_discard)
@@ -1022,17 +1076,17 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
                                                    : " EXPERIMENT: rasterizer discard in ") +
                    std::to_string(null_fs) + " G-buffer pipelines")
                 : "";
-        MLR_LOGI(kTag, "GPU per render target (render passes by first attachment, %zu targets)%s:", rows_rt.size(),
+        MLR_LOGI(kTag, "GPU per render target (render passes by first attachment, %zu targets)%s:", rt.size(),
                  null_note.c_str());
         for (size_t i = 0; i < std::min<size_t>(8, rows_rt.size()); ++i) {
             const RtAgg& a = rows_rt[i].second;
             MLR_LOGI(kTag, "  GPU rt %2zu: %6.2f ms/frame (%4.1f%% of render passes) %5.1f passes/frame, %5.1f load it, "
-                     "%4.0f draws/frame (%4.1f us/draw): %s fmt=%u n=%u%s",
+                     "%4.0f draws/frame (%4.1f us/draw): %s fmt=%u n=%u%s%s",
                      i + 1, a.sum_ms / fdiv, cat_ms[0] > 0 ? 100.0 * a.sum_ms / cat_ms[0] : 0.0,
                      static_cast<double>(a.passes) / fdiv, static_cast<double>(a.loads) / fdiv,
                      static_cast<double>(a.draws) / fdiv, a.draws ? 1000.0 * a.sum_ms / static_cast<double>(a.draws) : 0.0,
-                     rows_rt[i].first.c_str(), a.fmt, a.n_color,
-                     a.ds ? " +ds" : "");
+                     rows_rt[i].first.c_str(), a.fmt, a.n_color, a.ds ? " +ds" : "",
+                     a.targets > 1 ? (" (" + std::to_string(a.targets) + " textures)").c_str() : "");
         }
     }
     for (size_t i = 0; i < std::min<size_t>(3, top.size()); ++i) {
@@ -1667,15 +1721,23 @@ std::vector<std::string> lost_pipelines() {
 }
 
 // Completion thread, after command buffer `seq`: has the GPU faulted, the kernel got over it and the driver not been told?
-// The work of the first three such faults is named (with GPU breadcrumbs), later ones are only counted. Android only: the
+// The work of the first three such faults is named (with GPU breadcrumbs), later ones get a short line. Android only: the
 // Linux host has no hook under its driver.
+std::atomic<int64_t> g_fault_seen_ns{0};  // when the last one was seen (split_heavy_compute_update)
 #if defined(__ANDROID__)
 void look_for_survived_faults(uint64_t seq) {
     static uint64_t s_seen = 0;
     const uint64_t n = vk::custom_driver_faults_survived();
     if (n == s_seen) return;
     s_seen = n;
-    if (n > 3 && (n & (n - 1)) != 0) return;
+    g_fault_seen_ns.store(mono_now_ns(), std::memory_order_relaxed);
+    if (n > 3 && (n & (n - 1)) != 0) {
+        if (n <= 64) {
+            MLR_LOGE("MLR_MTL", "GPU fault %llu of this run, seen when command buffer #%llu was done",
+                     static_cast<unsigned long long>(n), static_cast<unsigned long long>(seq));
+        }
+        return;
+    }
     MLR_LOGE("MLR_MTL", "GPU fault %llu of this run, seen when command buffer #%llu was done: the kernel skipped what was left of "
              "the submission that faulted and went on, and so does the game. A picture may be wrong for a moment. "
              "MACHLATOR_GPU_FAULT_GO_ON=0 ends the run at the first one instead, to get its address",

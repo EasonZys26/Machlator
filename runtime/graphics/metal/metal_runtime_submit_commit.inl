@@ -312,6 +312,7 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
     frame_probe::on_commit(cb);
+    if (g_perf_diag) batch_counts::committed(cb);
     tex_dump::on_commit(cb);
     diag_watch::on_commit(cb);
     if (cb->cube_traced.exchange(false, std::memory_order_relaxed) && cube_trace::take_line()) {
@@ -325,6 +326,22 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
 
 void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::Frame& fg_frame)
     MLR_REQUIRES(g_submit_mtx);
+
+// VkCommandBuffers in their order in the queue; alone[i]: nothing goes into the same vkQueueSubmit behind cmds[i] (it ends in
+// heavy compute, CmdOwnedHandles::prior_alone).
+struct SubmitRow {
+    std::vector<VkCommandBuffer> cmds;
+    std::vector<uint8_t> alone;
+    void add(const CmdOwnedHandles& h, size_t from, size_t to) {
+        cmds.insert(cmds.end(), h.prior_cmds.begin() + static_cast<ptrdiff_t>(from), h.prior_cmds.begin() + static_cast<ptrdiff_t>(to));
+        alone.insert(alone.end(), h.prior_alone.begin() + static_cast<ptrdiff_t>(from), h.prior_alone.begin() + static_cast<ptrdiff_t>(to));
+    }
+};
+// First parts of command buffers that go into the queue with whatever is submitted next, in front of it (mtl_events: one
+// vkQueueSubmit less for each). They never outlast mtl_events::pump, and nothing else reaches the queue before them but
+// texture uploads (flush_init_locked).
+SubmitRow g_taken_parts MLR_GUARDED_BY(g_submit_mtx);
+void submit_taken_parts_locked() MLR_REQUIRES(g_submit_mtx);
 void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_frame) MLR_REQUIRES(g_vk_cmd_mtx);
 
 // The commit of a command buffer that recorded with images of a swapchain destroyed since (cb_swapchain_gone, see
@@ -351,6 +368,7 @@ void cb_complete_unsubmitted_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& 
     }
     fg_frame.count = 0;
     if (cb->chunks_sent != 0) {  // its first parts went ahead (mtl_events): the GPU may still be at them
+        submit_taken_parts_locked();
         std::lock_guard qlock(g_vk->queue_mutex());
         vkQueueWaitIdle(g_vk->graphics_queue());
     }
@@ -461,14 +479,15 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
 // Does what the game recorded write a swapchain image? Else only the present's own work at the end of the buffer does.
 bool cb_draws_to_swapchain(const MlrMTLCommandBuffer* cb) { return cb->swap_direct || cb->swap_passes > 0; }
 
-// Submits the chunks [from, to) of a command buffer (queue lock held): one vkQueueSubmit up to each chunk that ends in heavy
-// compute (prior_alone), and one for the rest. `first_wait`: the semaphore the first of them waits for, null once one did.
-// `taken` counts the chunks the driver accepted.
-VkResult submit_chunks_locked(const CmdOwnedHandles& h, size_t from, size_t to, VkSemaphore& first_wait, size_t& taken) {
+// Submits the first `to` chunks of a row (queue lock held): one vkQueueSubmit up to each chunk that ends in heavy compute
+// (`alone`), and one for the rest. `first_wait`: the semaphore the first of them waits for, null once one did. `taken` counts
+// the chunks the driver accepted.
+VkResult submit_chunks_locked(const SubmitRow& row, size_t to, VkSemaphore& first_wait, size_t& taken) {
+    size_t from = 0;
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     while (from < to) {
         size_t end = from + 1;
-        while (end < to && !h.prior_alone[end - 1]) ++end;
+        while (end < to && !row.alone[end - 1]) ++end;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         if (first_wait != VK_NULL_HANDLE) {
             si.waitSemaphoreCount = 1;
@@ -476,7 +495,7 @@ VkResult submit_chunks_locked(const CmdOwnedHandles& h, size_t from, size_t to, 
             si.pWaitDstStageMask = &wait_stage;
         }
         si.commandBufferCount = static_cast<uint32_t>(end - from);
-        si.pCommandBuffers = h.prior_cmds.data() + from;
+        si.pCommandBuffers = row.cmds.data() + from;
         const VkResult r = vkQueueSubmit(g_vk->graphics_queue(), 1, &si, VK_NULL_HANDLE);
         if (r != VK_SUCCESS) return r;
         first_wait = VK_NULL_HANDLE;
@@ -484,6 +503,29 @@ VkResult submit_chunks_locked(const CmdOwnedHandles& h, size_t from, size_t to, 
         from = end;
     }
     return VK_SUCCESS;
+}
+
+// A vkQueueSubmit of first parts alone was refused: the next numbered submission finds out why and ends the run.
+void ahead_failed(VkResult r, size_t taken, size_t of) {
+    g_submit_failed.store(true, std::memory_order_release);
+    static std::atomic<uint32_t> s_log{0};
+    if (s_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGE(kTag, "vkQueueSubmit failed: %d, for the first parts of a command buffer (%zu of %zu taken)", static_cast<int>(r),
+                 taken, of);
+    }
+}
+
+void submit_taken_parts_locked() {
+    if (g_taken_parts.cmds.empty()) return;
+    const SubmitRow row = std::exchange(g_taken_parts, {});
+    VkSemaphore none = VK_NULL_HANDLE;
+    size_t taken = 0;
+    VkResult r;
+    {
+        std::lock_guard qlock(g_vk->queue_mutex());
+        r = submit_chunks_locked(row, row.cmds.size(), none, taken);
+    }
+    if (r != VK_SUCCESS) ahead_failed(r, taken, row.cmds.size());
 }
 
 // The rest of the g_submit_mtx section of a commit whose recording has ended (vkEndCommandBuffer done).
@@ -497,6 +539,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     CmdOwnedHandles owned = take_cmd_handles(cb);
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     bool acquire_pending = cb->acquire_sem != VK_NULL_HANDLE && !cb->acquire_waited;
+    if (acquire_pending) submit_taken_parts_locked();  // they do not wait for the swapchain image
     trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
     gpu_timing_note_submit(cb->submit_seq);
     // The semaphores the main submission signals, taken before the queue lock (R6: from the free list when it has one).
@@ -515,20 +558,26 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         while (qw > mx && !g_stat_qlock_wait_max_ns.compare_exchange_weak(mx, qw, std::memory_order_relaxed)) {
         }
     }
-    // The chunks not submitted yet. The last vkQueueSubmit takes those that were cut for an event along ([own, end)), unless it
-    // waits for the swapchain image, which they do not touch.
-    const size_t n_prior = owned.prior_cmds.size();
-    size_t parts_taken = cb->chunks_sent;  // chunks of this command buffer the driver has accepted
+    // The chunks not submitted yet, behind the first parts of other buffers that wait for a submission (g_taken_parts). The
+    // last vkQueueSubmit takes those that were cut for an event along ([own, end)), unless it waits for the swapchain image,
+    // which they do not touch.
+    SubmitRow row = std::exchange(g_taken_parts, {});
+    const size_t n_others = row.cmds.size();
+    row.add(owned, cb->chunks_sent, owned.prior_cmds.size());
+    const size_t n_prior = row.cmds.size();
     size_t own = n_prior;
     if (!acquire_pending) {
-        while (own > cb->chunks_sent && !owned.prior_alone[own - 1]) --own;
+        while (own > 0 && !row.alone[own - 1]) --own;
     }
+    size_t row_taken = 0;
     {
         const bool early = acquire_pending && cb_draws_to_swapchain(cb);
         VkSemaphore first_wait = early ? cb->acquire_sem : VK_NULL_HANDLE;
-        sub_res = submit_chunks_locked(owned, cb->chunks_sent, own, first_wait, parts_taken);
+        sub_res = submit_chunks_locked(row, own, first_wait, row_taken);
         if (early && first_wait == VK_NULL_HANDLE) acquire_pending = false;
     }
+    // Chunks of this command buffer the driver has accepted.
+    const size_t parts_taken = cb->chunks_sent + (row_taken > n_others ? row_taken - n_others : 0);
     if (sub_res == VK_SUCCESS) {
         // Waits: this frame's swapchain image (unless an earlier chunk already waited) and the images of the
         // generated frames; signals: one semaphore per present (a present consumes the one it waits on).
@@ -544,7 +593,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         std::vector<VkCommandBuffer> with_own;
         if (own < n_prior) {
-            with_own.assign(owned.prior_cmds.begin() + static_cast<ptrdiff_t>(own), owned.prior_cmds.end());
+            with_own.assign(row.cmds.begin() + static_cast<ptrdiff_t>(own), row.cmds.end());
             with_own.push_back(cb->cmd);
         }
         si.commandBufferCount = with_own.empty() ? 1 : static_cast<uint32_t>(with_own.size());

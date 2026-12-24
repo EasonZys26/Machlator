@@ -2405,7 +2405,9 @@ uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
 // effects and never calls getBytes:: every one of those copies was followed by 10 MB written to a host buffer nothing
 // read, 45-66 MB a frame (log 0.3.69 183918: CmdCopyImageToBuffer 6.7 a frame = CmdCopyImage 6.7, 0 getBytes:).
 std::mutex g_cpu_shadow_mtx;  // a leaf: creation of cpu_shadow
-std::atomic<uint64_t> g_stat_cpu_shadow_copies{0}, g_stat_get_bytes_ok{0}, g_stat_get_bytes_miss{0};
+// 0.6.4: a copy over the whole level makes an old CPU copy current again, and passes into small textures fill it
+// (metal_runtime_cpu_copy.hpp says what it cost to be old for good).
+std::atomic<uint64_t> g_stat_cpu_shadow_copies{0}, g_stat_get_bytes_ok{0}, g_stat_get_bytes_miss{0}, g_stat_get_bytes_gpu{0};
 MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
     if (!t || t->is_swapchain_image || t->vk_img.image == VK_NULL_HANDLE || t->view_base_mip || t->view_base_layer ||
         t->view_levels || t->view_layers || t->img_3d) {
@@ -2443,6 +2445,35 @@ MlrMTLBuffer* tex_cpu_shadow_wanted(MlrMTLTexture* t) {
     if (!t) return nullptr;
     std::lock_guard lock(g_cpu_shadow_mtx);
     return t->cpu_shadow;
+}
+void* adopt_cb_transient(MlrMTLCommandBuffer* cb, objc::ObjcObject* obj, bool returned_to_game);  // metal_runtime_submit_completion.inl
+// The end of a pass into level 0 of `t` (cpu_copy::pass_fills): the level goes into the CPU copy as well. `cb`'s recording
+// lock held, no render pass open.
+void tex_cpu_copy_fill_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* t) {
+    MlrMTLBuffer* const copy = tex_cpu_shadow_wanted(t);
+    if (!copy || !cb || cb->committed || cb->cmd == VK_NULL_HANDLE) return;
+    auto& im = t->vk_img;
+    const VkImageAspectFlags aspect = vk_attachment_aspect(im.format);
+    const VkImageLayout home = tex_home_layout(t);
+    cmd_transition_image(cb->cmd, im.image, aspect, im.mip_levels, im.array_layers, layout_now(im), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy rc{};
+    rc.imageSubresource = {aspect, 0, 0, 1};
+    rc.imageExtent = {im.width, im.height, 1};
+    vkCmdCopyImageToBuffer(cb->cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy->vk_buf.buffer, 1, &rc);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    cmd_transition_image(cb->cmd, im.image, aspect, im.mip_levels, im.array_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, home);
+    set_layout(im, home);
+    g_stat_layout_site[kLaySiteReadback].fetch_add(2, std::memory_order_relaxed);
+    if (std::find(cb->host_read_writes.begin(), cb->host_read_writes.end(), copy) == cb->host_read_writes.end()) {
+        objc::retain_object(copy);  // alive until the GPU has written it
+        adopt_cb_transient(cb, copy, /*returned_to_game=*/false);
+    }
+    host_read_note_write(cb, copy);
+    tex_cpu_copy_whole(t);
+    g_stat_cpu_shadow_copies.fetch_add(1, std::memory_order_relaxed);
 }
 // getBytes: where no CPU copy has the texels (0.3.8; until then the caller's memory stayed unchanged): the region is copied
 // into a host buffer by a command buffer of its own, after everything committed so far, and the call waits for it. False:
@@ -2522,8 +2553,7 @@ void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r,
     if (!sh || past_copy || !out || !bpp || level != 0 || slice != 0 || r.origin.x + r.size.width > t->vk_img.width ||
         r.origin.y + r.size.height > t->vk_img.height) {
         if (tex_read_back(t, out, bpr, r, level, slice, bpi)) {
-            static std::atomic<uint64_t> s_read{0};
-            const uint64_t k = s_read.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t k = g_stat_get_bytes_gpu.fetch_add(1, std::memory_order_relaxed) + 1;
             if ((k & (k - 1)) == 0) {
                 MLR_LOGI(kTag, "getBytes: #%llu of texture id=0x%llx %s read back from the GPU (the call waits for it)",
                          static_cast<unsigned long long>(k), static_cast<unsigned long long>(t->gpu_id),

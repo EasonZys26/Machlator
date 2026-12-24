@@ -482,6 +482,151 @@ VkFramebuffer framebuffer_for(VkRenderPass rp, VkExtent2D ext, uint32_t layers, 
     return fb;
 }
 
+// What the GPU decides on its own, and only it knows: how many batches of draws whose number it makes (icb::draw_batch), and
+// how many single draws whose size it makes, turn out to be empty. Each costs its state and the start of its shaders all the
+// same. With performance diagnostics, one frame in kEvery: the counters are copied behind the pass that drew with them, before
+// their memory may serve something else, and read once the frame is done.
+namespace batch_counts {
+constexpr uint64_t kEvery = 256;
+constexpr uint32_t kMost = 16384;
+struct Entry {
+    MlrMTLCommandBuffer* cb;
+    VkBuffer from;
+    VkDeviceSize at;
+    uint32_t slot;
+    bool copied;
+};
+struct Slot {
+    uint32_t most;      // draws the batch may have; 0: a single draw, whose two words are its vertices and instances
+    uint8_t colors;     // attachments of its pass
+};
+std::mutex g_mtx;  // everything below but g_frame
+vk::VkAllocatedBuffer g_buf;
+bool g_failed = false;
+std::vector<Entry> g_entries;
+std::vector<Slot> g_slots;
+uint64_t g_seq = 0;                 // of the last command buffer that copied some
+std::atomic<uint64_t> g_frame{0};  // the frame that is looked at; 0: none
+
+// Is this frame one? Starts it when nothing waits to be read.
+bool wanted() {
+    if (!g_perf_diag) return false;
+    const uint64_t frame = g_present_count.load(std::memory_order_relaxed);
+    const uint64_t cur = g_frame.load(std::memory_order_acquire);
+    if (cur != 0) return cur == frame;
+    if (frame % kEvery != kEvery / 2 + 3) return false;  // no frame of the GPU profile (kProfileEvery)
+    std::lock_guard lock(g_mtx);
+    if (g_failed || g_frame.load(std::memory_order_relaxed) != 0) return !g_failed && g_frame.load(std::memory_order_relaxed) == frame;
+    if (g_buf.buffer == VK_NULL_HANDLE &&
+        (!g_vk->create_buffer(kMost * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_buf) || !g_buf.mapped)) {
+        g_failed = true;
+        return false;
+    }
+    g_entries.clear();
+    g_slots.clear();
+    g_seq = 0;
+    g_frame.store(frame, std::memory_order_release);
+    return true;
+}
+void note(MlrMTLCommandBuffer* cb, VkBuffer from, VkDeviceSize at, uint32_t most, uint32_t colors) {
+    std::lock_guard lock(g_mtx);
+    if (g_slots.size() >= kMost) return;
+    g_entries.push_back({cb, from, at, static_cast<uint32_t>(g_slots.size()), false});
+    g_slots.push_back({most, static_cast<uint8_t>(colors)});
+}
+// Behind a render pass; the caller holds the command buffer in recording mode (or the exclusive lock).
+void copy_locked(MlrMTLCommandBuffer* cb) {
+    if (g_frame.load(std::memory_order_acquire) == 0 || cb->cmd == VK_NULL_HANDLE || cb->cmd.left_open) return;
+    std::lock_guard lock(g_mtx);
+    bool any = false;
+    for (Entry& e : g_entries) {
+        if (e.cb != cb || e.copied) continue;
+        if (!any) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                                 nullptr);
+            any = true;
+        }
+        const VkBufferCopy r{e.at, VkDeviceSize{e.slot} * 8, g_slots[e.slot].most ? 4u : 8u};
+        vkCmdCopyBuffer(cb->cmd, e.from, g_buf.buffer, 1, &r);
+        e.copied = true;
+    }
+    if (!any) return;
+    // To whatever comes next, and to the host.
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, nullptr, 0, nullptr);
+}
+// The command buffer has its number.
+void committed(const MlrMTLCommandBuffer* cb) {
+    if (g_frame.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_mtx);
+    for (Entry& e : g_entries) {
+        if (e.cb != cb) continue;
+        e.cb = nullptr;  // another command buffer may get this address
+        g_seq = std::max(g_seq, cb->submit_seq);
+    }
+}
+// With the statistics: the frame looked at, if it is done.
+void log() {
+    const uint64_t frame = g_frame.load(std::memory_order_acquire);
+    if (frame == 0 || g_present_count.load(std::memory_order_relaxed) < frame + 16) return;
+    std::lock_guard lock(g_mtx);
+    if (g_seq > g_completed_seq.load(std::memory_order_acquire)) return;
+    uint64_t n[2] = {}, empty[2] = {}, draws[2] = {}, most[2] = {}, by_size[4] = {};
+    struct { uint64_t n, empty, small, vertices; } one[3] = {};  // single draws: G-buffer, depth only, others
+    for (const Entry& e : g_entries) {
+        if (!e.copied || e.cb) continue;
+        const uint32_t* words = static_cast<const uint32_t*>(g_buf.mapped) + size_t{e.slot} * 2;
+        if (g_slots[e.slot].most == 0) {
+            auto& o = one[g_slots[e.slot].colors >= 3 ? 0 : g_slots[e.slot].colors == 0 ? 1 : 2];
+            const uint64_t vertices = uint64_t{words[0]} * words[1];
+            ++o.n;
+            o.empty += vertices == 0;
+            o.small += vertices != 0 && vertices <= 384;
+            o.vertices += vertices;
+            continue;
+        }
+        const uint32_t have = std::min(words[0], g_slots[e.slot].most);
+        const int k = g_slots[e.slot].colors >= 3 ? 0 : 1;
+        ++n[k];
+        empty[k] += have == 0;
+        draws[k] += have;
+        most[k] += g_slots[e.slot].most;
+        ++by_size[have == 0 ? 0 : have == 1 ? 1 : have <= 8 ? 2 : 3];
+    }
+    if (n[0] + n[1] != 0) {
+        MLR_LOGI(kTag, "Batches the GPU counts, frame %llu: %llu, of them empty %llu, one draw %llu, up to 8 %llu, more %llu | passes "
+                 "with three attachments and more: %llu, empty %llu, %llu draws of %llu possible | others: %llu, empty %llu, %llu draws "
+                 "of %llu", static_cast<unsigned long long>(frame), static_cast<unsigned long long>(n[0] + n[1]),
+                 static_cast<unsigned long long>(by_size[0]), static_cast<unsigned long long>(by_size[1]),
+                 static_cast<unsigned long long>(by_size[2]), static_cast<unsigned long long>(by_size[3]),
+                 static_cast<unsigned long long>(n[0]), static_cast<unsigned long long>(empty[0]),
+                 static_cast<unsigned long long>(draws[0]), static_cast<unsigned long long>(most[0]),
+                 static_cast<unsigned long long>(n[1]), static_cast<unsigned long long>(empty[1]),
+                 static_cast<unsigned long long>(draws[1]), static_cast<unsigned long long>(most[1]));
+    }
+    if (one[0].n + one[1].n + one[2].n != 0) {
+        char part[3][96];
+        for (int k = 0; k < 3; ++k) {
+            std::snprintf(part[k], sizeof(part[k]), "%llu, empty %llu, up to 128 triangles %llu, %lluk vertices",
+                          static_cast<unsigned long long>(one[k].n), static_cast<unsigned long long>(one[k].empty),
+                          static_cast<unsigned long long>(one[k].small), static_cast<unsigned long long>(one[k].vertices / 1000));
+        }
+        MLR_LOGI(kTag, "Single draws of the GPU's size, frame %llu | passes with three attachments and more: %s | depth only: %s | "
+                 "others: %s", static_cast<unsigned long long>(frame), part[0], part[1], part[2]);
+    }
+    g_entries.clear();
+    g_slots.clear();
+    g_frame.store(0, std::memory_order_release);
+}
+}  // namespace batch_counts
+
 // What a pass leaves in its attachments' resolve textures. Where the store action is known when the pass begins, the
 // Vulkan pass resolves its colours itself (MsaaResolve::inside): a GPU that draws in tiles then never writes the samples
 // out. Otherwise (Unity names the action at the end) it is done right after the pass. With one sample a pixel
@@ -751,7 +896,7 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     set_layout(di, dst_home);
     }
     fsr_note_copy_write(dst);
-    tex_level0_written(dst, 0, 0);
+    tex_level0_written(dst, 0, 0, "a resolve");
     const uint64_t n = g_copies.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 4 || (n & (n - 1)) == 0) {
         MLR_LOGI(kTag, "MSAA resolve #%llu: attachment %u (8 = depth) id=0x%llx %s %ux%u (%llu samples asked, %u made) level %u -> "
@@ -963,7 +1108,14 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         } else {
             fsr_note_image_write(tex);
         }
-        tex_level0_written(tex, a->level, a->slice);
+        // The CPU copy of a texture the game reads with getBytes: is filled at the end of the pass, or is old from here on.
+        const uint64_t texels = static_cast<uint64_t>(tex->vk_img.width) * tex->vk_img.height;
+        if (cpu_copy::pass_fills(tex_cpu_shadow_wanted(tex) != nullptr, tex->parent != nullptr, parallel, a->level, a->slice,
+                                 texels * tex->cpu_shadow_bpp)) {
+            enc->cpu_fill[enc->cpu_fill_n++] = tex;
+        } else {
+            tex_level0_written(tex, a->level, a->slice, "a pass");
+        }
     }
     MlrMTLRenderPassColorAttachment* da =
         (rpd->depth_attachment && rpd->depth_attachment->texture) ? rpd->depth_attachment : nullptr;

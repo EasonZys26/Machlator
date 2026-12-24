@@ -832,6 +832,7 @@ void enc_draw_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuf
     draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0, ibuf->vk_buf.device_address + ioff);
     ++enc->prof_draws;
     ++enc->prof_indirect;
+    if (g_perf_diag && batch_counts::wanted()) batch_counts::note(enc->cmd_buf, ibuf->vk_buf.buffer, ioff, 0, enc->active_sig.color_count());
     gbuf_log::note_draw(enc, 3, ibuf, ioff, 0, 0, 0, 0, 0);
 }
 
@@ -892,6 +893,7 @@ void enc_draw_indexed_indirect(MlrMTLRenderCommandEncoder* enc, uint64_t prim, u
                            vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u, indbuf->vk_buf.device_address + indoff);
     ++enc->prof_draws;
     ++enc->prof_indirect;
+    if (g_perf_diag && batch_counts::wanted()) batch_counts::note(enc->cmd_buf, indbuf->vk_buf.buffer, indoff, 0, enc->active_sig.color_count());
     gbuf_log::note_draw(enc, 4, ibuf, ioff, indoff, 0, 0, 0, 0);
 }
 
@@ -1236,11 +1238,14 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
         auto end_pass = [&]() {
             vis_end_active_locked(enc);  // inside the pass that began it
             pass_join::end_or_leave_open_locked(enc);
-            const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->vis_buf;
+            const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->cpu_fill_n != 0 || enc->vis_buf;
             shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d, enc->shadow3d_n);
             enc->shadow3d_n = 0;
             for (uint32_t i = 0; i < enc->resolve_n; ++i) msaa_resolve::store(enc->cmd_buf, enc->resolves[i]);
             enc->resolve_n = 0;
+            for (uint32_t i = 0; i < enc->cpu_fill_n; ++i) tex_cpu_copy_fill_locked(enc->cmd_buf, enc->cpu_fill[i]);
+            enc->cpu_fill_n = 0;
+            if (g_perf_diag) batch_counts::copy_locked(enc->cmd_buf);
             if (!enc->cmd_buf->cmd.left_open) sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
             resolve_visibility_results_locked(enc);
             enc->cmd_buf->enc_since_rp = 0;
@@ -1345,7 +1350,8 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     }
 }
 
-// MACHLATOR_SERIAL_COMPUTE=1: every compute encoder is a serial one, as up to 0.5.3 (to compare).
+// MACHLATOR_SERIAL_COMPUTE=1: every compute encoder is a serial one, as up to 0.5.3, and ends with a barrier of its own, as up
+// to 0.6.5 (to compare).
 bool concurrent_compute() {
     static const bool s_on = [] {
         const char* v = std::getenv("MACHLATOR_SERIAL_COMPUTE");
@@ -1468,6 +1474,9 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
 
 bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline pipe, const PushConstantsData& pc,
                                    bool indirect) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    // Behind another compute encoder: on as if that one had not ended (metal_runtime_compute_run.hpp).
+    const bool went_on = std::exchange(enc->cmd_buf->cmd.owes, false);
+    if (went_on) enc->cmd_buf->compute_finish_pending = true;
     // A blit encoder that was never ended may have left an uploaded image in TRANSFER_DST: the dispatch may sample it.
     upload_run_close_locked(enc->cmd_buf);
     VkCommandBuffer cmd = enc->cmd_buf->cmd;
@@ -1507,7 +1516,13 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     // them out.
     MlrMTLCommandBuffer* const cb = enc->cmd_buf;
     sync_test::full_barrier(cmd, sync_test::kDispatch);
-    if (enc->concurrent && !enc->barrier_due && cb->compute_finish_pending && (!indirect || enc->indirect_ready)) {
+    const compute_run::Before before = compute_run::before({.after_dispatches = cb->compute_finish_pending,
+                                                            .went_on = went_on,
+                                                            .concurrent = enc->concurrent,
+                                                            .barrier_due = enc->barrier_due,
+                                                            .indirect = indirect,
+                                                            .indirect_ready = enc->indirect_ready});
+    if (before == compute_run::Before::kNothing) {
         hot_add(kHotCcBarriersSkipped);
         return true;
     }
@@ -1516,7 +1531,7 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    if (!enc->cmd_buf->compute_finish_pending) {
+    if (before == compute_run::Before::kAll) {
         // Vertex-shader storage writes of an earlier render pass as well (R7, docs/runtime-audit.md).
         src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
@@ -1547,7 +1562,7 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
         mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     }
     vkCmdPipelineBarrier(cmd, src_stages, dst_stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    count_barrier(enc->cmd_buf->compute_finish_pending ? kBarDispatchCc : kBarDispatchFull);
+    count_barrier(before == compute_run::Before::kAll ? kBarDispatchFull : kBarDispatchCc);
     return true;
 }
 
@@ -1582,8 +1597,9 @@ void cb_host_barrier_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cm
 // Game dispatches do not end with cenc_finish_dispatch: its broad destination (indirect arguments, the host, copies)
 // costs a UCHE clean on Turnip after every dispatch, while a serial compute encoder's next dispatch only needs
 // compute -> compute ordering (cenc_dispatch_prologue_locked). A dispatch marks the command buffer instead, and the full
-// barrier is recorded once before the next non-compute command: at the compute encoder's endEncoding, and (in case
-// an encoder was never ended) when a render / blit encoder starts and at commit. Blit-encoder buffer copies are
+// barrier is recorded once before the next non-compute command: the compute encoder's endEncoding owes it (CmdHandle::owes,
+// metal_runtime_compute_run.hpp), and (in case an encoder was never ended) a render / blit encoder's start and the commit
+// record it. Blit-encoder buffer copies are
 // deferred the same way (xfer_pending, xfer_begin_locked); when both are pending one barrier covers them.
 // Caller holds g_vk_cmd_mtx (or the target's RecGuard).
 //
@@ -1657,6 +1673,7 @@ void upload_run_close_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_c
 }
 
 void flush_compute_writes_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    if (cb && std::exchange(cb->cmd.owes, false)) cb->compute_finish_pending = true;
     upload_run_close_locked(cb);
     if (!cb || (!cb->compute_finish_pending && !cb->xfer_pending)) return;
     const bool compute = cb->compute_finish_pending, xfer = cb->xfer_pending;
@@ -1959,10 +1976,7 @@ void rbt_dispatch(const MlrMTLComputeCommandEncoder* enc, uint64_t gx, uint64_t 
     // The kernels of the first traced frame go to the shader dump folder (.spv + .air.bc, once each): Death Stranding's
     // pyramid kernels (cs:95f58d39b2f7 level 0, cs:7b1641cd6610 levels 1-6, 0.4.31 log 221815) run and leave zeros.
     if (enc && enc->active_pso && enc->active_pso->fn && rb_trace::first_window()) {
-        {
-            std::lock_guard lock(g_dump_mtx);
-            dump_function_locked(enc->active_pso->fn, "readback trace: dispatched in the traced frame");
-        }
+        dump_function_later(enc->active_pso->fn, "readback trace: dispatched in the traced frame");
         // The kernel's argument table now (encode time), again at commit and at completion (rb_trace::resolve_args).
         const uint64_t ab = enc->cs_args.buffers[16];
         rb_trace::add("  args at encode: " + rb_trace::describe_args(ab));
@@ -2186,8 +2200,16 @@ void cenc_end_encoding(MlrMTLComputeCommandEncoder* enc, objc::SEL) {
     const bg3fx::ComputeEnd bg3_end{enc};
     ui_audit::on_compute_end(enc);  // interface audit (returns at once outside its frames)
     if (enc->probe_ndisp == 0) {  // only this command buffer: recording mode
-        RecGuard rg(enc->cmd_buf);
-        flush_compute_writes_locked(enc->cmd_buf);
+        MlrMTLCommandBuffer* const cb = enc->cmd_buf;
+        RecGuard rg(cb);
+        if (cb->cmd.owes) return;  // no dispatch in it, and nothing recorded since the encoder before
+        if (concurrent_compute() && cb->compute_finish_pending && !cb->xfer_pending && cb->cmd != VK_NULL_HANDLE) {
+            // Nothing is open beside it: a dispatch closes the runs of copies, and a copy ends the run of dispatches.
+            cb->compute_finish_pending = false;
+            cb->cmd.owes = true;
+            return;
+        }
+        flush_compute_writes_locked(cb);
         return;
     }
     ExclusiveRec lock(g_vk_cmd_mtx, kExProbeCompute);  // frame probe snapshot: shared probe state

@@ -424,6 +424,9 @@ bool draw_batch(MlrMTLRenderCommandEncoder* enc, Icb* icb, uint64_t range) {
     if (counted) {
         vkCmdDrawIndexedIndirectCount(enc->rec->cmd, list.buf, at, counter.buf, head.counter - counter.base, head.max_draws,
                                       kBatchArgsStride);
+        if (batch_counts::wanted()) {
+            batch_counts::note(enc->cmd_buf, counter.buf, head.counter - counter.base, head.max_draws, enc->active_sig.color_count());
+        }
     } else {
         vkCmdDrawIndexedIndirect(enc->rec->cmd, list.buf, at, head.max_draws, kBatchArgsStride);
     }

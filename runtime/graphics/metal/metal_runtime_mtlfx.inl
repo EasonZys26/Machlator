@@ -2429,6 +2429,14 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     if (!s->output || s->output->vk_img.image == VK_NULL_HANDLE) return fail("no output texture");
     fg_snap::from_scaler(s, cb);  // the game's frame generation: this frame's depth / motion (before the RecGuard)
     if (!ensure_pipeline()) return fail("pipeline unavailable");
+    if (g_perf_diag) {  // the flash probe's copy of the game's own picture
+        RecGuard rg(cb);
+        upload_run_close_locked(cb);
+        interp_to_home(cb->cmd, s->color);
+        flash_probe::note_input(cb->cmd, s->color->vk_img.image, tex_home_layout(s->color), s->color->vk_img.format,
+                                static_cast<uint32_t>(s->content_w ? s->content_w : s->color->width),
+                                static_cast<uint32_t>(s->content_h ? s->content_h : s->color->height), s->reset);
+    }
     const uint32_t out_w = static_cast<uint32_t>(s->output->width);
     const uint32_t out_h = static_cast<uint32_t>(s->output->height);
 

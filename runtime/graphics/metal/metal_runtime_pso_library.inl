@@ -860,6 +860,7 @@ VkPipeline compile_tess_pipeline(MlrMTLFunction* tes_fn, MlrMTLFunction* fs_fn, 
         add(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcs);
         add(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tes);
         if (fs != VK_NULL_HANDLE) add(VK_SHADER_STAGE_FRAGMENT_BIT, fs);
+        else if (VkPipelineShaderStageCreateInfo none; sig.color_count() == 0 && empty_fragment_stage(none)) stages.push_back(none);
         GfxFixedState fx(true, sig, blend, vin, depth_clamp && g_vk->depth_clamp_enabled());
         fx.ia.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
         // Metal's tessellator: (0,0) of the domain at the lower left, as in OpenGL (unverified on a device; MoltenVK
@@ -1097,6 +1098,9 @@ VkPipeline compile_graphics_pipeline_for_rp(
                 s.pName = "main";
                 stages.push_back(s);
             }
+        }
+        if (VkPipelineShaderStageCreateInfo none; depth_only_pipeline && stages.size() == 1 && empty_fragment_stage(none)) {
+            stages.push_back(none);
         }
         if (stages.size() == 1 && stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT && rasterization_enabled &&
             !depth_only_pipeline) {

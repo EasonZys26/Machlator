@@ -28,7 +28,8 @@ struct Encoder {
     std::string name;
     std::vector<std::string> chunks{""};
     std::vector<EventUse> uses;
-    Encoder(EventOrder& o, std::string n) : order(o), name(std::move(n)) {}
+    bool always_cut = true;  // false: only behind a signal (EventOrder::cut_needed)
+    Encoder(EventOrder& o, std::string n, bool cut = true) : order(o), name(std::move(n)), always_cut(cut) {}
     Encoder& work(char c) {
         chunks.back() += c;
         return *this;
@@ -39,7 +40,8 @@ struct Encoder {
     }
     Encoder& wait(EventValue& e, uint64_t v) {
         if (!EventOrder::wait_needed(uses, &e, v)) return *this;
-        if (!chunks.back().empty()) chunks.push_back("");
+        const bool cut = always_cut || EventOrder::cut_needed(uses, static_cast<uint32_t>(chunks.size() - 1));
+        if (!chunks.back().empty() && cut) chunks.push_back("");
         uses.push_back({&e, v, static_cast<uint32_t>(chunks.size() - 1), true});
         return *this;
     }
@@ -48,16 +50,36 @@ struct Encoder {
 struct Gpu {
     std::string ran;  // the work in the order it got into the queue
     std::vector<std::string> steps;
+    bool join = false;  // first parts go with the submission of what comes right behind them (mtl_events::pump)
+    std::string taken;  // ... those that stand there
+    size_t submits = 0;
+    void submit(const std::string& more = "") {
+        ran += taken + more;
+        taken.clear();
+        ++submits;
+    }
     void pump(EventOrder& o, int64_t now = 0) {
+        bool any = false;
         for (;;) {
             const EventOrder::Step s = o.next();
-            if (!s.b) return;
+            if (!s.b && !any) return;
+            if (any && (!s.b || (s.last && s.b->presents))) {
+                submit();
+                any = false;
+                o.settle();
+                if (!s.b) continue;
+            }
             auto* e = static_cast<Encoder*>(s.b->cb);
             std::string part;
             for (uint32_t c = s.from; c < s.to; ++c) part += e->chunks[c];
-            ran += part;
             steps.push_back(e->name + ":" + part + (s.last ? "." : ""));
-            o.done(s, now);
+            any = join && !s.last;
+            if (any) {
+                taken += part;
+            } else {
+                submit(part);
+            }
+            o.done(s, now, nullptr, !any);
         }
     }
     void commit(EventOrder& o, Encoder& e, const void* queue, int64_t now = 0, bool after_all = false, bool presents = false) {
@@ -134,6 +156,68 @@ int main() {
         g.commit(o, async, C);
         CHECK(g.ran == "BDSALP");
         CHECK(o.empty());
+    }
+    {  // The same frame with the first parts joined: the order stays, B goes with D, S with A, and the present alone.
+        EventOrder o;
+        EventValue ev_bones, ev_depth, ev_ao;
+        Gpu g;
+        g.join = true;
+        Encoder depth(o, "depth"), light(o, "light"), show(o, "show"), async(o, "async");
+        depth.wait(ev_bones, 1).work('D').signal(ev_depth, 1);
+        light.work('S').wait(ev_ao, 1).work('L');
+        show.work('P');
+        async.work('B').signal(ev_bones, 1).wait(ev_depth, 1).work('A').signal(ev_ao, 1);
+        g.commit(o, depth, G);
+        g.commit(o, light, G);
+        g.commit(o, show, G, 0, false, true);
+        g.commit(o, async, C);
+        CHECK(g.ran == "BDSALP" && g.submits == 4 && o.empty() && ev_bones.submitted == 1 && ev_depth.submitted == 1);
+    }
+    {  // The same frame, cut only behind signals: S waits together with L, nothing depends on it.
+        EventOrder o;
+        EventValue ev_bones, ev_depth, ev_ao;
+        Gpu g;
+        g.join = true;
+        Encoder depth(o, "depth", false), light(o, "light", false), show(o, "show", false), async(o, "async", false);
+        depth.wait(ev_bones, 1).work('D').signal(ev_depth, 1);
+        light.work('S').wait(ev_ao, 1).work('L');
+        show.work('P');
+        async.work('B').signal(ev_bones, 1).wait(ev_depth, 1).work('A').signal(ev_ao, 1);
+        CHECK(light.chunks.size() == 1 && async.chunks.size() == 2);
+        g.commit(o, depth, G);
+        g.commit(o, light, G);
+        CHECK(g.ran.empty());
+        g.commit(o, show, G, 0, false, true);
+        g.commit(o, async, C);
+        CHECK(g.ran == "BDASLP" && o.empty());
+    }
+    {  // What is taken counts for the order's own next steps, and for nobody else before it is in the queue.
+        EventOrder o;
+        EventValue e, never;
+        Gpu g;
+        Encoder a(o, "a"), b(o, "b"), c(o, "c");
+        a.work('1').signal(e, 1).wait(never, 1).work('2');
+        b.wait(e, 1).work('3');
+        const auto put = [&o](Encoder& x, const void* q) {
+            EventOrder::Buffer buf;
+            buf.cb = &x;
+            buf.queue = q;
+            buf.chunks = static_cast<uint32_t>(x.chunks.size());
+            buf.uses = x.uses;
+            o.add(std::move(buf));
+        };
+        put(a, G);
+        put(b, C);
+        const EventOrder::Step s = o.next();
+        CHECK(s.b && s.b->cb == &a && s.from == 0 && s.to == 1 && !s.last);
+        o.done(s, 0, nullptr, false);
+        CHECK(e.submitted == 0 && EventOrder::wait_needed({}, &e, 1));
+        const EventOrder::Step t = o.next();
+        CHECK(t.b && t.b->cb == &b && t.last);
+        o.settle();
+        CHECK(e.submitted == 1 && !EventOrder::wait_needed({}, &e, 1));
+        o.done(t, 0);
+        CHECK(!o.next().b && o.size() == 1);
     }
     {  // A buffer without events stays behind a held one of its queue; the other queue goes on.
         EventOrder o;
@@ -257,9 +341,11 @@ int main() {
     {  // Many frames of three queues that commit in any order: every wait is met by work submitted before it, every queue
        // keeps its order, nothing is left. The game's own order (`true_order`) has no circle by construction.
         std::mt19937 rng(20261223);
-        for (int round = 0; round < 400; ++round) {
+        size_t submits[2] = {}, parts[2] = {};
+        for (int round = 0; round < 800; ++round) {
             EventOrder o;
             Gpu g;
+            g.join = round % 2 != 0;
             constexpr int kQ = 3, kPieces = 24;
             const int queues[kQ] = {};
             std::vector<std::unique_ptr<EventValue>> events;
@@ -271,23 +357,31 @@ int main() {
                 EventValue* e;
             };
             std::vector<Piece> pieces;
-            for (int q = 0; q < kQ; ++q) buf[q].push_back(std::make_unique<Encoder>(o, "q"));
+            const bool cut = round % 4 < 2;  // else only behind signals
+            for (int q = 0; q < kQ; ++q) buf[q].push_back(std::make_unique<Encoder>(o, "q", cut));
             // In the order things must happen: each piece may wait for pieces of other queues made before it.
             for (int i = 0; i < kPieces; ++i) {
                 const int q = static_cast<int>(rng() % kQ);
-                if (rng() % 4 == 0) buf[q].push_back(std::make_unique<Encoder>(o, "q"));
+                if (rng() % 4 == 0) buf[q].push_back(std::make_unique<Encoder>(o, "q", cut));
                 Encoder& e = *buf[q].back();
                 const char c = static_cast<char>('A' + i);
                 for (const Piece& p : pieces) {
-                    if (p.q != q && rng() % 5 == 0) {
+                    if (p.e && p.q != q && rng() % 5 == 0) {
                         e.wait(*p.e, 1);
                         need.push_back({p.c, c});
                     }
                 }
                 e.work(c);
+                if (rng() % 3 == 0) {  // nobody is told of it
+                    pieces.push_back({q, c, nullptr});
+                    continue;
+                }
                 events.push_back(std::make_unique<EventValue>());
                 e.signal(*events.back(), 1);
                 pieces.push_back({q, c, events.back().get()});
+            }
+            for (const auto& of_queue : buf) {
+                for (const auto& e : of_queue) parts[round % 4 >= 2] += e->chunks.size();
             }
             std::vector<size_t> at(kQ, 0);
             for (;;) {
@@ -299,7 +393,9 @@ int main() {
                 const int q = open[rng() % open.size()];
                 g.commit(o, *buf[q][at[q]++], &queues[q]);
             }
-            CHECK(o.empty() && g.ran.size() == kPieces);
+            CHECK(o.empty() && g.ran.size() == kPieces && g.taken.empty());
+            for (const auto& e : events) CHECK(e->submitted == 1);
+            submits[g.join] += g.submits;
             for (const auto& [a, b] : need) CHECK(before(g.ran, a, b));
             for (size_t i = 0; i < pieces.size(); ++i) {
                 for (size_t k = i + 1; k < pieces.size(); ++k) {
@@ -307,6 +403,7 @@ int main() {
                 }
             }
         }
+        CHECK(submits[1] < submits[0] && parts[1] < parts[0]);
     }
     std::printf(g_failed ? "%d FAILED\n" : "event_order: ok\n", g_failed);
     return g_failed ? 1 : 0;

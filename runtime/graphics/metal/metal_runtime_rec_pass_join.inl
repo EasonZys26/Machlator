@@ -44,7 +44,8 @@ bool stores(const VkAttachmentDescription& ad) {
 // Passes nothing but draws goes into or behind: no queries, copies, secondary command buffers, diagnostics.
 bool plain(const MlrMTLRenderCommandEncoder* enc) {
     return !enc->overlap_blind && !enc->probe_pass && !enc->split && !enc->vis_buf && !enc->is_swapchain_pass &&
-           !enc->active_sig.fetch && enc->shadow3d_n == 0 && enc->resolve_n == 0 && !trail::g_on && !bc_wanted(enc->cmd_buf);
+           !enc->active_sig.fetch && enc->shadow3d_n == 0 && enc->resolve_n == 0 && enc->cpu_fill_n == 0 && !trail::g_on &&
+           !bc_wanted(enc->cmd_buf);
 }
 
 // vkCmdEndRenderPass, or not yet. The caller holds the recording lock, as for every use of the handle.

@@ -217,6 +217,8 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     };
     MsaaResolve resolves[kMaxColorAttachments + 1]{};
     uint32_t resolve_n = 0;
+    MlrMTLTexture* cpu_fill[kMaxColorAttachments]{};  // colour targets whose CPU copy the end of the pass fills (cpu_copy::)
+    uint32_t cpu_fill_n = 0;
     MlrMTLTexture* probe_tex[kMaxColorAttachments + 1]{};
     uint32_t probe_mip[kMaxColorAttachments + 1]{};
     uint32_t probe_layer[kMaxColorAttachments + 1]{};

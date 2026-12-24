@@ -770,12 +770,16 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         const uint64_t ce = g_stat_hr_contents_early.load(std::memory_order_relaxed);
         const uint64_t mx = g_stat_hr_wait_max_ns.exchange(0, std::memory_order_relaxed);
         const uint64_t dl = l - s_l;
-        if (r != s_r || c != s_c) {
-            MLR_LOGI(kTag, "CPU read-backs %.1fs: getBytes from CPU copies %llu (%.1f/frame), %llu found the GPU copy "
+        static uint64_t s_gpu = 0;
+        const uint64_t gpu = g_stat_get_bytes_gpu.load(std::memory_order_relaxed);
+        if (r != s_r || c != s_c || gpu != s_gpu) {
+            MLR_LOGI(kTag, "CPU read-backs %.1fs: getBytes from the GPU, the game waiting for all it had committed: %llu "
+                     "(%.1f/frame) | getBytes from CPU copies %llu (%.1f/frame), %llu found the GPU copy "
                      "unfinished and waited %.2f ms/frame (avg %.1f ms, max %.1f ms; copy committed %.1f frames before), "
                      "%llu timed out, %llu found a copy not committed yet | contents of readback buffers %llu, %llu "
                      "found the last committed copy unfinished and waited %.2f ms/frame, %llu with a newer copy not "
-                     "committed yet", secs, static_cast<unsigned long long>(r - s_r),
+                     "committed yet", secs, static_cast<unsigned long long>(gpu - s_gpu), static_cast<double>(gpu - s_gpu) / f,
+                     static_cast<unsigned long long>(r - s_r),
                      static_cast<double>(r - s_r) / f, static_cast<unsigned long long>(dl),
                      static_cast<double>(w - s_w) / 1e6 / f, dl ? static_cast<double>(w - s_w) / 1e6 / dl : 0.0,
                      static_cast<double>(mx) / 1e6, dl ? static_cast<double>(fb - s_fb) / dl : 0.0,
@@ -783,6 +787,7 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
                      static_cast<unsigned long long>(c - s_c), static_cast<unsigned long long>(ce - s_ce),
                      static_cast<double>(cw - s_cw) / 1e6 / f, static_cast<unsigned long long>(cu - s_cu));
         }
+        s_gpu = gpu;
         s_r = r, s_l = l, s_w = w, s_fb = fb, s_to = to, s_u = u, s_c = c, s_ce = ce, s_cw = cw, s_cu = cu;
     }
 
@@ -1121,6 +1126,9 @@ void memory_watch_main() {
     }
 }
 
+namespace batch_counts {
+void log();  // metal_runtime_rec_render_encoder.inl
+}
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
 // present_after_commit).
 void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
@@ -1285,6 +1293,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         s_prev_slow = st.slow_lookups;
     }
     log_gpu_timing_window(secs, df);
+    batch_counts::log();
     // Memory / object churn since the last line (live = created - freed over the whole run).
     {
         size_t pending = 0, free_ids = 0, images_live = 0, tbuf_live = 0;
