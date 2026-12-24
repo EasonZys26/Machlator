@@ -29,6 +29,9 @@ struct DriverHeapStats {
 bool custom_driver_heap_stats(DriverHeapStats* out);
 // Gives the memory of its free pages back to the system; the bytes, 0 without that heap.
 uint64_t custom_driver_heap_trim();
+// The same, but only when no free page was taken again since the call before (the compiles are over): called every ten
+// seconds or so with the memory line.
+uint64_t custom_driver_heap_settle();
 
 // GPU faults the kernel got over and the custom driver was not told of (kgsl_state.hpp): the game goes on, what the GPU
 // had left to do in the submission that faulted is missing. Any thread, one call and one atomic load.

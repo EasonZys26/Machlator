@@ -210,6 +210,30 @@ int main() {
     for (auto* p : many) heap_free(p);
     for (Block& b : some) heap_free(b.p);
     CHECK(g_pool_kept[0] <= kKeepBytes && g_pool_kept[1] <= kKeepBytes);
+
+    // The compiles are over: settle() gives back what the free pages hold, but not while pages are still taken.
+    {
+        CHECK(g_pool_kept[0] > 0);            // the run above left free pages with their memory
+        CHECK(settle() == 0);                 // pages were taken since the last look: the compiles may go on
+        CHECK(g_pool_kept[0] > 0);
+        const size_t held = g_pool_kept[0] + g_pool_kept[1];
+        static void* busy[4000];
+        for (auto*& p : busy) memset(p = heap_malloc(1000), 2, 1000);  // takes pages from the pool
+        CHECK(settle() == 0);                 // still in use
+        for (auto* p : busy) heap_free(p);    // pages come back, none is taken
+        const size_t now = g_pool_kept[0] + g_pool_kept[1];
+        errno = 55;
+        CHECK(settle() == now && now > 0);    // nothing taken between two looks: given back
+        CHECK(errno == 55);
+        CHECK(g_pool_kept[0] == 0 && g_pool_kept[1] == 0 && pages_there() == 0);
+        CHECK(settle() == 0);                 // nothing left to give
+        for (auto*& p : busy) memset(p = heap_malloc(1000), 3, 1000);  // and the pages serve again
+        for (auto* p : busy) {
+            CHECK(static_cast<unsigned char*>(p)[999] == 3);
+            heap_free(p);
+        }
+        printf("settle: %zu KiB held after the run, %zu KiB given back once no page was taken\n", held >> 10, now >> 10);
+    }
     printf(g_bad ? "%d FAILED\n" : "driver heap: all checks passed\n", g_bad);
     return g_bad ? 1 : 0;
 }

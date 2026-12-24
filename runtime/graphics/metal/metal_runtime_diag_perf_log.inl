@@ -1074,11 +1074,16 @@ void log_gpu_memory(long mem_avail) {
              static_cast<unsigned long long>(ms.device_total() >> 20), mem_avail / 1024);
 #if defined(__ANDROID__)
     if (vk::DriverHeapStats dh{}; vk::custom_driver_heap_stats(&dh)) {
+        // Free pages that nobody took again since the line before (the compiles are over) give their memory back.
+        static std::atomic<uint64_t> s_given{0};
+        s_given.fetch_add(vk::custom_driver_heap_settle(), std::memory_order_relaxed);
         MLR_LOGI(kTag, "Driver heap (MACHLATOR_DRIVER_HEAP=0 turns it off): %llu MiB in use, %llu MiB at most, %llu MiB of "
-                 "addresses, %llu threads", static_cast<unsigned long long>(dh.live_bytes >> 20),
+                 "addresses, %llu threads; %llu MiB of free pages given back when no compile ran (run)",
+                 static_cast<unsigned long long>(dh.live_bytes >> 20),
                  static_cast<unsigned long long>(dh.peak_bytes >> 20),
                  static_cast<unsigned long long>(dh.reach_bytes >> 20),
-                 static_cast<unsigned long long>(dh.thread_heaps));
+                 static_cast<unsigned long long>(dh.thread_heaps),
+                 static_cast<unsigned long long>(s_given.load(std::memory_order_relaxed) >> 20));
     }
 #endif
     if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
