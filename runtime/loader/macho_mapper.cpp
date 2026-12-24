@@ -2,6 +2,7 @@
 #include "macho_unwind.hpp"
 
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,6 +11,13 @@
 #include <cstring>
 #include <string_view>
 #include <unordered_set>
+
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 
 #include "../core/controller_use.hpp"
 #include "../core/boot_phase.hpp"
@@ -855,6 +863,9 @@ std::unique_ptr<LoadedImage> map_macho_image(
         out_error = "mmap reserve failed";
         return nullptr;
     }
+    // A name for the log's "Other anonymous memory by name": the copy of a program is its largest part (255 MiB for
+    // Resident Evil Village) and had none. A kernel without such names answers EINVAL, which changes nothing.
+    ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reserved, span, "mlr_image");
 
     auto img = std::make_unique<LoadedImage>();
     img->id = image_id;

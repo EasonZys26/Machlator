@@ -23,6 +23,7 @@
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "memory_names.hpp"
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -819,6 +820,10 @@ extern "C" void darwin_log_memory_owners() {
     unsigned long long rss[kOwners] = {}, swap[kOwners] = {}, lazy[kOwners] = {}, huge = 0;
     size_t maps[kOwners] = {}, all_maps = 0;
     Owner cur = kOtherAnon;
+    // "Other anonymous" by the kernel's name for each mapping (memory_names.hpp): static, this thread alone reports.
+    static memory_names::Table names;
+    names = {};
+    memory_names::Entry* named = nullptr;
     char line[768];
     while (std::fgets(line, sizeof(line), f)) {
         unsigned long a = 0, b = 0;
@@ -826,6 +831,7 @@ extern "C" void darwin_log_memory_owners() {
         int name_at = 0;
         if (std::sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &a, &b, perms, &name_at) == 3 && name_at > 0) {
             const char* name = line + name_at;
+            named = nullptr;
             if (std::strstr(name, kGuestVmaName)) cur = kGuest;
             else if (std::strstr(name, "[anon:scudo") || std::strstr(name, "[anon:libc_malloc") || std::strstr(name, "[heap]") || std::strstr(name, "mlr_zone")) cur = kHeap;
             else if (std::strstr(name, "kgsl")) cur = kGpu;
@@ -833,13 +839,20 @@ extern "C" void darwin_log_memory_owners() {
             else if (name[0] == '/') cur = (std::strncmp(name, "/storage/", 9) == 0 || std::strncmp(name, "/sdcard/", 8) == 0 ||
                                            std::strstr(name, ".app/")) ? kGameFiles : kOtherFiles;
             else cur = kOtherAnon;
+            if (cur == kOtherAnon && !named) named = memory_names::row(names, name);
+            if (named) ++named->mappings;
             ++maps[cur];
             ++all_maps;
             continue;
         }
         unsigned long long kb = 0;
-        if (std::sscanf(line, "Rss: %llu kB", &kb) == 1) rss[cur] += kb;
-        else if (std::sscanf(line, "Swap: %llu kB", &kb) == 1) swap[cur] += kb;
+        if (std::sscanf(line, "Rss: %llu kB", &kb) == 1) {
+            rss[cur] += kb;
+            if (named) named->rss_kb += kb;
+        } else if (std::sscanf(line, "Swap: %llu kB", &kb) == 1) {
+            swap[cur] += kb;
+            if (named) named->swap_kb += kb;
+        }
         else if (std::sscanf(line, "LazyFree: %llu kB", &kb) == 1) lazy[cur] += kb;
         else if (cur == kGuest && std::sscanf(line, "AnonHugePages: %llu kB", &kb) == 1) huge += kb;
     }
@@ -868,6 +881,11 @@ extern "C" void darwin_log_memory_owners() {
              swap[kGpu] >> 10,
              rss[kGameFiles] >> 10, rss[kOtherAnon] >> 10, swap[kOtherAnon] >> 10, rss[kOtherFiles] >> 10,
              lazy[kGuest] >> 10, lazy_other >> 10, madv[0] ? madv : "none so far");
+    {
+        char rows[1100];
+        memory_names::describe(names, 14, rows, sizeof(rows));
+        MLR_LOGI(kTag, "Other anonymous memory by name, MiB in memory + swapped in N mappings: %s", rows[0] ? rows : "none");
+    }
     if (const machlator::darwin::ZoneBlocks z = machlator::darwin::zone_blocks_stats(); z.peak_blocks) {
         MLR_LOGI(kTag, "Large blocks of the game's malloc zones (MACHLATOR_ZONE_BLOCKS=0 turns this off): %llu with %llu MiB in one "
                  "mapping, at most %llu with %llu MiB, %llu had no room", static_cast<unsigned long long>(z.blocks),

@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 
 namespace machlator::gfx::vk::driver_heap {
 
@@ -354,6 +355,10 @@ inline bool start(const RealHeap& real) {
     }
     g_real = real;
     g_pages = static_cast<Page*>(t);
+    // Names for the log's "Other anonymous memory by name" (0x53564d41 = PR_SET_VMA, 0 = PR_SET_VMA_ANON_NAME; a kernel
+    // without such names answers EINVAL).
+    prctl(0x53564d41, 0, m, kArenaBytes + kUnit, "mlr_driver_heap");
+    prctl(0x53564d41, 0, t, kUnits * sizeof(Page), "mlr_driver_heap_pages");
     const uintptr_t at = (reinterpret_cast<uintptr_t>(m) + kUnit - 1) & ~uintptr_t{kUnit - 1};
     __atomic_store_n(&g_base, reinterpret_cast<char*>(at), __ATOMIC_RELEASE);
     return true;
