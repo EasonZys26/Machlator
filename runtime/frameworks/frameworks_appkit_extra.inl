@@ -68,18 +68,16 @@ bool read_image_header(const uint8_t* b, size_t n, ImageHeader* h) {
     *h = ImageHeader{};
     if (!b || n < 26) return false;
     if (std::memcmp(b, "\x89PNG\r\n\x1a\n", 8) == 0 && std::memcmp(b + 12, "IHDR", 4) == 0) {
-        h->width = be32(b + 16);
-        h->height = be32(b + 20);
-        h->bits_per_sample = b[24];
-        switch (b[25]) {  // colour type: 0 grey, 2 RGB, 3 palette (AppKit expands it to RGB), 4 grey + alpha, 6 RGBA
-            case 0: h->samples_per_pixel = 1; break;
-            case 4: h->samples_per_pixel = 2; break;
-            case 6: h->samples_per_pixel = 4; break;
-            default: h->samples_per_pixel = 3; break;
-        }
-        if (b[25] == 3) h->bits_per_sample = 8;
+        // Colour type, plus the alpha channel a tRNS chunk adds (palette / RGB / gray with transparency): the
+        // decoder (image_decode.hpp) produces exactly this layout at 8 bits per sample, palette expanded.
+        img::detail::PngHeader ph;
+        if (!img::detail::read_png_header(b, n, &ph)) return false;
+        h->width = ph.width;
+        h->height = ph.height;
+        h->samples_per_pixel = img::detail::png_samples(ph);
+        h->bits_per_sample = 8;
         h->format = "PNG";
-        return h->width && h->height;
+        return h->width && h->height && h->samples_per_pixel != 0;
     }
     if (b[0] == 0xFF && b[1] == 0xD8) {
         size_t i = 2;
@@ -247,10 +245,28 @@ void* bitmap_rep_init_encoded(BitmapRepObj* self, const uint8_t* p, size_t n, co
 uint8_t* bitmap_rep_pixels(BitmapRepObj* r) {
     if (!r) return nullptr;
     if (!r->data && r->encoded) {
+        // Decode the PNG / JPEG the rep was made from (image_decode.hpp: libpng16 / libjpeg on the host, AImageDecoder
+        // on Android). AppKit's -bitmapData is what games draw and build textures from: Factorio loads every sprite
+        // and its background image through it.
+        img::DecodedImage dec;
+        std::string why;
+        if (img::decode_image(r->encoded->data(), r->encoded->size(), &dec, &why) && dec.ok()) {
+            r->width = dec.width;
+            r->height = dec.height;
+            r->samples_per_pixel = dec.samples_per_pixel;
+            r->bits_per_pixel = dec.samples_per_pixel * 8;
+            r->bytes_per_row = static_cast<uint64_t>(dec.width) * dec.samples_per_pixel;
+            if (uint8_t* p = static_cast<uint8_t*>(std::malloc(dec.pixels.size()))) {
+                std::memcpy(p, dec.pixels.data(), dec.pixels.size());
+                r->data = p;
+                r->owns_data = true;
+                return r->data;
+            }
+        }
         char what[96];
         std::snprintf(what, sizeof(what), "-[NSBitmapImageRep bitmapData] of a %s image %llux%llu", r->format,
                       static_cast<unsigned long long>(r->width), static_cast<unsigned long long>(r->height));
-        log_once_appkit(what, "image files are not decoded here: the pixels are zero (transparent black)");
+        log_once_appkit(what, "the image is not decoded here: the pixels are zero (transparent black)");
         r->data = static_cast<uint8_t*>(std::calloc(r->height ? r->height : 1, r->bytes_per_row ? r->bytes_per_row : 1));
         r->owns_data = true;
     }
@@ -582,6 +598,10 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
     // --- NSBitmapImageRep ---
     ObjcClass* rep = cls_or_new("NSBitmapImageRep", sizeof(BitmapRepObj));
     g_cls_bitmap_rep = rep;
+    // +imageRepWithData: hands its rep to the caller's pool, as AppKit does: Factorio loads every sprite inside an
+    // autorelease pool of its own and copies -bitmapData out; a rep that outlived the pool held its decoded RGBA
+    // (and the file bytes) for good, 8808 bitmaps and some 18 GB at startup.
+    objc::set_pool_managed(rep, true);
     M(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
            "colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:", &bitmap_rep_init_planes);
     M(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
@@ -612,6 +632,23 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
         return (r && r->samples_per_pixel) ? int64_t(r->bits_per_pixel / r->samples_per_pixel) : 0;
     });
     M(rep, "hasAlpha", +[](BitmapRepObj* r, SEL) -> bool { return r && (r->samples_per_pixel == 2 || r->samples_per_pixel == 4); });
+    // Colour space queries (the pixels are decoded as they are in the file, sRGB): every colour space is the same
+    // sRGB object (NSColorSpace's shim, frameworks_controls.inl), so a game comparing -colorSpace with
+    // +genericRGBColorSpace sees them equal and needs no conversion; a conversion asked for hands back the same rep.
+    M(rep, "colorSpace", +[](BitmapRepObj*, SEL) -> void* {
+        ObjcClass* cs = objc::lookup_class("NSColorSpace");
+        return cs ? fw_msg<void*>(cs, "sRGBColorSpace") : nullptr;
+    });
+    M(rep, "bitmapImageRepByRetaggingWithColorSpace:", +[](BitmapRepObj* r, SEL, void*) -> void* {
+        if (!r) return nullptr;
+        objc::retain_object(r);
+        return objc::autorelease_object(r);
+    });
+    M(rep, "bitmapImageRepByConvertingToColorSpace:renderingIntent:", +[](BitmapRepObj* r, SEL, void*, int64_t) -> void* {
+        if (!r) return nullptr;
+        objc::retain_object(r);
+        return objc::autorelease_object(r);
+    });
     M(rep, "size", +[](BitmapRepObj* r, SEL) -> NSSize { return r ? NSSize{double(r->width), double(r->height)} : NSSize{0.0, 0.0}; });
     M(rep, "setSize:", +[](BitmapRepObj*, SEL, NSSize) {});
     M(rep, "TIFFRepresentation", +[](BitmapRepObj* r, SEL) -> void* {

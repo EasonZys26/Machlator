@@ -855,6 +855,7 @@ const MtlDeviceLimits& mtl_device_limits() {
         vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p2);
         const VkPhysicalDeviceLimits& vl = p2.properties.limits;
         if (m3.maxMemoryAllocationSize) l.max_buffer = std::min<uint64_t>(l.max_buffer, m3.maxMemoryAllocationSize);
+        if (g_vk->max_buffer_size()) l.max_buffer = std::min<uint64_t>(l.max_buffer, g_vk->max_buffer_size());
         if (vl.maxComputeSharedMemorySize) l.tg_mem = std::min<uint64_t>(l.tg_mem, vl.maxComputeSharedMemorySize);
         uint64_t inv = std::min<uint64_t>(1024, vl.maxComputeWorkGroupInvocations ? vl.maxComputeWorkGroupInvocations
                                                                                   : 1024);
@@ -874,7 +875,23 @@ const MtlDeviceLimits& mtl_device_limits() {
     }();
     return lim;
 }
-uint64_t dev_max_buf_len(MlrMTLDevice*, objc::SEL) { return mtl_device_limits().max_buffer; }
+// The maxBufferLength the device answers and new_mtl_buffer enforces: mtl_device_limits().max_buffer, or the number of
+// MiB in MACHLATOR_MAX_BUFFER_MIB (0 = no limit) for a game that legitimately needs more on a larger device.
+uint64_t mtl_max_buffer_length() {
+    static const uint64_t lim = [] {
+        uint64_t v = mtl_device_limits().max_buffer;
+        if (const char* e = std::getenv("MACHLATOR_MAX_BUFFER_MIB"); e && *e) {
+            char* end = nullptr;
+            const long long m = std::strtoll(e, &end, 10);
+            if (end != e && (end == nullptr || *end == '\0') && m >= 0) {
+                v = m == 0 ? UINT64_MAX : static_cast<uint64_t>(m) << 20;
+            }
+        }
+        return v;
+    }();
+    return lim;
+}
+uint64_t dev_max_buf_len(MlrMTLDevice*, objc::SEL) { return mtl_max_buffer_length(); }
 uint64_t dev_max_tg_mem(MlrMTLDevice*, objc::SEL) { return mtl_device_limits().tg_mem; }
 MTLSize dev_max_threads_tg(MlrMTLDevice*, objc::SEL) { return mtl_device_limits().threads_tg; }
 bool dev_ret_false(MlrMTLDevice*, objc::SEL) { return false; }
@@ -1012,6 +1029,18 @@ bool came_zeroed(const vk::VkAllocatedBuffer& b, uint64_t len) {
 // `zero_from`: bytes below it are written by the caller right after creation (newBufferWithBytes:), so only the
 // rest needs zeroing.
 MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uint64_t zero_from) {
+    // Metal returns nil for a buffer longer than maxBufferLength. Enforcing the same limit here keeps a game that asks
+    // for an impossible size (a wrong dimension, a probe) from taking the whole device into the OOM killer: a shared
+    // buffer is shmem here, which the kernel cannot swap, and the zero-fill below pins every page of it.
+    if (const uint64_t max_len = mtl_max_buffer_length(); len > max_len) {
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGE(kTag, "Refused MTLBuffer of %.1f MiB (len=%llu) from %s: over maxBufferLength %.1f MiB",
+                     static_cast<double>(len) / (1 << 20), static_cast<unsigned long long>(len), game_callers().c_str(),
+                     static_cast<double>(max_len) / (1 << 20));
+        }
+        return nullptr;
+    }
     auto* buf = static_cast<MlrMTLBuffer*>(objc::alloc_object(g_cls_buffer, sizeof(MlrMTLBuffer)));
     buf->device = dev;
     buf->options = opts;
@@ -1116,8 +1145,9 @@ void* dev_new_buffer_len(MlrMTLDevice* dev, objc::SEL, uint64_t len, uint64_t op
 }
 
 void* dev_new_buffer_bytes(MlrMTLDevice* self, objc::SEL, const void* bytes, uint64_t len, uint64_t opts) {
-    auto* buf = new_mtl_buffer(self, len, opts, bytes ? len : 0);  // the copy below covers [0, len)
-    if (buf && buf->vk_buf.mapped && bytes && len > 0) {
+    if (!bytes) return new_mtl_buffer(self, len, opts, 0);  // no source: a zero-filled buffer (never a copy from null)
+    auto* buf = new_mtl_buffer(self, len, opts, len);
+    if (buf && buf->vk_buf.mapped && len > 0) {
         std::memcpy(buf->vk_buf.mapped, bytes, static_cast<size_t>(len));
     }
     return buf;
@@ -1817,6 +1847,32 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                      static_cast<unsigned long long>(tex->array_length),
                      static_cast<unsigned long long>(tex->sample_count), static_cast<unsigned long long>(desc->usage),
                      static_cast<double>(bytes) / (1024.0 * 1024.0));
+        }
+    }
+    if (desc->texture_type != 9 && g_vk) {
+        // Device limit: a texture larger than maxImageDimension* cannot be made (Metal returns nil). Checked before
+        // the image's memory is allocated, so a garbage dimension (sign-extended, uninitialized) fails here.
+        const uint64_t max2d = g_vk->max_image_dim_2d();
+        const uint64_t max3d = g_vk->max_image_dim_3d() ? g_vk->max_image_dim_3d() : max2d;
+        const uint64_t maxcube = g_vk->max_image_dim_cube() ? g_vk->max_image_dim_cube() : max2d;
+        const bool cube = desc->texture_type == 5 || desc->texture_type == 6;
+        const bool is_3d = desc->texture_type == 7;
+        const uint64_t lim = is_3d ? max3d : (cube ? maxcube : max2d);
+        const uint64_t big = std::max(tex->width, tex->height);
+        const uint32_t maxlayers = g_vk->max_image_array_layers();
+        const uint64_t layers = cube ? tex->array_length * 6 : tex->array_length;
+        if ((lim != 0 && (big > lim || (is_3d && tex->depth > lim))) || (!is_3d && maxlayers != 0 && layers > maxlayers)) {
+            static std::atomic<uint32_t> s_log{0};
+            if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+                MLR_LOGE(kTag, "Refused texture of %llux%llu (%s, type %llu, %llu layers): over the device's max "
+                         "dimension %llu, from %s",
+                         static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                         mtl_pixel_format_name(desc->pixel_format), static_cast<unsigned long long>(desc->texture_type),
+                         static_cast<unsigned long long>(layers), static_cast<unsigned long long>(lim),
+                         game_callers().c_str());
+            }
+            objc::release_object(tex);
+            return nullptr;
         }
     }
     // MTLTextureUsage: 0x1 ShaderRead, 0x2 ShaderWrite, 0x4 RenderTarget (0 = unknown -> treat as read).

@@ -681,8 +681,9 @@ public:
                         aparams.push_back(ident());
                     } else if (is_ident("int") || is_ident("uint") || is_ident("short") || is_ident("ushort") ||
                                is_ident("uchar") || is_ident("char") || is_ident("ulong") || is_ident("long") ||
-                               is_ident("bool")) {
-                        next();  // `template <int N>`: an integer parameter
+                               is_ident("size_t") || is_ident("ptrdiff_t") || is_ident("int64_t") ||
+                               is_ident("uint64_t") || is_ident("bool")) {
+                        next();  // `template <int N>`, `template <size_t Num>`: an integer parameter
                         vparams.push_back(ident());
                         order.push_back({vparams.back(), false});
                     } else {

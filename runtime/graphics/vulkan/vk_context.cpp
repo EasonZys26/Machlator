@@ -138,6 +138,27 @@ const char* result_name(VkResult r) {
         default: return "other";
     }
 }
+
+// MemTotal and MemAvailable from /proc/meminfo, in bytes (0 = not readable). Read at each guarded allocation: the
+// kernel's own view of what is still free, including reclaimable page cache and swap.
+struct ProcMemInfo {
+    uint64_t total_bytes = 0;
+    uint64_t avail_bytes = 0;
+};
+ProcMemInfo read_proc_meminfo() {
+    ProcMemInfo out;
+    FILE* f = std::fopen("/proc/meminfo", "re");
+    if (!f) return out;
+    char line[128];
+    while (out.total_bytes == 0 || out.avail_bytes == 0) {
+        if (!std::fgets(line, sizeof(line), f)) break;
+        unsigned long long v = 0;
+        if (std::sscanf(line, "MemTotal: %llu", &v) == 1) out.total_bytes = v << 10;
+        else if (std::sscanf(line, "MemAvailable: %llu", &v) == 1) out.avail_bytes = v << 10;
+    }
+    std::fclose(f);
+    return out;
+}
 }  // namespace
 
 VkContext::VkContext() = default;
@@ -519,6 +540,52 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
     max_sampler_aniso_ = props.limits.maxSamplerAnisotropy;
     buffer_image_granularity_ = std::max<VkDeviceSize>(1, props.limits.bufferImageGranularity);
+    // Device limits the allocation guard enforces (alloc_guard.hpp): the driver's own ceiling for one allocation and
+    // for a buffer, and the largest image dimensions. maxBufferSize is Vulkan 1.3 (maintenance4); older devices use
+    // maxMemoryAllocationSize for both.
+    max_image_dim_2d_ = props.limits.maxImageDimension2D;
+    max_image_dim_3d_ = props.limits.maxImageDimension3D;
+    max_image_dim_cube_ = props.limits.maxImageDimensionCube;
+    max_image_array_layers_ = props.limits.maxImageArrayLayers;
+    max_memory_alloc_size_ = 0;
+    max_buffer_size_ = 0;
+    if (props.apiVersion >= VK_API_VERSION_1_1 && vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &m3;
+        vkGetPhysicalDeviceProperties2(physical_device_, &p2);
+        max_memory_alloc_size_ = m3.maxMemoryAllocationSize;
+        max_buffer_size_ = m3.maxMemoryAllocationSize;
+        if (props.apiVersion >= VK_API_VERSION_1_3) {
+            VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+            VkPhysicalDeviceProperties2 p4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p4.pNext = &m4;
+            vkGetPhysicalDeviceProperties2(physical_device_, &p4);
+            if (m4.maxBufferSize) max_buffer_size_ = std::min(max_buffer_size_, m4.maxBufferSize);
+        }
+    }
+    {
+        // Allocation guard (alloc_guard.hpp): the device's RAM and the headroom kept free for the OS, the compositor
+        // and Steam. MACHLATOR_MEM_RESERVE_MIB overrides the reserve (0 disables the headroom and cap checks),
+        // MACHLATOR_MAX_GPU_MEM_MIB caps device_total + request, MACHLATOR_ALLOW_HUGE_ALLOC=1 lets one request take
+        // over half of the RAM.
+        const ProcMemInfo mi = read_proc_meminfo();
+        ram_total_bytes_ = mi.total_bytes ? mi.total_bytes : device::info().ram_bytes;
+        alloc_reserve_bytes_ = default_alloc_reserve(ram_total_bytes_);
+        uint64_t mib = 0;
+        if (parse_env_mib(std::getenv("MACHLATOR_MEM_RESERVE_MIB"), mib)) alloc_reserve_bytes_ = mib;
+        alloc_gpu_cap_bytes_ = 0;
+        if (parse_env_mib(std::getenv("MACHLATOR_MAX_GPU_MEM_MIB"), mib) && mib != 0) alloc_gpu_cap_bytes_ = mib;
+        if (const char* v = std::getenv("MACHLATOR_ALLOW_HUGE_ALLOC")) allow_huge_single_ = v && *v && std::strcmp(v, "0") != 0;
+        MLR_LOGI(kTag, "Allocation guard: RAM %llu MiB, reserve %llu MiB, GPU cap %s, single allocation max %s, "
+                 "max allocation %llu MiB, max buffer %llu MiB, max image %ux%u",
+                 static_cast<unsigned long long>(ram_total_bytes_ >> 20),
+                 static_cast<unsigned long long>(alloc_reserve_bytes_ >> 20),
+                 alloc_gpu_cap_bytes_ ? "MACHLATOR_MAX_GPU_MEM_MIB" : "RAM - reserve",
+                 allow_huge_single_ ? "MACHLATOR_ALLOW_HUGE_ALLOC (unbounded)" : "half of the RAM",
+                 static_cast<unsigned long long>(max_memory_alloc_size_ >> 20),
+                 static_cast<unsigned long long>(max_buffer_size_ >> 20), max_image_dim_2d_, max_image_dim_3d_);
+    }
     // vendorID / deviceID: on Turnip the deviceID carries the chip id (0x44030000 Adreno 825 = A8xx gen1;
     // 0x44030a20 829 / 0x44050a31 840 = gen2; docs/device_compat.md), which tells the GPU generation apart.
     MLR_LOGI(kTag, "Selected GPU: %s (api %u.%u.%u) vendorID 0x%x deviceID 0x%x",
@@ -2504,6 +2571,29 @@ VkContext::AllocWindow VkContext::take_alloc_window() {
 }
 
 VkResult VkContext::alloc_memory(const VkMemoryAllocateInfo& mai, VkDeviceMemory& out, AllocKind kind) {
+    // Allocation guard (alloc_guard.hpp): a request the device cannot honour cleanly - over the driver's
+    // maxMemoryAllocationSize, over half of the device's RAM, over the GPU memory cap, or leaving the system under
+    // its reserved headroom - fails with VK_ERROR_OUT_OF_DEVICE_MEMORY like a full GPU. On this SoC the alternative
+    // is shmem pages the kernel cannot reclaim: the OOM killer takes the game, the compositor and Steam with it.
+    {
+        const uint64_t req = mai.allocationSize;
+        const uint64_t dev_total = memory_stats().device_total();
+        // MemAvailable is read for allocations from 8 MiB, or when the device's memory is over 3/4 of the RAM: small
+        // steady-state allocations cost no syscall.
+        const bool read_avail = req >= (8ULL << 20) ||
+                                (ram_total_bytes_ != 0 && dev_total + req > (ram_total_bytes_ / 4) * 3);
+        AllocRefuse refusal = alloc_guard_check(req, read_avail);
+        if (refusal == AllocRefuse::kUnderRamHeadroom || refusal == AllocRefuse::kOverGpuCap) {
+            // Give memory the runtime still holds back to the kernel (empty allocator blocks, kept large buffers)
+            // and look again once: the allocation may fit after all.
+            trim_memory();
+            refusal = alloc_guard_check(req, true);
+        }
+        if (refusal != AllocRefuse::kAllow) {
+            log_alloc_refused(refusal, req, kind);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
     VkMemoryAllocateInfo with = mai;
     VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     bool report = address_report_;
@@ -2525,6 +2615,36 @@ VkResult VkContext::alloc_memory(const VkMemoryAllocateInfo& mai, VkDeviceMemory
     note_alloc_call(kind, mai.allocationSize, mai.memoryTypeIndex, t0, steady_ns(), false);
     if (report && r == VK_SUCCESS) note_memory(out, mai.allocationSize, mai.memoryTypeIndex);
     return r;
+}
+
+// One plan line per refused allocation (the first 16, then powers of two): what was asked, why it was refused, and
+// where the device stands, so a game that gets nil can be matched against its request.
+AllocRefuse VkContext::alloc_guard_check(uint64_t request_bytes, bool read_avail) {
+    AllocBudgetInput in;
+    in.request_bytes = request_bytes;
+    in.max_alloc_bytes = max_memory_alloc_size_;
+    in.device_total_bytes = memory_stats().device_total();
+    in.ram_total_bytes = ram_total_bytes_;
+    in.reserve_bytes = alloc_reserve_bytes_;
+    in.hard_gpu_cap_bytes = alloc_gpu_cap_bytes_;
+    in.allow_huge_single = allow_huge_single_;
+    if (read_avail) in.ram_avail_bytes = read_proc_meminfo().avail_bytes;
+    return check_alloc_budget(in);
+}
+
+void VkContext::log_alloc_refused(AllocRefuse why, uint64_t request_bytes, AllocKind kind) const {
+    static std::atomic<uint32_t> s_log{0};
+    const uint32_t n = s_log.fetch_add(1, std::memory_order_relaxed);
+    if (n >= 16 && (n & (n - 1)) != 0) return;
+    static const char* const kNames[] = {"buffer", "image", "block", "pool"};
+    const ProcMemInfo mi = read_proc_meminfo();
+    MLR_LOGE(kTag, "Refused %s GPU allocation of %.1f MiB (%s): device total %.1f MiB of RAM %.1f MiB, MemAvailable "
+             "%.1f MiB, reserve %.1f MiB%s",
+             kind < kAllocKinds ? kNames[kind] : "memory", static_cast<double>(request_bytes) / (1 << 20),
+             alloc_refuse_reason(why), static_cast<double>(memory_stats().device_total()) / (1 << 20),
+             static_cast<double>(ram_total_bytes_) / (1 << 20), static_cast<double>(mi.avail_bytes) / (1 << 20),
+             static_cast<double>(alloc_reserve_bytes_) / (1 << 20),
+             alloc_gpu_cap_bytes_ ? " (MACHLATOR_MAX_GPU_MEM_MIB)" : "");
 }
 
 void VkContext::free_memory(VkDeviceMemory mem, VkDeviceSize bytes, AllocKind kind) {
@@ -2776,6 +2896,15 @@ bool VkContext::create_buffer(
     const MemoryPlacer* placer,
     MemoryReuse reuse) {
     if (size == 0) size = 16;
+    // Device limit: a buffer longer than maxBufferSize (Vulkan 1.3) / maxMemoryAllocationSize cannot be made.
+    if (max_buffer_size_ > 0 && size > max_buffer_size_) {
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGE(kTag, "create_buffer refused: %.1f MiB is over the device's max buffer size %.1f MiB",
+                     static_cast<double>(size) / (1 << 20), static_cast<double>(max_buffer_size_) / (1 << 20));
+        }
+        return false;
+    }
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
     bci.usage = usage | (has_bda_ ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
@@ -3503,6 +3632,29 @@ bool VkContext::create_image(
     uint32_t samples) {
     const bool is_3d = depth > 1 || force_3d;
     if (is_3d) depth = std::max(1u, depth);
+    // Device limits: an image larger than the device's max dimension cannot be made (the driver would fail it at
+    // vkCreateImage; checking here names the size and catches sign-extended or garbage dimensions first).
+    {
+        const uint32_t lim2d = max_image_dim_2d_;
+        const uint32_t lim = is_3d ? (max_image_dim_3d_ ? max_image_dim_3d_ : lim2d) : lim2d;
+        const uint32_t big = std::max(width, height);
+        if ((lim != 0 && big > lim) || (is_3d && lim != 0 && depth > lim)) {
+            static std::atomic<uint32_t> s_log{0};
+            if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+                MLR_LOGE(kTag, "create_image refused: %ux%ux%u is over the device's max image dimension %u", width, height,
+                         is_3d ? depth : 1u, lim);
+            }
+            return false;
+        }
+        if (!is_3d && max_image_array_layers_ != 0 && array_layers > max_image_array_layers_) {
+            static std::atomic<uint32_t> s_log{0};
+            if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+                MLR_LOGE(kTag, "create_image refused: %u array layers is over the device's max %u", array_layers,
+                         max_image_array_layers_);
+            }
+            return false;
+        }
+    }
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.flags = flags;
     ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
