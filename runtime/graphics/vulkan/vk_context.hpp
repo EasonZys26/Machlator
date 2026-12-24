@@ -19,6 +19,7 @@
 
 #include "gpu_profile.hpp"
 #include "vk_dispatch.hpp"
+#include "alloc_guard.hpp"
 
 struct ANativeWindow;
 
@@ -536,6 +537,8 @@ public:
     bool sampler_anisotropy_enabled() const { return has_sampler_aniso_; }
     float max_sampler_anisotropy() const { return max_sampler_aniso_; }
     bool sampler_mirror_clamp_enabled() const { return has_mirror_clamp_; }
+    // One allocation of this size cannot be had, whatever is freed first (alloc_guard.hpp).
+    bool never_fits(uint64_t bytes) const { return alloc_never_fits(alloc_limits_, bytes); }
     // descriptorBindingUpdateUnusedWhilePending: free table slots may be written while the GPU uses the set.
     bool update_unused_while_pending() const { return update_unused_while_pending_; }
 
@@ -656,6 +659,7 @@ private:
     std::atomic<uint64_t> swapchain_out_of_date_{0}, swapchain_surface_lost_{0};
     // vkAllocateMemory / vkFreeMemory through these: they feed take_alloc_window().
     VkResult alloc_memory(const VkMemoryAllocateInfo& mai, VkDeviceMemory& out, AllocKind kind);
+    bool refuse_alloc(uint64_t bytes, AllocKind kind) const;
     void free_memory(VkDeviceMemory mem, VkDeviceSize bytes, AllocKind kind);
     void note_alloc_call(AllocKind kind, uint64_t bytes, uint32_t mem_type, int64_t t0, int64_t t1, bool is_free);
     std::mutex alloc_stats_mtx_;
@@ -740,6 +744,7 @@ private:
     bool has_dyn_depth_clamp_ = false;
     bool has_sampler_aniso_ = false;
     float max_sampler_aniso_ = 1.0f;
+    AllocLimits alloc_limits_;  // alloc_guard.hpp
     bool update_unused_while_pending_ = false;
     bool has_mirror_clamp_ = false;
     bool has_depth_bounds_ = false;

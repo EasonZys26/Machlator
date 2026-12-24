@@ -3101,3 +3101,93 @@ TEST(MslSpirvCross, WhatStaysRefused) {
     EXPECT_NE(k("o[0] = simd_sum(true);"), "");
     EXPECT_NE(spirv("refused", std::string(kPrelude) + "typedef uint pair[2];\nkernel void k(device uint* o [[buffer(0)]]) { pair p; o[0] = p[0]; }\n"), "");
 }
+
+// `template<typename T, size_t Num> struct spvUnsafeArray` with `T elements[Num ? Num : 1]` and member operator[]
+// overloads: what SPIRV-Cross emits for arrays passed by reference to helper functions (Factorio's compress, shimmer
+// and territory shaders). The size_t template parameter was refused before this (msl_parser.cpp).
+TEST(MslCompile, SizeTTemplateParameterArrayWrapper) {
+    const std::string src = std::string(kPrelude) + R"(
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    thread T& operator [] (size_t pos) thread { return elements[pos]; }
+    constexpr const thread T& operator [] (size_t pos) const thread { return elements[pos]; }
+    device T& operator [] (size_t pos) device { return elements[pos]; }
+    constexpr const device T& operator [] (size_t pos) const device { return elements[pos]; }
+    constexpr const constant T& operator [] (size_t pos) const constant { return elements[pos]; }
+    threadgroup T& operator [] (size_t pos) threadgroup { return elements[pos]; }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup { return elements[pos]; }
+    constexpr constant T& operator [] (size_t pos) constant { return elements[pos]; }
+};
+struct params { int offset; };
+static inline void fetchBlock(thread float4& coord, constant params& _43, constant float* tex,
+                              thread spvUnsafeArray<float, 16>& blockAlpha) {
+    int2 baseCoord = (int2(4) * int2(coord.xy)) + _43.offset;
+    for (int by = 0; by < 4; by++) {
+        for (int bx = 0; bx < 4; bx++) {
+            int2 p = baseCoord + int2(bx, by);
+            blockAlpha[by * 4 + bx] = tex[(p.y & 15) * 16 + (p.x & 15)];
+        }
+    }
+}
+static inline uint packAlpha(thread const float& minAlpha, thread const float& maxAlpha,
+                             thread spvUnsafeArray<float, 16>& blockAlpha) {
+    float mid = (maxAlpha - minAlpha) / 14.0;
+    uint bits = 0u;
+    for (int i = 0; i < 16; i++) bits |= (blockAlpha[i] > mid ? 1u : 0u) << uint(i);
+    return bits;
+}
+struct main0_out { float4 fragColor [[color(0)]]; };
+fragment main0_out main0(constant params& _43 [[buffer(0)]], constant float* tex [[buffer(1)]],
+                         float4 gl_FragCoord [[position]]) {
+    main0_out out = {};
+    spvUnsafeArray<float, 16> blockAlpha;
+    fetchBlock(gl_FragCoord, _43, tex, blockAlpha);
+    float minAlpha = blockAlpha[0];
+    float maxAlpha = blockAlpha[0];
+    for (int i = 1; i < 16; i++) {
+        minAlpha = fast::min(minAlpha, blockAlpha[i]);
+        maxAlpha = fast::max(maxAlpha, blockAlpha[i]);
+    }
+    uint packed = packAlpha(minAlpha, maxAlpha, blockAlpha);
+    out.fragColor = float4(minAlpha, maxAlpha, float(packed & 15u), 1.0);
+    return out;
+}
+)";
+    EXPECT_EQ(spirv("size_t_template", src), "");
+}
+
+// A helper that returns a matrix (saturationMatrix in Factorio's post-processing shaders), used straight in a
+// multiplication. A matrix comes back in memory like a struct (MType::Array with mat, msl_to_air.cpp).
+TEST(MslCompile, HelperReturningMatrix) {
+    const std::string src = std::string(kPrelude) + R"(
+static inline float3x3 saturationMatrix(thread const float& saturation) {
+    float oneMinusSat = 1.0 - saturation;
+    float3 red = float3(0.3086 * oneMinusSat);
+    red.x += saturation;
+    float3 green = float3(0.6094 * oneMinusSat);
+    green.y += saturation;
+    float3 blue = float3(0.0820 * oneMinusSat);
+    blue.z += saturation;
+    return float3x3(float3(red), float3(green), float3(blue));
+}
+struct main0_out { float4 fragColor [[color(0)]]; };
+struct main0_in { float2 vUV [[user(locn0)]]; };
+fragment main0_out main0(main0_in in [[stage_in]], constant float& amount [[buffer(0)]]) {
+    main0_out out = {};
+    float3 color = float3(in.vUV, 1.0);
+    if (amount != 1.0) {
+        float param = amount;
+        float3 adjusted = saturationMatrix(param) * color;
+        color.x = adjusted.x;
+        color.y = adjusted.y;
+        color.z = adjusted.z;
+    }
+    out.fragColor = float4(color, 1.0);
+    return out;
+}
+)";
+    EXPECT_EQ(spirv("matrix_helper_return", src), "");
+}
+

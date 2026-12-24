@@ -13,6 +13,7 @@ from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = {
+    "alloc_guard": ["tests/test_metal_logic/alloc_guard_test.cpp"],
     "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
                          "runtime/graphics/metal/compile_governor.cpp"],
     "begun_pipelines": ["tests/test_metal_logic/begun_pipelines_test.cpp"],

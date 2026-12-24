@@ -4496,7 +4496,10 @@ LV Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vec
     if (self) ret.is_ref = false;  // `const thread T& at(uint i) const`: what it refers to is read
     ret_t_ = auto_ret ? t_void() : resolve_type(ret);
     const bool ret_handle = is_handle(ret_t_);  // not kept in memory: the one resource its return statements give
-    if (ty(ret_t_).k != MType::Void && !is_num(ret_t_) && ty(ret_t_).k != MType::Struct && !ret_handle) {
+    // A matrix comes back in memory like a struct (MType::Array with mat, stored by a copy; e.g. float3x3
+    // saturationMatrix() in Factorio's post-processing shaders).
+    const bool ret_matrix = ty(ret_t_).k == MType::Array && ty(ret_t_).mat;
+    if (ty(ret_t_).k != MType::Void && !is_num(ret_t_) && ty(ret_t_).k != MType::Struct && !ret_handle && !ret_matrix) {
         fail(f.ret.loc, "helper functions returning " + type_str(ret_t_) + " are not supported");
     }
     for (size_t i = 0; i < fixed; ++i) {
@@ -5631,7 +5634,8 @@ void Compiler::stmt(const Stmt& s) {
                 if (!s.expr) fail(s.loc, "return without a value in an auto function");
                 const RVal v = rv(*s.expr);
                 if (inline_[fi].result == ~0u) {
-                    if (!is_num(v.t) && ty(v.t).k != MType::Struct) {
+                    const bool matrix = ty(v.t).k == MType::Array && ty(v.t).mat;
+                    if (!is_num(v.t) && ty(v.t).k != MType::Struct && !matrix) {
                         fail(s.loc, "helper functions returning " + type_str(v.t) + " are not supported");
                     }
                     ret_t_ = v.t;

@@ -138,6 +138,17 @@ const char* result_name(VkResult r) {
         default: return "other";
     }
 }
+
+// The kernel's MemAvailable in bytes: free RAM and what it can take back. 0: not readable.
+uint64_t available_ram() {
+    std::FILE* f = std::fopen("/proc/meminfo", "re");
+    if (!f) return 0;
+    char line[128];
+    unsigned long long kib = 0;
+    while (std::fgets(line, sizeof(line), f) && std::sscanf(line, "MemAvailable: %llu", &kib) != 1) {}
+    std::fclose(f);
+    return uint64_t{kib} << 10;
+}
 }  // namespace
 
 VkContext::VkContext() = default;
@@ -519,6 +530,30 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
     max_sampler_aniso_ = props.limits.maxSamplerAnisotropy;
     buffer_image_granularity_ = std::max<VkDeviceSize>(1, props.limits.bufferImageGranularity);
+    // Which requests for memory are refused without asking the driver (alloc_guard.hpp).
+    if (props.apiVersion >= VK_API_VERSION_1_1 && vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &m3;
+        vkGetPhysicalDeviceProperties2(physical_device_, &p2);
+        alloc_limits_.driver_max = m3.maxMemoryAllocationSize;
+    }
+    alloc_limits_.ram = device::info().ram_bytes;
+#ifdef __ANDROID__
+    constexpr bool kAndroid = true;
+#else
+    constexpr bool kAndroid = false;
+#endif
+    // A graphics card has memory of its own: what is left of the RAM says nothing about it.
+    if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        alloc_limits_.reserve = default_alloc_reserve(alloc_limits_.ram, kAndroid);
+        parse_mib(std::getenv("MACHLATOR_MEM_RESERVE_MIB"), alloc_limits_.reserve);
+    }
+    if (alloc_limits_.reserve != 0) {
+        MLR_LOGI(kTag, "GPU memory is refused when less than %llu of %llu MiB of RAM would stay free (MACHLATOR_MEM_RESERVE_MIB)",
+                 static_cast<unsigned long long>(alloc_limits_.reserve >> 20),
+                 static_cast<unsigned long long>(alloc_limits_.ram >> 20));
+    }
     // vendorID / deviceID: on Turnip the deviceID carries the chip id (0x44030000 Adreno 825 = A8xx gen1;
     // 0x44030a20 829 / 0x44050a31 840 = gen2; docs/device_compat.md), which tells the GPU generation apart.
     MLR_LOGI(kTag, "Selected GPU: %s (api %u.%u.%u) vendorID 0x%x deviceID 0x%x",
@@ -2504,6 +2539,7 @@ VkContext::AllocWindow VkContext::take_alloc_window() {
 }
 
 VkResult VkContext::alloc_memory(const VkMemoryAllocateInfo& mai, VkDeviceMemory& out, AllocKind kind) {
+    if (refuse_alloc(mai.allocationSize, kind)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkMemoryAllocateInfo with = mai;
     VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     bool report = address_report_;
@@ -2525,6 +2561,32 @@ VkResult VkContext::alloc_memory(const VkMemoryAllocateInfo& mai, VkDeviceMemory
     note_alloc_call(kind, mai.allocationSize, mai.memoryTypeIndex, t0, steady_ns(), false);
     if (report && r == VK_SUCCESS) note_memory(out, mai.allocationSize, mai.memoryTypeIndex);
     return r;
+}
+
+// Whether a request is refused without asking the driver (alloc_guard.hpp). Takes no lock and frees nothing: the callers hold
+// the allocator's or the heaps' locks, and those that make a game's buffer or texture free memory and try again themselves
+// (retry_after_freeing).
+bool VkContext::refuse_alloc(uint64_t bytes, AllocKind kind) const {
+    const uint64_t total = memory_stats().device_total();
+    // The kernel is asked about large requests only, and about every one once most of the RAM is GPU memory.
+    const bool look = alloc_limits_.reserve != 0 && (bytes >= (8ULL << 20) || total + bytes > alloc_limits_.ram / 4 * 3);
+    const uint64_t available = look ? available_ram() : 0;
+    const AllocRefuse why = check_alloc(alloc_limits_, bytes, kind != kAllocBlock, total, available);
+    if (why == AllocRefuse::kAllow) return false;
+    static std::atomic<uint32_t> s_log{0};
+    const uint32_t n = s_log.fetch_add(1, std::memory_order_relaxed);
+    if (n < 16 || (n & (n - 1)) == 0) {
+        static const char* const kNames[] = {"a buffer", "an image", "a block", "the pool"};
+        static_assert(std::size(kNames) == kAllocKinds);
+        const auto mib = [](uint64_t b) { return static_cast<unsigned long long>(b >> 20); };
+        MLR_LOGE(kTag, "GPU memory refused (#%u): %llu MiB for %s, %s. Held %llu, RAM %llu, available %llu, reserve %llu, the "
+                 "driver's limit %llu MiB", n + 1, mib(bytes), kNames[kind],
+                 why == AllocRefuse::kNeverFits ? "more than the driver gives at once"
+                 : why == AllocRefuse::kOverRam ? "too much GPU memory for this RAM"
+                                                : "the system would be left with too little",
+                 mib(total), mib(alloc_limits_.ram), mib(available), mib(alloc_limits_.reserve), mib(alloc_limits_.driver_max));
+    }
+    return true;
 }
 
 void VkContext::free_memory(VkDeviceMemory mem, VkDeviceSize bytes, AllocKind kind) {
@@ -2776,6 +2838,11 @@ bool VkContext::create_buffer(
     const MemoryPlacer* placer,
     MemoryReuse reuse) {
     if (size == 0) size = 16;
+    // Not one placed in a heap: a sparse heap reserves addresses, not memory, and may be larger than the RAM.
+    if (!placer && never_fits(size)) {
+        refuse_alloc(size, kAllocBuffer);  // says so in the log
+        return false;
+    }
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = size;
     bci.usage = usage | (has_bda_ ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);

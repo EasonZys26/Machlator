@@ -844,6 +844,8 @@ struct MtlDeviceLimits {
     uint64_t max_buffer = 1024ULL * 1024 * 1024;
     uint64_t tg_mem = 32768;
     MTLSize threads_tg{1024, 1024, 64};
+    // Textures: a Mac's limits, or this GPU's where they are higher. Only what is above both is refused (new_texture_plain).
+    uint64_t tex_side = 16384, tex_side_3d = 2048, tex_layers = 2048;
 };
 const MtlDeviceLimits& mtl_device_limits() {
     static const MtlDeviceLimits lim = [] {
@@ -862,6 +864,9 @@ const MtlDeviceLimits& mtl_device_limits() {
         l.threads_tg.width = std::min<uint64_t>(inv, vl.maxComputeWorkGroupSize[0]);
         l.threads_tg.height = std::min<uint64_t>(inv, vl.maxComputeWorkGroupSize[1]);
         l.threads_tg.depth = std::min<uint64_t>(std::min<uint64_t>(64, inv), vl.maxComputeWorkGroupSize[2]);
+        l.tex_side = std::max<uint64_t>(l.tex_side, vl.maxImageDimension2D);
+        l.tex_side_3d = std::max<uint64_t>(l.tex_side_3d, vl.maxImageDimension3D);
+        l.tex_layers = std::max<uint64_t>(l.tex_layers, vl.maxImageArrayLayers);
         MLR_LOGI(kTag, "MTLDevice limits from the GPU: maxBufferLength %llu MiB, maxThreadgroupMemoryLength %llu, "
                  "maxThreadsPerThreadgroup %llux%llux%llu (maxMemoryAllocationSize %llu MiB, shared memory %u, "
                  "invocations %u)", static_cast<unsigned long long>(l.max_buffer >> 20),
@@ -1065,9 +1070,19 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
             // Zeroed below whatever it held, or an MTLHeap's working memory.
             heapmem::t_heap ? vk::VkContext::kReuseShortLived : vk::VkContext::kReuse);
         };
-        if (!create() && !retry_after_freeing("buffer", len, create)) {
-            objc::release_object(buf);
-            return nullptr;
+        if (!create()) {
+            // A buffer longer than the maxBufferLength told above is tried all the same: a Mac's own limit is far higher, and
+            // games do not ask. Only a size that cannot be had is not waited for.
+            const bool hopeless = g_vk->never_fits(len);
+            static std::atomic<uint32_t> s_log{0};
+            if (hopeless && s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+                MLR_LOGE(kTag, "No MTLBuffer of %llu bytes, asked for from %s; the game gets nil",
+                         static_cast<unsigned long long>(len), game_callers().c_str());
+            }
+            if (hopeless || !retry_after_freeing("buffer", len, create)) {
+                objc::release_object(buf);
+                return nullptr;
+            }
         }
         // Metal: "newBufferWithLength:options: ... contents initialized to zero". Games rely on it for
         // counters / light lists; a reused Vulkan allocation may hold stale data. Not over a heap resource made
@@ -1817,6 +1832,25 @@ void* new_texture_plain(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* d
                      static_cast<unsigned long long>(tex->array_length),
                      static_cast<unsigned long long>(tex->sample_count), static_cast<unsigned long long>(desc->usage),
                      static_cast<double>(bytes) / (1024.0 * 1024.0));
+        }
+    }
+    // Larger than a Mac's GPU and this one take: a size nobody meant (never set, or a negative number). Cut to 32 bits below,
+    // it would become a texture of some other size. Not texture buffers (type 9), whose width is a number of elements.
+    if (desc->texture_type != 9) {
+        const MtlDeviceLimits& lim = mtl_device_limits();
+        const bool volume = desc->texture_type == 7;
+        const uint64_t side = volume ? lim.tex_side_3d : lim.tex_side;
+        if (tex->width > side || tex->height > side || (volume ? tex->depth > side : tex->array_length > lim.tex_layers)) {
+            static std::atomic<uint32_t> s_log{0};
+            if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+                MLR_LOGE(kTag, "No texture of %llux%llux%llu, %llu layers (%s, type %llu), asked for from %s: larger than any GPU "
+                         "takes; the game gets nil", static_cast<unsigned long long>(tex->width),
+                         static_cast<unsigned long long>(tex->height), static_cast<unsigned long long>(tex->depth),
+                         static_cast<unsigned long long>(tex->array_length), mtl_pixel_format_name(desc->pixel_format),
+                         static_cast<unsigned long long>(desc->texture_type), game_callers().c_str());
+            }
+            objc::release_object(tex);
+            return nullptr;
         }
     }
     // MTLTextureUsage: 0x1 ShaderRead, 0x2 ShaderWrite, 0x4 RenderTarget (0 = unknown -> treat as read).

@@ -1,4 +1,5 @@
 #include "frameworks_core.hpp"
+#include "image_decode.hpp"
 #include "index_runs.hpp"
 
 #include <dirent.h>
@@ -1793,6 +1794,20 @@ const void* nsdata_bytes(CFDataObj* self, objc::SEL) {
 }
 size_t nsdata_length(CFDataObj* self, objc::SEL) {
     return self ? self->bytes.size() : 0;
+}
+// -initWithBytesNoCopy:length:freeWhenDone: and -initWithBytesNoCopy:length:. The bytes are copied, as with
+// +dataWithBytesNoCopy:length:freeWhenDone:; a buffer handed over to be freed is left alone (it may come from the
+// game's own allocator, which free() must not see). Factorio's picture loader starts with it; answered with nil, the loader
+// left its width and height unset, and the game asked for a buffer of 7.7 GiB.
+void* nsdata_init_no_copy(CFDataObj* self, const void* bytes, size_t len) {
+    if (!self) return nullptr;
+    new (&self->bytes) std::vector<uint8_t>();
+    objc::set_object_dtor(self, &cf_data_obj_dtor);
+    if (bytes && len > 0) {
+        const auto* p = static_cast<const uint8_t*>(bytes);
+        self->bytes.assign(p, p + len);
+    }
+    return self;
 }
 
 // --- Retaining (Foundation-like) mutable containers ---------------------------------------------------------------
@@ -4697,6 +4712,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
     objc::register_method(g_cls_nsdata, "bytes", reinterpret_cast<objc::IMP>(&nsdata_bytes));
     objc::register_method(g_cls_nsdata, "length", reinterpret_cast<objc::IMP>(&nsdata_length));
+    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:freeWhenDone:", reinterpret_cast<objc::IMP>(
+        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len, bool) -> void* {
+            return nsdata_init_no_copy(self, bytes, len);
+        }));
+    objc::register_method(g_cls_nsdata, "initWithBytesNoCopy:length:", reinterpret_cast<objc::IMP>(
+        +[](CFDataObj* self, objc::SEL, const void* bytes, size_t len) -> void* {
+            return nsdata_init_no_copy(self, bytes, len);
+        }));
     g_cls_nsmutable_data = objc::register_class("NSMutableData", g_cls_nsdata, sizeof(CFDataObj));
 
     g_cls_nsarray = objc::register_class("NSArray", nsobj, sizeof(CFArrayObj));
