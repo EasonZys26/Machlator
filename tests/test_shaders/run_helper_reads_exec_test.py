@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Pixel shaders whose helper pixels are kept through their texture reads (runtime/graphics/metal/spirv_helpers.hpp) draw
 the same picture as without, to the bit: reads in branches, in loops, after a discard, with several ways out of the shader,
-and with a write to memory. The two swaps behind every read of 0.5.44 - 0.5.93 are drawn for comparison.
+and with a write to memory. So does the form
+with a swap behind each read whatever the shader is like (OtherShaderForm). The two swaps behind every read of 0.5.44 -
+0.5.93 are drawn for comparison.
 
 Runs on Mesa's software driver inside WSL (gcc, g++, libvulkan-dev, mesa-vulkan-drivers); says so and passes when there is
 no WSL.
@@ -115,11 +117,13 @@ def main() -> int:
         plain = compile_glsl(name, "frag", source.replace("void main()", PLAIN + "void main()"))
         kept = OUT / f"{name}_kept.spv"
         said = wsl(f"{keep} '{posix(plain)}' '{posix(kept)}'").split()
+        each = OUT / f"{name}_each.spv"
+        said_each = wsl(f"{keep} '{posix(plain)}' '{posix(each)}' each").split()
         swaps = compile_glsl(f"{name}_swaps", "frag", source.replace("void main()", SWAPS + "void main()"))
         want, got, before = picture(plain), picture(kept), picture(swaps)
         drawn = sum(any(want[i:i + 16]) for i in range(0, len(want), 16))
-        wrong = differ(want, got)
-        ok = wrong == 0 and said[1] == where and int(said[0]) == source.count("READ(") and drawn > 3000
+        wrong = differ(want, got) + differ(want, picture(each))
+        ok = wrong == 0 and said[1] == where and said_each == [said[0], "each"] and int(said[0]) == source.count("READ(") and drawn > 3000
         bad += not ok
         print(f"{name}: {said[0]} reads, swap {'at the end' if said[1] == 'end' else 'behind each'}, {drawn} pixels drawn, "
               f"{wrong} differ{'' if ok else ': FAILED'} (two swaps behind each: {differ(want, before)} differ)")

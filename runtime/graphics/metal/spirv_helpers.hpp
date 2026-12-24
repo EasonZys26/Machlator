@@ -36,8 +36,9 @@ struct KeptReads {
     bool at_end = false;  // one swap in the last block; else one behind each read
 };
 
-// For a fragment shader. A module without reads, or one that does not parse, is left alone.
-inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words) {
+// For a fragment shader. A module without reads, or one that does not parse, is left alone. `behind_each`: a swap behind every
+// read whatever the shader is like (metal_shaders.hpp OtherShaderForm: no word that lives through the whole shader).
+inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool behind_each = false) {
     constexpr uint32_t kOutput = 3, kPrivate = 6;
     KeptReads result;
     if (words.size() < 5 || words[0] != 0x07230203u) return result;
@@ -122,7 +123,7 @@ inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words) {
         i += n;
     }
     if (result.reads == 0 || first_fn == 0 || main_fn == 0) return {};
-    result.at_end = ways_out == 1 && !no_end && (sinks || demote_fn != 0);
+    result.at_end = !behind_each && ways_out == 1 && !no_end && (sinks || demote_fn != 0);
 
     uint32_t next = words[3];
     std::vector<uint32_t> out;

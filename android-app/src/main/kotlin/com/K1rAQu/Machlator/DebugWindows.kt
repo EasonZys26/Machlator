@@ -51,6 +51,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_TEXBUF_CHECK", "1", str(R.string.turnip_shaders_check_the_range_of)),
             RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", str(R.string.the_game_s_compute_work_runs)),
             RuntimeSwitch("MACHLATOR_ROW_LOADS", "1", str(R.string.switch_row_loads)),
+            GameProfiles.isNintendo(java.io.File(setup.game.appDir)).let { itself ->
+                RuntimeSwitch("MACHLATOR_HONEST_NAN", if (itself) "0" else "1", str(if (itself) R.string.switch_honest_nan_on else R.string.switch_honest_nan), onByDefault = itself)
+            },
             forCronos("MACHLATOR_VOLUMES_DIRECT", "1", str(R.string.switch_volumes_direct), why = R.string.switch_on_with_turnip_830),
             RuntimeSwitch("MACHLATOR_ZONE_BLOCKS", "0", str(R.string.switch_zone_blocks)),
             RuntimeSwitch("MACHLATOR_JOIN_PASSES", "1", str(R.string.switch_join_passes)),

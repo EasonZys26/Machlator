@@ -348,12 +348,22 @@ bool fn_words_for_compile(const MlrMTLFunction* fn, std::vector<uint32_t>& words
     return ok;
 }
 
+#include "metal_runtime_refused_shader.inl"
+
 // The module to compile one pipeline stage from. A function that kept its module gives that one. A function whose
 // module lives on disk (module_on_disk) gets a module made from its words; it is added to `temp`, and the caller destroys
 // those after the pipeline is created. VK_NULL_HANDLE = no module (the caller's existing "no shader" path). Any thread;
 // touches nothing shared but the statistics.
 VkShaderModule fn_module_for_compile(MlrMTLFunction* fn, std::vector<VkShaderModule>& temp) {
     if (!fn) return VK_NULL_HANDLE;
+    if (fn->other_form.load(std::memory_order_acquire)) {
+        std::vector<uint32_t> words;
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (refused_shader::other_words(fn, words) && make_translated_module(words, &m) == VK_SUCCESS) {
+            temp.push_back(m);
+            return m;
+        }
+    }
     if (fn->module != VK_NULL_HANDLE || !fn->module_on_disk) return fn->module;
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     std::vector<uint32_t> words;
@@ -392,7 +402,8 @@ VaryingLink fn_varying_link(const MlrMTLFunction* vs, const MlrMTLFunction* fs) 
 std::atomic<uint64_t> g_stat_fn_moved{0};
 VkShaderModule fn_module_linked(MlrMTLFunction* fn, const VaryingLink& link, std::vector<VkShaderModule>& temp) {
     if (!fn || !link.changes_module() || !fn_has_module(fn) || !g_vk || g_vk->device() == VK_NULL_HANDLE) return fn_module_for_compile(fn, temp);
-    std::vector<uint32_t> words = fn->spirv;
+    std::vector<uint32_t> words;
+    if (!fn->other_form.load(std::memory_order_acquire) || !refused_shader::other_words(fn, words)) words = fn->spirv;
     if (words.empty() && !fn_words_for_compile(fn, words)) return fn_module_for_compile(fn, temp);
     const uint32_t moved = move_varying_outputs(words, link);
     const uint32_t added = fill_varying_outputs(words, link);
@@ -445,7 +456,7 @@ uint32_t note_varying_gap(MlrMTLFunction* vs, MlrMTLFunction* fs) {
 std::atomic<uint64_t> g_stat_fn_id_hits{0}, g_stat_fn_id_misses{0};
 bool fn_has_identifier(const MlrMTLFunction* fn) {
     return fn && fn->module == VK_NULL_HANDLE && fn->module_on_disk && fn->module_id_size != 0 && g_vk &&
-           g_vk->supports_module_identifiers();
+           !fn->other_form.load(std::memory_order_acquire) && g_vk->supports_module_identifiers();
 }
 // Points `s` at fn's identifier: s.module = null, `idci` chained in front of s.pNext. `idci` must outlive the call.
 void fn_stage_by_identifier(const MlrMTLFunction* fn, VkPipelineShaderStageCreateInfo& s,
@@ -971,6 +982,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
     // FAIL_ON_PIPELINE_COMPILE_REQUIRED; *id_miss = the cache did not have the pipeline (the caller compiles again
     // without by_id). Not used for stub stages and the experiments.
     bool id_miss = false;
+    VkResult refusal = VK_SUCCESS;  // what the driver said to the last pipeline it was to compile
     auto build_with_stages = [&](bool force_stub, bool by_id = false) -> VkPipeline {
         std::vector<VkShaderModule> temp_modules;
         VkPipelineShaderStageModuleIdentifierCreateInfoEXT vs_idci{}, fs_idci{};
@@ -1213,6 +1225,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
                      fn_name_or(fs_fn, "stub"), fn_words(fs_fn), fn_tag(fs_fn),
                      g_vk->pipeline_cache() != VK_NULL_HANDLE ? "on" : "off");
         }
+        refusal = res;
         if (res != VK_SUCCESS) return VK_NULL_HANDLE;
         g_pipelines_created.fetch_add(1, std::memory_order_relaxed);
         maybe_save_pipeline_cache();
@@ -1243,6 +1256,9 @@ VkPipeline compile_graphics_pipeline_for_rp(
     VkPipeline pipe =
         build_with_stages(false, /*by_id=*/!debug_fullscreen_vs && !null_fs && !raster_discard && !hot_dump);
     if (pipe == VK_NULL_HANDLE && id_miss) pipe = build_with_stages(false);  // not cached: compile from the modules
+    if (pipe == VK_NULL_HANDLE && !debug_fullscreen_vs && !null_fs && !raster_discard) {
+        pipe = refused_shader::build_other_form(vs_fn, fs_fn, refusal, [&] { return build_with_stages(false); });
+    }
     // A recorded state says nothing of the topology (triangles): one for lines or points would stand for a pipeline that
     // was not built.
     const bool as_recorded = !rasterization_enabled || t_variant_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1250,14 +1266,15 @@ VkPipeline compile_graphics_pipeline_for_rp(
         psolib_record_graphics(vs_fn, fs_of_game, rasterization_enabled, sig, blend, vin, depth_clamp, /*in_cache=*/true);
     }
     if (pipe == VK_NULL_HANDLE && no_stub_retry) {
-        MLR_LOGW(kTag, "vkCreateGraphicsPipelines failed (vs=%s, fs=%s); the caller keeps its pipeline",
-                 fn_name_or(vs_fn, "none"), fn_name_or(fs_fn, "none"));
+        MLR_LOGW(kTag, "vkCreateGraphicsPipelines failed (%d; vs=%s %s, fs=%s %s); the caller keeps its pipeline",
+                 static_cast<int>(refusal), fn_name_or(vs_fn, "none"), trace_fn_tag(vs_fn).c_str(), fn_name_or(fs_fn, "none"),
+                 trace_fn_tag(fs_fn).c_str());
         return VK_NULL_HANDLE;
     }
     if (pipe == VK_NULL_HANDLE) {
-        MLR_LOGW(kTag, "vkCreateGraphicsPipelines failed (vs=%s, fs=%s) -> retrying with stub stages",
-                 (vs_fn && !vs_fn->meta.name.empty()) ? vs_fn->meta.name.c_str() : "none",
-                 (fs_fn && !fs_fn->meta.name.empty()) ? fs_fn->meta.name.c_str() : "none");
+        MLR_LOGW(kTag, "vkCreateGraphicsPipelines failed (%d; vs=%s %s, fs=%s %s) -> stub stages: its draws show nothing",
+                 static_cast<int>(refusal), fn_name_or(vs_fn, "none"), trace_fn_tag(vs_fn).c_str(), fn_name_or(fs_fn, "none"),
+                 trace_fn_tag(fs_fn).c_str());
         pipe = build_with_stages(true);
     }
     return pipe;
@@ -1716,6 +1733,17 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
         const particles::Watch watch(fn->pack_key, fn, "the driver's compiler", ahead ? &fn->meta : nullptr);
         r = vkCreateComputePipelines(g_vk->device(), ahead ? into : g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
     }
+    if (r != VK_SUCCESS && !ahead && changed == VK_NULL_HANDLE && cpci.stage.module != VK_NULL_HANDLE) {
+        pipe = refused_shader::build_other_form(nullptr, fn, r, [&] {
+            VkPipeline p = VK_NULL_HANDLE;
+            cpci.stage.module = fn_module_for_compile(fn, temp_modules.v);
+            if (cpci.stage.module == VK_NULL_HANDLE) return p;
+            const DriverTurn turn;
+            const VkResult again = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &p);
+            return again == VK_SUCCESS ? p : VkPipeline(VK_NULL_HANDLE);
+        });
+        if (pipe != VK_NULL_HANDLE) r = VK_SUCCESS;
+    }
     g_hud_building_cs.fetch_sub(1, std::memory_order_relaxed);
     if (!ahead) g_pipeline_compile_depth.fetch_sub(1, std::memory_order_relaxed);
     inflight_end(inflight);
@@ -1728,8 +1756,8 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
                  !fn->meta.name.empty() ? fn->meta.name.c_str() : "cs", fn_words(fn), fn_tag(fn), x, y, z);
     }
     if (r != VK_SUCCESS) {
-        MLR_LOGE(kTag, "vkCreateComputePipelines failed (%d): fn=%s tg=%ux%ux%u%s", static_cast<int>(r),
-                 !fn->meta.name.empty() ? fn->meta.name.c_str() : "cs", x, y, z, fn_tag(fn));
+        MLR_LOGE(kTag, "vkCreateComputePipelines failed (%d): fn=%s %s tg=%ux%ux%u%s", static_cast<int>(r),
+                 !fn->meta.name.empty() ? fn->meta.name.c_str() : "cs", trace_fn_tag(fn).c_str(), x, y, z, fn_tag(fn));
         return VK_NULL_HANDLE;
     }
     if (ahead) return pipe;

@@ -206,6 +206,17 @@ bool aligned_word_loads();
 // before the first shader is translated.
 void set_const_hoist(bool on);
 bool const_hoist();
+// The same shader written another way, for a driver whose compiler refused the usual one: constants are loaded where they are
+// used, and helper pixels are kept behind each texture read by itself, so far fewer values live from one end of the shader to
+// the other. For the translations this thread makes while the object lives; a cache variant of its own (_f1).
+class OtherShaderForm {
+public:
+    OtherShaderForm();
+    ~OtherShaderForm();
+    OtherShaderForm(const OtherShaderForm&) = delete;
+    OtherShaderForm& operator=(const OtherShaderForm&) = delete;
+};
+bool other_shader_form();
 // Diagnostics only (no effect on the SPIR-V or the cache): the subgroup size translated fragment / compute shaders run
 // at (VkContext::translated_subgroup_size; 64 on every Adreno). Below 64 (ARM Mali: 16) every translated shader
 // with subgroup operations is checked against the translator's 64-lane wave / 32-lane SIMD-group model and logged
@@ -258,13 +269,24 @@ constexpr uint32_t kTranslatorAbSingleSample = 256u;
 //   kTranslatorAbOwnChecks (2026-12-24, MACHLATOR_FIELD_CHECKS=0): every field of a structured buffer's element is read behind
 //     its own bounds check, as the shader has it, and not behind one check for the element (air_field_checks.hpp).
 constexpr uint32_t kTranslatorAbOwnChecks = 512u;
+//   kTranslatorAbHonestNan (2026-12-24, MACHLATOR_HONEST_NAN): the shader says that not-a-number, the infinities and the sign
+//     of zero count (SignedZeroInfNanPreserve). That is Metal's MTLMathModeRelaxed / Safe; without it a driver may fold x - x
+//     to 0, x * 0 to 0 and a < min(a, b) to false, whatever x is (Mesa's rules for nnan / ninf / nsz). On by itself for apps
+//     packed by nxnative, whose shaders are a console's and are compiled as Relaxed; MACHLATOR_HONEST_NAN=0 turns it off, =1
+//     turns it on for any game. Left out where the device does not vouch for it (float_controls_preserve).
+constexpr uint32_t kTranslatorAbHonestNan = 1024u;
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
                                             kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar |
                                             kTranslatorAbRowLoads | kTranslatorAbSingleSample |
-                                            kTranslatorAbOwnChecks;
+                                            kTranslatorAbOwnChecks |
+                                            kTranslatorAbHonestNan;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
+// The float widths (bits 16 and 32) for which the device keeps NaN, the infinities and the sign of zero when a shader asks
+// (VkPhysicalDeviceVulkan12Properties shaderSignedZeroInfNanPreserveFloat16 / 32). 0 = none. Set before the first shader.
+void set_float_controls_preserve(uint32_t widths);
+uint32_t float_controls_preserve();
 // Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer
 // gets a VkBufferView in bindless binding kTexelBufferBinding at its slot, and its table entry carries kTexBufViewFlag;
 // reads of such buffers are OpImageFetch (air_lower_textures.cpp tb_fetch_fn). Off when the device lacks update-after-

@@ -439,6 +439,21 @@ bool ensure_bindless_infra() {
         }
     }
 
+    {
+        // Whether shaders may ask for NaN, the infinities and the sign of zero to be kept (kTranslatorAbHonestNan).
+        VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12, {}};
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p2);
+        const bool f32 = p12.shaderSignedZeroInfNanPreserveFloat32 != VK_FALSE;
+        // Apart from each other only where the driver allows it; the translator asks for both or for 32 bits alone.
+        const bool f16 = p12.shaderSignedZeroInfNanPreserveFloat16 != VK_FALSE;
+        set_float_controls_preserve((f32 ? 32u : 0u) | (f32 && f16 ? 16u : 0u));
+        if (g_debug_opts.translator_ab & kTranslatorAbHonestNan) {
+            MLR_LOGI(kTag, "Not-a-number and the infinities in shaders: %s (MTLMathModeRelaxed; MACHLATOR_HONEST_NAN=0: as "
+                     "the driver likes)", f32 ? f16 ? "kept, 32 and 16 bits" : "kept, 32 bits" : "the driver does not vouch for them");
+        }
+    }
+
     // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): set 2 = push-descriptor UBOs of [[buffer(0..7)]] (vertex /
     // compute: bindings 0-7, fragment: 8-15); set 1 stays empty (ray tracing layouts use it for structures, and their
     // kernels get no UBOs). Must be known before the first shader is translated (its own cache variant).

@@ -106,6 +106,8 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     const char* const made = std::getenv("MACHLATOR_FACTORY_OBJECTS");
     objc::set_fresh_objects_freed(!(made && made[0] == '0'));
     if (made && made[0] == '0') MLR_LOGW(kTag, "MACHLATOR_FACTORY_OBJECTS=0: data and texts made for the program are not freed, memory grows");
+    // Its shaders are a console's, which count on not-a-number and the infinities, and it has them compiled as Relaxed.
+    ::setenv("MACHLATOR_HONEST_NAN", "1", /*overwrite=*/0);
     out.path = plan.program;
     out.argv = plan.argv;
     out.gpu_in_game_memory = true;

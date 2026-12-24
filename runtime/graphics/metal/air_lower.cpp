@@ -882,6 +882,13 @@ void AirLowering::begin_entry_function() {
         }
     }
     if (fn.stage == ShaderStage::Compute) spv.add_execution_mode(main_id, 17 /* LocalSize */, {8, 8, 1});
+    if (translator_ab() & kTranslatorAbHonestNan) {
+        spv.add_extension("SPV_KHR_float_controls");
+        spv.add_capability(4466 /* SignedZeroInfNanPreserve */);
+        for (const uint32_t width : {32u, 16u}) {
+            if (float_controls_preserve() & width) spv.add_execution_mode(main_id, 4461 /* SignedZeroInfNanPreserve */, {width});
+        }
+    }
     // MLR_MESH_BEGIN
     mesh_execution_modes();
     // MLR_MESH_END
@@ -1174,7 +1181,7 @@ bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t
     // MLR_MESH_END
     if (!air::AirLowering(fn, out_spirv, out_error, linked, linked_uses).run()) return false;
     merge_image_fences_spirv(out_spirv);
-    if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) keep_helpers_through_reads(out_spirv);
+    if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) keep_helpers_through_reads(out_spirv, other_shader_form());
     return true;
 }
 

@@ -266,6 +266,8 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     std::vector<uint64_t> linked_keys;
     // Arm's Mali: what was found out about the kernel's barriers (group_parts::Rule); 0 = not looked at.
     std::atomic<uint8_t> group_rule{0};
+    // The driver refused its shader (metal_runtime_refused_shader.inl): it is compiled in its other form from then on.
+    std::atomic<bool> other_form{false};
     // Arm's Mali, MACHLATOR_PASS_OVERLAP: pass_overlap::Access bits; 0 = not looked at.
     std::atomic<uint8_t> memory_access{0};
     // particles::recognise: one of the kernels built before the start, and its key in their file.

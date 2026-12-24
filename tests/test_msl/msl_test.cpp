@@ -2384,6 +2384,78 @@ kernel void row_reads(constant Bone* bones [[buffer(0)]], constant Inst* inst [[
     EXPECT_LT(loads[1] + 25, loads[0]);
 }
 
+// Shaders that say NaN and the infinities count: the module asks for the widths the device vouches for, and is what it was otherwise
+TEST(MslToAir, HonestNanIsAskedOfTheDriver) {
+    const std::string src = R"(#include <metal_stdlib>
+using namespace metal;
+kernel void honest_nan(device float4* v [[buffer(0)]], device half4* h [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    float4 a = v[i];
+    v[i] = select(a - a, a * 0.0f, isnan(a)) + min(a, v[i + 1u]);
+    h[i] = h[i] * h[i + 1u] - h[i];
+}
+)";
+    const auto widths = [](const std::vector<uint32_t>& spv) {
+        uint32_t asked = 0;
+        for (size_t at = 5; at < spv.size(); at += spv[at] >> 16) {
+            if ((spv[at] & 0xFFFFu) == 16u /* OpExecutionMode */ && spv[at + 2] == 4461u) asked |= spv[at + 3];
+        }
+        return asked;
+    };
+    std::vector<uint32_t> plain;
+    // {asked for, vouched for, expected}
+    const uint32_t cases[][3] = {{0, 48, 0}, {1, 0, 0}, {1, 16, 0}, {1, 32, 32}, {1, 48, 48}};
+    for (const auto& c : cases) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        set_translator_ab(c[0] ? kTranslatorAbHonestNan : 0);
+        set_float_controls_preserve(c[1]);
+        std::vector<uint32_t> spv;
+        const std::string why = lower_and_write("honest_nan_" + std::to_string(c[2]), fn, mod, spv);
+        set_translator_ab(0);
+        set_float_controls_preserve(0);
+        ASSERT_EQ(why, "");
+        EXPECT_EQ(widths(spv), c[2]);
+        if (plain.empty()) plain = spv;
+        EXPECT_EQ(spv == plain, c[2] == 0);
+    }
+}
+
+// The form a refused shader is built in: valid, and without the word that keeps its helper pixels to the end
+TEST(MslToAir, OtherShaderFormIsValid) {
+    std::string src = R"(#include <metal_stdlib>
+using namespace metal;
+struct In { float4 p [[position]]; float2 uv; };
+fragment float4 other_form(In in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],
+                           constant float4* c [[buffer(0)]]) {
+    float4 sum = t.sample(s, in.uv);
+)";
+    for (int i = 0; i < 24; ++i) src += "    sum = sum * c[" + std::to_string(i) + "] + t.read(uint2(in.p.xy) + " + std::to_string(i) + "u);\n";
+    src += "    return sum;\n}\n";
+    std::vector<uint32_t> forms[2];
+    set_helper_texel_reads(true);
+    for (int other = 0; other < 2; ++other) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        std::string why;
+        if (other) {
+            const OtherShaderForm form;
+            EXPECT_TRUE(other_shader_form());
+            EXPECT_FALSE(const_hoist());
+            why = lower_and_write("other_form_1", fn, mod, forms[1]);
+        } else {
+            why = lower_and_write("other_form_0", fn, mod, forms[0]);
+        }
+        EXPECT_FALSE(other_shader_form());
+        if (!why.empty()) set_helper_texel_reads(false);
+        ASSERT_EQ(why, "");
+    }
+    set_helper_texel_reads(false);
+    EXPECT_NE(forms[0], forms[1]);
+}
 // A source as deep as they come compiles on whatever thread asks, and one past every measure is an error, not an overflow
 TEST(MslNesting, DeepSourcesCompileOrAreRefused) {
     const auto times = [](const std::string& s, int n) { std::string r; for (int i = 0; i < n; ++i) r += s; return r; };

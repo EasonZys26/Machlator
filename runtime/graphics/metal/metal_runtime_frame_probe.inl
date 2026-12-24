@@ -1617,6 +1617,21 @@ std::string log_dir() {
     return slash != std::string::npos && slash > 0 ? dir.substr(0, slash) : std::string();
 }
 
+// <log dir>/machlator_dump_shaders: tags of shaders ("cs:0cfe97d691a6", as in the "GPU top" lines), apart by blanks or lines.
+// The file is taken away, and the AIR and SPIR-V of each go to the dump folder.
+constexpr const char* kDumpCommandFile = "machlator_dump_shaders";
+void dump_asked_shaders(const std::string& dir) {
+    const std::string path = dir + "/" + kDumpCommandFile;
+    std::vector<std::string> tags;
+    {
+        std::ifstream f(path);
+        if (!f) return;
+        for (std::string tag; tags.size() < 64 && f >> tag;) tags.push_back(tag);
+    }
+    if (::unlink(path.c_str()) != 0) return;  // else it would be asked for twice a second
+    for (const std::string& tag : tags) dump_shader_by_tag(tag, "asked for");
+}
+
 // Watches <log dir>/machlator_probe twice a second: takes its first line as the label, deletes the file and asks
 // on_present for a probe.
 void poll_thread() {
@@ -1636,13 +1651,14 @@ void poll_thread() {
     const std::string path = dir + "/" + kCommandFile;
     const std::string rd_path = dir + "/" + kRdCommandFile;
     MLR_LOGI(kTag, "PROBE: on-demand frame probes: create %s (first line = label of the result); whole render targets "
-             "of a frame: %s; shaders to drop while the game runs: %s/%s", path.c_str(), rd_path.c_str(), dir.c_str(),
-             pass_skip::kFile);
+             "of a frame: %s; shaders to drop while the game runs: %s/%s; to write to a file: %s/%s", path.c_str(),
+             rd_path.c_str(), dir.c_str(), pass_skip::kFile, dir.c_str(), kDumpCommandFile);
     bool stopped = false;
     for (uint32_t n = 0;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         pass_skip::poll(dir);
         tex_dump::poll(dir);
+        dump_asked_shaders(dir);
         if (stopped) continue;
         if (n >= kMaxOnDemand) {
             MLR_LOGW(kTag, "PROBE: %u on-demand probes done, %s and %s are no longer watched", kMaxOnDemand,

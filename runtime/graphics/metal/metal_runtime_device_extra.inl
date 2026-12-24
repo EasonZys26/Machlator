@@ -319,7 +319,8 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     }
     objc::register_method(g_cls_texture, "iosurfacePlane", reinterpret_cast<IMP>(+[](void*, SEL) -> uint64_t { return 0; }));
 
-    // Compile options newer than fast math: like it, they do not change what the MSL compiler makes.
+    // Compile options newer than fast math: like it, they do not change what the MSL compiler makes. What Relaxed and Safe
+    // promise about not-a-number and the infinities is a mode of the whole run (kTranslatorAbHonestNan).
     if (objc::ObjcClass* co = objc::lookup_class("MTLCompileOptions")) {
         objc::register_method(co, "setPreserveInvariance:", reinterpret_cast<IMP>(+[](void*, SEL, bool) {}));
         objc::register_method(co, "setMathMode:", reinterpret_cast<IMP>(+[](void*, SEL, int64_t) {}));

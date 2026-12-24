@@ -1283,6 +1283,7 @@ std::atomic<uint32_t> g_texbuf_slots{kMaxTexBufSlots};  // set_texture_buffer_sl
 std::atomic<bool> g_texel_read_check{false};
 std::atomic<bool> g_helper_texel_reads{false};  // set_helper_texel_reads
 std::atomic<uint32_t> g_translator_ab{0};  // kTranslatorAb* bits (machlator_translator_ab)
+std::atomic<uint32_t> g_float_controls_preserve{0};
 
 // The cache variant suffix of this run ("" for Turnip without developer switches), see disk_cache_file.
 std::string disk_cache_variant_suffix() {
@@ -1321,12 +1322,13 @@ std::string disk_cache_variant_suffix() {
                        (fragment_barycentric() ? 0 : 524288);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
-    const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed) & kTranslatorAbCacheBits;
+    const uint32_t ab = translator_ab() & kTranslatorAbCacheBits;
     char suffix[40] = "";
     int n = 0;
     if (quirks != 0) n = std::snprintf(suffix, sizeof(suffix), "_q%d", quirks);
     if (env != 0) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_e%u", env);
-    if (ab != 0) std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_a%u", ab);
+    if (ab != 0) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_a%u", ab);
+    if (other_shader_form()) std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_f1");
     return suffix;
 }
 
@@ -1837,11 +1839,25 @@ bool aligned_word_loads() { return g_aligned_word_loads.load(std::memory_order_r
 
 void set_const_hoist(bool on) { g_const_hoist.store(on, std::memory_order_relaxed); }
 
-bool const_hoist() { return g_const_hoist.load(std::memory_order_relaxed); }
+bool const_hoist() { return g_const_hoist.load(std::memory_order_relaxed) && !other_shader_form(); }
+
+namespace {
+thread_local bool t_other_form = false;
+}  // namespace
+OtherShaderForm::OtherShaderForm() { t_other_form = true; }
+OtherShaderForm::~OtherShaderForm() { t_other_form = false; }
+bool other_shader_form() { return t_other_form; }
 
 void set_translator_ab(uint32_t mask) { g_translator_ab.store(mask, std::memory_order_relaxed); }
 
-uint32_t translator_ab() { return g_translator_ab.load(std::memory_order_relaxed); }
+uint32_t translator_ab() {
+    const uint32_t ab = g_translator_ab.load(std::memory_order_relaxed);
+    return (float_controls_preserve() & 32u) ? ab : ab & ~kTranslatorAbHonestNan;
+}
+
+void set_float_controls_preserve(uint32_t widths) { g_float_controls_preserve.store(widths, std::memory_order_relaxed); }
+
+uint32_t float_controls_preserve() { return g_float_controls_preserve.load(std::memory_order_relaxed); }
 
 void set_texture_buffer_slots(uint32_t slots) { g_texbuf_slots.store(slots, std::memory_order_relaxed); }
 
