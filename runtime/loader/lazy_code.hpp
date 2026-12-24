@@ -170,8 +170,10 @@ inline bool on_fault(const void* addr, bool write) {
     if (__atomic_load_n(&r->state[i], __ATOMIC_ACQUIRE) == kPresent) {
         // Another thread put it there between the fault and now. A fault that keeps coming at one place is not that.
         if (write) return false;
+        // (As many threads as begin in one function at the same moment may come here for one address, each once: the
+        // limit is far above any pool of threads, and an access that can never succeed still ends within milliseconds.)
         if (r->again_at.exchange(a, std::memory_order_relaxed) == a) {
-            if (r->again_n.fetch_add(1, std::memory_order_relaxed) >= 64) return false;
+            if (r->again_n.fetch_add(1, std::memory_order_relaxed) >= 4096) return false;
         } else {
             r->again_n.store(0, std::memory_order_relaxed);
         }
@@ -237,15 +239,24 @@ inline Added add(uintptr_t at, size_t len, int file, uint64_t file_off, size_t p
     int own_file = -1;
     bool ok = ftruncate(memory, static_cast<off_t>(len)) == 0;
     if (ok) {
-        // May this process run code from such memory at all? Asked on a scratch mapping, so that a "no" changes nothing.
+        // May this process run code from such memory at all, and fill it the way load() does? Asked on scratch mappings,
+        // so that a "no" changes nothing: a refusal found at the first use of a chunk would be a crash.
         void* probe = mmap(nullptr, chunk, PROT_NONE, MAP_SHARED, memory, 0);
         ok = probe != MAP_FAILED && mprotect(probe, chunk, PROT_READ | PROT_EXEC) == 0;
         if (probe != MAP_FAILED) munmap(probe, chunk);
+        void* fill = ok ? mmap(nullptr, chunk, PROT_READ | PROT_WRITE, MAP_SHARED, memory, 0) : MAP_FAILED;
+        ok = fill != MAP_FAILED;
+        if (ok) {
+            *static_cast<volatile char*>(fill) = 0;  // a page of zeros, which the first chunk's bytes replace later
+            munmap(fill, chunk);
+        }
     }
     if (ok) {
         state = mmap(nullptr, state_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);  // zeros: kAbsent
         own_file = fcntl(file, F_DUPFD_CLOEXEC, 0);
-        ok = state != MAP_FAILED && own_file >= 0;
+        char first = 0;  // the file is read through the kept descriptor, at its last byte too
+        ok = state != MAP_FAILED && own_file >= 0 && pread(own_file, &first, 1, static_cast<off_t>(file_off)) == 1 &&
+             pread(own_file, &first, 1, static_cast<off_t>(file_off + len - 1)) == 1;
     }
     Added result = Added::kCopy;
     if (ok) {

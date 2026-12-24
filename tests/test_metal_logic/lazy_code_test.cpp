@@ -217,16 +217,24 @@ int main() {
               static_cast<unsigned long long>(st.loads), chunks);
     }
 
-    // A file that ends inside the code: the chunk cannot be read, the access is not run again.
+    // A file that ends inside the code is not taken at all: the range stays ordinary memory for the loader's copy.
+    // One that is cut short while the game runs: the chunk cannot be read, the access is not run again.
     {
         char path2[] = "/tmp/mlr_lazy_code_XXXXXX";
         const int fd2 = mkstemp(path2);
         std::vector<uint8_t> half(kLen / 2, 0x11);
         CHECK(write(fd2, half.data(), half.size()) == static_cast<ssize_t>(half.size()), "write the short file");
         auto* code2 = static_cast<uint8_t*>(reserve(kLen));
+        CHECK(lc::add(reinterpret_cast<uintptr_t>(code2), kLen, fd2, 0, kPage) == lc::Added::kCopy, "a file too short is refused");
+        code2[kLen - 1] = 9;
+        CHECK(code2[kLen - 1] == 9 && lc::stats().images == 1, "and its range is still ordinary memory");
+        CHECK(write(fd2, half.data(), half.size()) == static_cast<ssize_t>(half.size()), "the file's other half");
         CHECK(lc::add(reinterpret_cast<uintptr_t>(code2), kLen, fd2, 0, kPage) == lc::Added::kLazy, "second image");
         CHECK(code2[100] == 0x11, "its first half reads");
+        CHECK(ftruncate(fd2, static_cast<off_t>(kLen / 2)) == 0, "the file is cut short");
+        CHECK(!lc::failed_at(code2 + kLen - 1), "not failed before anybody asked");
         CHECK(!lc::on_fault(code2 + kLen - 1, false), "past the file's end: no");
+        CHECK(lc::failed_at(code2 + kLen - 1) && !lc::failed_at(code2 + 100) && !lc::failed_at(&fd2), "the crash report can say why");
         CHECK(lc::stats().failed == 1 && lc::stats().images == 2, "counted");
         // The image goes (a library that failed to load).
         lc::remove(reinterpret_cast<uintptr_t>(code2), kLen);
