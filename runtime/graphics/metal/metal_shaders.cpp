@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1366,6 +1367,12 @@ bool disk_cache_load(const std::string& path, const MetallibFunction& fn, const 
         if (read_cached_spirv(with_words, words)) {
             ok = words.size() == h.spirv_words && words_hash(words) == h.spirv_hash;
         } else {
+            // There and not to be opened (no descriptor left, no memory): nothing is known against either file.
+            if (FILE* w = std::fopen(with_words.c_str(), "rb")) {
+                std::fclose(w);
+            } else if (errno != ENOENT) {
+                return false;
+            }
             // That file goes too, and is not named again: disk_cache_store looks at its size only, and this function would be
             // translated anew at every start.
             ok = false;

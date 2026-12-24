@@ -159,6 +159,15 @@ int main(int argc, char** argv) {
     for (int i : {0, 1, 2}) make(f[static_cast<size_t>(i)]);
     get_shader_disk_cache_stats(hits2, stores2);
     check(hits2 == hits + 3 && stores2 == stores, "and nothing is translated any more");
+    // There and not to be opened (here a link to itself; on a phone, no descriptor left): it is not this one's to delete.
+    const std::string shared = make(f[1]).info.cache_path;
+    fs::rename(shared, shared + ".away");
+    std::error_code no_links;  // a Windows account without the right to make them
+    fs::create_symlink(shared, shared, no_links);
+    const Made meanwhile = no_links ? one : make(f[1]);
+    check(meanwhile.ok && meanwhile.words == one.words && (no_links || fs::is_symlink(fs::symlink_status(shared))), "words that cannot be opened: translated again, nothing deleted");
+    fs::rename(shared + ".away", shared);
+    check(make(f[0]).info.cache_path == shared && read_cached_spirv(shared, back) && back == one.words, "and there for the others afterwards");
     fs::remove(make(f[1]).info.cache_path);
     const Made alone = make(f[1]);
     check(alone.ok && alone.words == one.words && size_of(alone.info.cache_path) > one.words.size() * 4, "words that are gone: the function gets them itself");
