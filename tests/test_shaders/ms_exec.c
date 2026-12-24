@@ -1,7 +1,7 @@
 /* Multisampling as the Metal runtime does it, on a Vulkan driver of this PC.
  *   ms_exec <ms_vertex.spv> <ms_fragment.spv> <ms_read.spv> <out.bin>
  * A pass with four samples a pixel draws a triangle, resolves its colour itself and stores the samples; an empty pass then
- * resolves the depth (msaa_resolve::depth_pass), vkCmdResolveImage resolves the colour once more; a kernel reads the single
+ * resolves the depth (msaa_resolve::pass_alone), vkCmdResolveImage resolves the colour once more; a kernel reads the single
  * samples. out.bin: the kernel's 16 floats a pixel, the colour resolved by the pass, by the command, the resolved depth.
  * For tests/test_msl/multisample_exec.py. */
 #define _GNU_SOURCE

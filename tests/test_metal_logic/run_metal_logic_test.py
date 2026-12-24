@@ -31,6 +31,7 @@ TESTS = {
     "group_rules": ["tests/test_metal_logic/group_rules_test.cpp"],
     "group_size": ["tests/test_metal_logic/group_size_test.cpp"],
     "scene_detail": ["tests/test_metal_logic/scene_detail_test.cpp"],
+    "format_rules": ["tests/test_metal_logic/format_rules_test.cpp"],
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
     "map_packer": ["tests/test_metal_logic/map_packer_test.cpp"],

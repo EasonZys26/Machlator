@@ -271,15 +271,18 @@ VkImage image_for(const MlrMTLTexture* tex) {
     return img.image;
 }
 
-// The single-sampled image a multisampled one is resolved into first where its resolve texture has another format or size
-// (msaa_resolve::store): kept and destroyed like the shadow of a 3D texture. VK_NULL_HANDLE when it cannot be made.
+// The single-sampled image a multisampled one is resolved into first where its resolve texture has another format or size, or
+// a stencil to be kept (msaa_resolve::): kept and destroyed like the shadow of a 3D texture. VK_NULL_HANDLE when it cannot be
+// made.
 VkImage flat_for(const MlrMTLTexture* ms, VkFormat fmt) {
     std::lock_guard lock(g_mtx);
     if (auto it = g_images.find(ms->vk_img.image); it != g_images.end()) return it->second.image;
     vk::VkAllocatedImage img{};
+    const bool depth = vk_format_is_depth(fmt);  // a pass writes it
     if (!g_vk->create_image(ms->vk_img.width, ms->vk_img.height, 1, ms->vk_img.array_layers, fmt,
-                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                            VK_IMAGE_ASPECT_COLOR_BIT, img)) {
+                            (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT) |
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, img)) {
         img = vk::VkAllocatedImage{};
     }
     g_images.emplace(ms->vk_img.image, img);
@@ -290,7 +293,7 @@ VkImageView view_for(VkImage shadow, VkFormat fmt, uint32_t plane, uint32_t n) {
     std::lock_guard lock(g_mtx);
     const auto key = std::make_tuple(shadow, plane, n);
     if (auto it = g_views.find(key); it != g_views.end()) return it->second;
-    VkImageView v = create_2d_array_view(shadow, fmt, VK_IMAGE_ASPECT_COLOR_BIT, 1, n, 0, plane,
+    VkImageView v = create_2d_array_view(shadow, fmt, vk_attachment_aspect(fmt), 1, n, 0, plane,
                                          n > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
     if (v != VK_NULL_HANDLE) g_views.emplace(key, v);
     return v;
@@ -439,10 +442,11 @@ VkImageView view_inside(const MlrMTLRenderCommandEncoder::MsaaResolve& r, VkForm
     return e.width == ext.width && e.height == ext.height && got >= r.layers ? v : VK_NULL_HANDLE;
 }
 
-// A render pass that draws nothing: it loads the samples of a depth image and resolves them at its end. Vulkan has no command
-// for that. Kept for the run (a few combinations of formats).
-VkRenderPass depth_pass(const vk::VkAllocatedImage& si, const vk::VkAllocatedImage& di, VkImageLayout src_home,
-                        VkImageLayout dst_home, uint32_t filter) {
+// A render pass that draws nothing: it loads the samples of an attachment and resolves them at its end
+// (format_rules::make_resolve_pass). Vulkan has no command for depth, and the one for colours takes the image's format, not the
+// view's. Kept for the run (a few combinations of formats).
+VkRenderPass pass_alone(const MlrMTLRenderCommandEncoder::MsaaResolve& r, VkImageLayout src_home, VkImageLayout dst_after,
+                        bool with_stencil) {
     static const auto s_create = reinterpret_cast<PFN_vkCreateRenderPass2>(vkGetDeviceProcAddr(g_vk->device(), "vkCreateRenderPass2"));
     static const VkPhysicalDeviceDepthStencilResolveProperties s_props = [] {
         VkPhysicalDeviceDepthStencilResolveProperties p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
@@ -452,86 +456,56 @@ VkRenderPass depth_pass(const vk::VkAllocatedImage& si, const vk::VkAllocatedIma
         return p;
     }();
     if (!s_create) return VK_NULL_HANDLE;
-    VkResolveModeFlagBits mode = filter == 1 ? VK_RESOLVE_MODE_MIN_BIT : filter == 2 ? VK_RESOLVE_MODE_MAX_BIT : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-    const bool stencil = vk_format_has_stencil(di.format);
-    if (!(s_props.supportedDepthResolveModes & mode) || (stencil && !s_props.independentResolve)) mode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    format_rules::ResolvePass want;
+    want.src = r.src->vk_img.format;
+    want.dst = r.dst->vk_img.format;
+    want.samples = r.src->vk_img.samples;
+    want.src_layout = src_home;
+    want.dst_layout = dst_after;
+    if (vk_format_is_depth(want.dst)) want.modes = format_rules::depth_modes(s_props, want.dst, r.filter, with_stencil);
     static std::mutex s_mtx;
-    static std::map<std::array<uint32_t, 6>, VkRenderPass> s_passes;
-    const std::array<uint32_t, 6> key{static_cast<uint32_t>(si.format), si.samples, static_cast<uint32_t>(di.format),
-                                      static_cast<uint32_t>(src_home), static_cast<uint32_t>(dst_home), static_cast<uint32_t>(mode)};
+    static std::map<std::array<uint32_t, 7>, VkRenderPass> s_passes;
+    const std::array<uint32_t, 7> key{static_cast<uint32_t>(want.src), want.samples, static_cast<uint32_t>(want.dst),
+                                      static_cast<uint32_t>(src_home), static_cast<uint32_t>(dst_after),
+                                      static_cast<uint32_t>(want.modes.depth), static_cast<uint32_t>(want.modes.stencil)};
     std::lock_guard lock(s_mtx);
     if (auto it = s_passes.find(key); it != s_passes.end()) return it->second;
-    VkAttachmentDescription2 ads[2]{{VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2}, {VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2}};
-    ads[0].format = si.format;
-    ads[0].samples = static_cast<VkSampleCountFlagBits>(si.samples);
-    ads[0].loadOp = ads[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    ads[0].storeOp = ads[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-    ads[0].initialLayout = ads[0].finalLayout = src_home;
-    ads[1].format = di.format;
-    ads[1].samples = VK_SAMPLE_COUNT_1_BIT;
-    ads[1].loadOp = ads[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    ads[1].storeOp = ads[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-    ads[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ads[1].finalLayout = dst_home;
-    VkAttachmentReference2 refs[2]{{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2}, {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2}};
-    for (uint32_t i = 0; i < 2; ++i) {
-        refs[i].attachment = i;
-        refs[i].layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    }
-    VkSubpassDescriptionDepthStencilResolve rs{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE};
-    rs.depthResolveMode = mode;
-    rs.stencilResolveMode = stencil ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
-    rs.pDepthStencilResolveAttachment = &refs[1];
-    VkSubpassDescription2 sub{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2};
-    sub.pNext = &rs;
-    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.pDepthStencilAttachment = &refs[0];
-    // The resolve itself counts as colour attachment output (Vulkan, "Render Pass Multisample Resolve Operations").
-    constexpr VkPipelineStageFlags kStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    constexpr VkAccessFlags kOwn = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    VkSubpassDependency2 deps[2]{{VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2}, {VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2}};
-    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    deps[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    deps[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    deps[0].dstStageMask = kStages;
-    deps[0].dstAccessMask = kOwn;
-    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    deps[1].srcStageMask = kStages;
-    deps[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    deps[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    deps[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    VkRenderPassCreateInfo2 ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2};
-    ci.attachmentCount = 2;
-    ci.pAttachments = ads;
-    ci.subpassCount = 1;
-    ci.pSubpasses = &sub;
-    ci.dependencyCount = 2;
-    ci.pDependencies = deps;
     VkRenderPass rp = VK_NULL_HANDLE;
-    if (s_create(g_vk->device(), &ci, nullptr, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
+    if (format_rules::make_resolve_pass(s_create, g_vk->device(), want, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
     s_passes.emplace(key, rp);
     return rp;
 }
 
-// The samples of a depth attachment into its resolve texture, both in their home layouts. Null = done, else why not.
-const char* store_depth(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolve& r) {
+// The samples of an attachment into its resolve texture by a pass of its own, both in their home layouts. Null = done, else
+// why not.
+const char* store_by_pass(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolve& r) {
     const VkImageLayout src_home = tex_home_layout(r.src), dst_home = tex_home_layout(r.dst);
-    if (!vk_format_is_depth(r.dst->vk_img.format)) return "the resolve texture is no depth texture";
+    const VkFormat sf = r.src->vk_img.format, df = r.dst->vk_img.format;
+    if (vk_format_is_depth(sf) ? !format_rules::depth_formats_fit(sf, df) : sf != df) return "the resolve texture has another format";
+    const VkImageUsageFlags att = vk_format_is_depth(df) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (r.dst->vk_usage != 0 && !(r.dst->vk_usage & att)) return "the resolve texture is no attachment";
     if (r.src_mip < r.src->view_base_mip || r.src_layer < r.src->view_base_layer || r.dst_mip < r.dst->view_base_mip ||
         r.dst_layer < r.dst->view_base_layer) {
         return "level or slice outside the view";
     }
     VkExtent2D se{}, de{};
     uint32_t sn = 1, dn = 1;
-    const VkImageView views[2] = {
+    VkImageView views[2] = {
         render_target_view(r.src, r.src_mip - r.src->view_base_mip, r.src_layer - r.src->view_base_layer, se, r.layers, 0, &sn),
         render_target_view(r.dst, r.dst_mip - r.dst->view_base_mip, r.dst_layer - r.dst->view_base_layer, de, r.layers, 0, &dn)};
     if (views[0] == VK_NULL_HANDLE || views[1] == VK_NULL_HANDLE) return "no attachment view";
     if (se.width != de.width || se.height != de.height) return "sizes differ";
-    const VkRenderPass rp = depth_pass(r.src->vk_img, r.dst->vk_img, src_home, dst_home, r.filter);
-    const VkFramebuffer fb = rp == VK_NULL_HANDLE ? VK_NULL_HANDLE : framebuffer_for(rp, se, std::min(sn, dn), views, 2);
+    const uint32_t layers = std::min(sn, dn);
+    const bool with_stencil = r.stencil && (r.stencil_action == 2 || r.stencil_action == 3);
+    VkImage aside = VK_NULL_HANDLE;
+    if (format_rules::depth_goes_aside(df, with_stencil)) {
+        if (r.src_mip != 0) return "a level of a multisampled texture";
+        aside = shadow3d::flat_for(r.src, sf);
+        views[1] = aside == VK_NULL_HANDLE ? VK_NULL_HANDLE : shadow3d::view_for(aside, sf, r.src_layer, layers);
+        if (views[1] == VK_NULL_HANDLE) return "no image to resolve it into";
+    }
+    const VkRenderPass rp = pass_alone(r, src_home, aside != VK_NULL_HANDLE ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : dst_home, with_stencil);
+    const VkFramebuffer fb = rp == VK_NULL_HANDLE ? VK_NULL_HANDLE : framebuffer_for(rp, se, layers, views, 2);
     if (fb == VK_NULL_HANDLE) return "the driver makes no pass for it";
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = rp;
@@ -539,16 +513,30 @@ const char* store_depth(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncode
     bi.renderArea.extent = se;
     vkCmdBeginRenderPass(cb->cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdEndRenderPass(cb->cmd);
+    if (aside != VK_NULL_HANDLE) {  // the pass's end made it visible to copies
+        const auto& di = r.dst->vk_img;
+        const VkImageAspectFlags both = vk_attachment_aspect(df);
+        cmd_transition_image(cb->cmd, di.image, both, di.mip_levels, di.array_layers, dst_home, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy c{};
+        c.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, r.src_layer, layers};
+        c.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, r.dst_mip, r.dst_layer, layers};
+        c.extent = {se.width, se.height, 1};
+        vkCmdCopyImage(cb->cmd, aside, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        cmd_transition_image(cb->cmd, di.image, both, di.mip_levels, di.array_layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_home);
+    }
     set_layout(r.dst->vk_img, dst_home);
     return nullptr;
 }
 
-// setColorStoreAction:atIndex: / setDepthStoreAction: on the encoder of the pass (the parallel root for a sub-encoder).
+// setColorStoreAction:atIndex: / setDepthStoreAction: / setStencilStoreAction: on the encoder of the pass (the parallel root
+// for a sub-encoder).
 void set_action(MlrMTLRenderCommandEncoder* enc, uint64_t index, uint64_t action) {
     if (enc && enc->parallel_child && enc->parallel_root) enc = enc->parallel_root;
     if (!enc) return;
     for (uint32_t i = 0; i < enc->resolve_n; ++i) {
-        if (enc->resolves[i].index == index) enc->resolves[i].action = action;
+        auto& r = enc->resolves[i];
+        if (r.index == index) r.action = action;
+        if (index == MlrMTLRenderCommandEncoder::kStencilResolve && r.stencil) r.stencil_action = action;
     }
 }
 
@@ -598,19 +586,33 @@ void store(MlrMTLCommandBuffer* cb, const MlrMTLRenderCommandEncoder::MsaaResolv
     const uint32_t sw = std::max(1u, si.width >> r.src_mip), sh = std::max(1u, si.height >> r.src_mip);
     const uint32_t dw = std::max(1u, di.width >> r.dst_mip), dh = std::max(1u, di.height >> r.dst_mip);
     const bool same_size = sw == dw && sh == dh;
-    const bool copy_ok = same_size && (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
-    const bool blit_ok = !s_depth && !d_depth && (vk_format_features(si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-                         (vk_format_features(di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    // What commands see of the two is the images' own formats, not the views'.
+    const VkFormat sfmt = image_format(src), dfmt = image_format(dst);
+    const bool blit_ok = !s_depth && !d_depth && (vk_format_features(sfmt) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                         (vk_format_features(dfmt) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    // The drawable of a game may be the screen's image itself, which is RGBA8: BGRA8 samples copied into it as bits had red
+    // and blue swapped.
+    const bool screen_convert = !r.inside && screen_copy_converts(src, sfmt, dst, dfmt, blit_ok);
+    const bool copy_ok = same_size && !screen_convert &&
+                         (si.format == di.format || (sbb == dbb && sbd == dbd && !s_depth && !d_depth));
     if (!copy_ok && !blit_ok && !(s_depth && si.samples > 1)) return skip("formats can be neither copied nor blitted");
     const bool samples = si.samples > 1 && !r.inside;
     const uint32_t layers = std::min({std::max(1u, r.layers), si.array_layers - r.src_layer, di.array_layers - r.dst_layer});
     const char* how = r.inside ? "the pass itself" : samples ? "a resolve" : copy_ok ? "a copy" : "a blit";
-    if (samples && s_depth) {
-        if (const char* why = store_depth(cb, r)) return skip(why);
-    } else if (!r.inside) {
+    // Depth has no command. Neither has a view of another format than its image: the command would take the mean of an sRGB
+    // view's encoded values, where the pass itself takes that of the colours. (Not into the screen's image, whose commands
+    // below are the ones that wait for it.)
+    bool by_pass = samples && (s_depth || (same_size && si.format != sfmt && si.format == di.format && !dst->is_swapchain_image));
+    if (by_pass) {
+        const char* why = store_by_pass(cb, r);
+        if (why && s_depth) return skip(why);
+        by_pass = !why;
+        if (by_pass) how = "a pass of its own";
+    }
+    if (!r.inside && !by_pass) {
     // Straight into the resolve texture where the two images allow it, else through an image of the source's kind.
-    const bool direct = samples && same_size && image_format(src) == image_format(dst);
-    const VkImage flat = samples && !direct ? shadow3d::flat_for(src, image_format(src)) : VK_NULL_HANDLE;
+    const bool direct = samples && same_size && sfmt == dfmt;
+    const VkImage flat = samples && !direct ? shadow3d::flat_for(src, sfmt) : VK_NULL_HANDLE;
     if (samples && !direct && flat == VK_NULL_HANDLE) return skip("no image to resolve it into");
     if (flat != VK_NULL_HANDLE) how = "a resolve and a conversion";
     const VkImageAspectFlags saspect = vk_attachment_aspect(si.format);
@@ -832,10 +834,17 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         }
         return true;
     };
-    // One sample count for the whole pass, the first attachment's: Metal asks for that, and so does Vulkan. Two counts are
-    // left when a format had no multisampling (ms_image_samples).
+    // One sample count for the whole pass (format_rules::pass_samples): two are left when a format had no multisampling
+    // (ms_image_samples).
+    auto count_samples = [&](const MlrMTLRenderPassColorAttachment* a) {
+        if (a && a->texture && a->texture->vk_img.view != VK_NULL_HANDLE) {
+            sig.samples = format_rules::pass_samples(sig.samples, a->texture->vk_img.samples);
+        }
+    };
+    for (uint32_t i = 0; rpd->color_attachments && i < kMaxColorAttachments; ++i) count_samples(rpd->color_attachments->atts[i]);
+    count_samples(rpd->depth_attachment);
+    count_samples(rpd->stencil_attachment);
     auto samples_fit = [&](const MlrMTLTexture* tex) {
-        if (!have_ext) sig.samples = tex->vk_img.samples;
         if (tex->vk_img.samples == sig.samples) return true;
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -1304,6 +1313,8 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             r.layers = fb_layers;
             r.filter = static_cast<uint32_t>(da->depth_resolve_filter);
             r.action = da->store_action;
+            r.stencil = sa && sa->resolve_texture == da->resolve_texture;
+            r.stencil_action = sa ? sa->store_action : 0;
             enc->resolves[enc->resolve_n++] = r;
         }
     }

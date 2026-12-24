@@ -195,6 +195,7 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // action and follows setColorStoreAction:atIndex: / setDepthStoreAction: (Unity leaves MTLStoreActionUnknown in the
     // descriptor and names the real action before endEncoding); 2 / 3 at the end of the pass = resolve.
     static constexpr uint32_t kDepthResolve = kMaxColorAttachments;  // MsaaResolve::index of the depth attachment
+    static constexpr uint32_t kStencilResolve = kDepthResolve + 1;   // names MsaaResolve::stencil_action (set_action)
     struct MsaaResolve {
         MlrMTLTexture* src = nullptr;
         MlrMTLTexture* dst = nullptr;
@@ -202,6 +203,8 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
         uint32_t src_mip = 0, src_layer = 0, dst_mip = 0, dst_layer = 0;  // absolute, inside the images
         uint32_t layers = 1;
         uint32_t filter = 0;  // of depth: MTLMultisampleDepthResolveFilter
+        bool stencil = false;  // of depth: the stencil attachment has the same resolve texture
+        uint64_t stencil_action = 0;  // its store action, like `action`
         bool inside = false;  // the render pass resolves it itself, at its end
         uint64_t action = 0;
     };
