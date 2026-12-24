@@ -282,6 +282,48 @@ void on_game_code_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
 
 game::ImageHookRegistration g_registration(&on_game_code_mapped);
 
+// --- Mono games ------------------------------------------------------------------------------------------------------
+// A Unity game on Mono (Risk of Rain 2, a Windows game converted to a Mac build) has Rewired as managed code, and the
+// controller is read by Unity's own player (UnityPlayer.dylib) from the HID queue it creates itself. So here:
+//  - the pad is there from Unity's first look (point 1), whoever's code made the call: UnityPlayer.dylib stands for the
+//    game. A helper plugin that asks GameController for the profile before the first press would otherwise make the
+//    runtime keep the HID pad hidden for good, and the game would get no controller at all;
+//  - the HID pad lists its buttons and axes in the order of a Windows XInput pad (see set_hid_xinput_button_order), which
+//    is what the "Xbox 360 Controller" definition of such a game's Rewired is made for. In the order of the
+//    360Controller driver (d-pad first) the d-pad presses A and the face buttons do nothing.
+// A Mono game that ships Rewired's native macOS plugin (point 3) does not need this and would have to be told apart
+// from here (a setting per game would be the way).
+uintptr_t g_player_lo = 0, g_player_hi = 0;  // UnityPlayer.dylib
+bool g_mono_seen = false;
+bool g_mono_enabled = false;
+
+void enable_mono_pad() {
+    if (g_mono_enabled || !g_mono_seen || !g_player_hi) return;
+    g_mono_enabled = true;
+    g_lo = g_player_lo;
+    g_hi = g_player_hi;
+    frameworks::set_hid_game_hooks([](const void* caller) { return in_game_code(caller); }, [](const void*) {});
+    frameworks::set_hid_xinput_button_order(true);
+    MLR_LOGI(kTag, "Mono game: the HID pad is offered from the first look and listed in XInput order");
+}
+
+void on_mono_image_mapped(loader::LoadedImage& img, const game::RunnerConfig&) {
+    const std::string& path = img.parsed.path;
+    const size_t slash = path.rfind('/');
+    const std::string file = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    if (file == "UnityPlayer.dylib") {
+        g_player_lo = img.span_start;
+        g_player_hi = img.span_start + img.span_size;
+    } else if (file == "libmonobdwgc-2.0.dylib") {
+        g_mono_seen = true;
+    } else {
+        return;
+    }
+    enable_mono_pad();
+}
+
+game::ImageHookRegistration g_mono_registration(&on_mono_image_mapped);
+
 // 3. Rewired's native plugin (Rewired_MacOS.bundle: Mono and IL2CPP games alike) installs GameController handlers and
 //    has a -setPlayerIndex: wrapper it never calls, so the input stayed held for good and the pad did nothing (issue 29,
 //    found with Vampire Survivors). macOS delivers input without a player index; once the plugin is mapped the pad is

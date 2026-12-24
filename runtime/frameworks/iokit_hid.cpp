@@ -313,6 +313,17 @@ constexpr ButtonDef kButtons[] = {
     {kVgpY, 4, 31},
 };
 constexpr size_t kButtonCount = sizeof(kButtons) / sizeof(kButtons[0]);
+// The same buttons (same usages, same report bits) in the order of a Windows XInput pad: only the order of the
+// elements changes, so the order a game numbers the buttons by.
+constexpr ButtonDef kButtonsXInput[kButtonCount] = {
+    {kVgpA, 1, 28},          {kVgpB, 2, 29},          {kVgpX, 3, 30},      {kVgpY, 4, 31},
+    {kVgpLeftShoulder, 5, 24}, {kVgpRightShoulder, 6, 25}, {kVgpOptions, 10, 21}, {kVgpMenu, 9, 20},
+    {kVgpLeftThumbstickButton, 7, 22}, {kVgpRightThumbstickButton, 8, 23},
+    {kVgpDpadUp, 12, 16},    {kVgpDpadRight, 15, 19}, {kVgpDpadDown, 13, 17}, {kVgpDpadLeft, 14, 18},
+    {kVgpHome, 11, 26},
+};
+std::atomic<bool> g_xinput_order{false};
+const ButtonDef* buttons() { return g_xinput_order.load(std::memory_order_relaxed) ? kButtonsXInput : kButtons; }
 enum AxisIndex { kAxLT = 0, kAxRT, kAxLX, kAxLY, kAxRX, kAxRY, kAxisCount };
 struct AxisDef {
     uint32_t usage, bit, size;
@@ -323,6 +334,19 @@ constexpr AxisDef kAxes[kAxisCount] = {
     {0x30, 48, 16, -32768, 32767}, {0x31, 64, 16, -32768, 32767},
     {0x33, 80, 16, -32768, 32767}, {0x34, 96, 16, -32768, 32767},
 };
+
+// The axes of a Windows XInput pad as Unity numbers them: left stick X, Y, the two triggers as one axis (right trigger
+// positive: the 16 bits where the trigger bytes are), right stick X, Y, and the d-pad as two axes (X: right positive,
+// Y: up positive), which is where a Rewired "Xbox 360 Controller" for Unity input takes its D-Pad buttons from.
+constexpr size_t kMaxAxisCount = 7;
+constexpr AxisDef kAxesXInput[kMaxAxisCount] = {
+    {0x30, 48, 16, -32768, 32767}, {0x31, 64, 16, -32768, 32767},
+    {0x32, 32, 16, -32768, 32767},
+    {0x33, 80, 16, -32768, 32767}, {0x34, 96, 16, -32768, 32767},
+    {0x35, 112, 16, -32768, 32767}, {0x36, 128, 16, -32768, 32767},
+};
+const AxisDef* axis_defs() { return g_xinput_order.load(std::memory_order_relaxed) ? kAxesXInput : kAxes; }
+size_t axis_count() { return g_xinput_order.load(std::memory_order_relaxed) ? kMaxAxisCount : static_cast<size_t>(kAxisCount); }
 
 // Standard HID Hat Switch value (0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW, 8=centered/null).
 int64_t hat_value(uint32_t buttons) {
@@ -395,10 +419,12 @@ DeviceObj* device_locked() {
     app->collection_type = kCollectionApplication;
     d->elements.push_back(app);
     uint32_t cookie = 2;
-    for (const ButtonDef& b : kButtons) {
+    for (size_t i = 0; i < kButtonCount; ++i) {
+        const ButtonDef& b = buttons()[i];
         d->elements.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, b.usage, 0, 1, 1, b.bit));
     }
-    for (const AxisDef& a : kAxes) {
+    for (size_t i = 0; i < axis_count(); ++i) {
+        const AxisDef& a = axis_defs()[i];
         d->elements.push_back(new_element(cookie++, kTypeMisc, kUsagePageDesktop, a.usage, a.lmin, a.lmax, a.size, a.bit));
     }
     // Mirror the D-pad as a standard HID Hat Switch (usage 0x39, logical 0..7, null=8) so callers
@@ -654,13 +680,22 @@ void put_bits(Report& r, uint32_t bit, uint32_t size, int64_t v) {
 void hid_gamepad_feed(const VirtualGamepadState& st) {
     if (!g_cls_device) return;  // not registered (Cyberpunk's set)
     // Element values of this state.
-    int64_t nv[kButtonCount + kAxisCount + 1];
-    for (size_t i = 0; i < kButtonCount; ++i) nv[i] = (st.buttons >> kButtons[i].vgp) & 1u;
-    const float axes[kAxisCount] = {st.lt, st.rt, st.lx, -st.ly, st.rx, -st.ry};  // HID: +Y down
-    for (int a = 0; a < kAxisCount; ++a) nv[kButtonCount + a] = axis_value(kAxes[a], axes[a]);
-    nv[kButtonCount + kAxisCount] = hat_value(st.buttons);
+    int64_t nv[kButtonCount + kMaxAxisCount + 1];
+    for (size_t i = 0; i < kButtonCount; ++i) nv[i] = (st.buttons >> buttons()[i].vgp) & 1u;
+    const bool xin = g_xinput_order.load(std::memory_order_relaxed);
+    const float axes[kMaxAxisCount] = {st.lt, st.rt, st.lx, -st.ly, st.rx, -st.ry, 0.0f};  // HID: +Y down
+    const auto pressed = [&](int bit) { return static_cast<float>((st.buttons >> bit) & 1u); };
+    const float axes_xin[kMaxAxisCount] = {st.lx, -st.ly, st.rt - st.lt, st.rx, -st.ry,
+                                           pressed(kVgpDpadRight) - pressed(kVgpDpadLeft),
+                                           pressed(kVgpDpadUp) - pressed(kVgpDpadDown)};
+    const AxisDef* ad = axis_defs();
+    const size_t n_axes = axis_count();
+    for (size_t a = 0; a < n_axes; ++a) nv[kButtonCount + a] = axis_value(ad[a], xin ? axes_xin[a] : axes[a]);
+    // The hat switch (Java games) comes after the axes; the XInput layout has none: its d-pad is two axes.
+    const size_t n_values = kButtonCount + n_axes + (xin ? 0 : 1);
+    if (!xin) nv[kButtonCount + kAxisCount] = hat_value(st.buttons);
     bool any = st.buttons != 0;
-    for (int a = 0; a < kAxisCount; ++a) any = any || std::llabs(nv[kButtonCount + a]) > (kAxes[a].lmin < 0 ? 8000 : 30);
+    for (size_t a = 0; a < n_axes; ++a) any = any || std::llabs(nv[kButtonCount + a]) > (ad[a].lmin < 0 ? 8000 : 30);
 
     std::vector<const Scheduled*> to_signal;
     {
@@ -687,12 +722,12 @@ void hid_gamepad_feed(const VirtualGamepadState& st) {
         DeviceObj* d = device_locked();
         const uint64_t ts = darwin_mach_absolute_time();
         bool changed = false;
-        for (size_t i = 0; i < kButtonCount + kAxisCount + 1 && 1 + i < d->elements.size(); ++i) {
+        for (size_t i = 0; i < n_values && 1 + i < d->elements.size(); ++i) {
             ElementObj* e = d->elements[1 + i];
             if (e->value == nv[i]) continue;
             changed = true;
             e->value = nv[i];
-            if (1 + i != kHatElementOffset) {
+            if (xin || 1 + i != kHatElementOffset) {
                 put_bits(d->report, e->bit_offset, e->report_size, nv[i]);
             }
             release(e->value_obj_old);
@@ -1394,6 +1429,7 @@ void set_remove_all(void* s) {
 
 void set_gamepad_present(bool present) { g_pad_present.store(present, std::memory_order_release); }
 bool gamepad_present() { return g_pad_present.load(std::memory_order_acquire); }
+void set_hid_xinput_button_order(bool on) { g_xinput_order.store(on, std::memory_order_relaxed); }
 void set_hid_game_hooks(bool (*pad_from_start)(const void*), void (*values_taken)(const void*)) {
     g_pad_from_start.store(pad_from_start, std::memory_order_release);
     g_values_taken.store(values_taken, std::memory_order_release);

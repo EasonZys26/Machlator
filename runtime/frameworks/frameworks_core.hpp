@@ -219,6 +219,11 @@ bool gamepad_present();
 // at `caller` opens a HID manager that looks for controllers; true = a controller that is present is shown at once, not
 // with the player's first press. `values_taken(cb)`: the game's queue callback `cb` has just run, on this thread.
 void set_hid_game_hooks(bool (*pad_from_start)(const void* caller), void (*values_taken)(const void* cb));
+// The order of the HID pad's buttons and axes (what a game numbers them by): false = the 360Controller driver's (d-pad
+// first, A B X Y last), true = that of a Windows XInput pad (A B X Y LB RB Back Start LS RS, d-pad up right down left;
+// left stick X Y, both triggers as one axis, right stick X Y, d-pad X Y as two axes), for a library whose hardware
+// definition of an "Xbox 360 Controller" is made for that. To be set before the pad is first used.
+void set_hid_xinput_button_order(bool on);
 // Whether the game has read the virtual controller through GameController (-extendedGamepad, -physicalInputProfile,
 // -capture): the HID pad is then not shown, or every press would reach the game twice.
 bool gc_gamepad_read_by_game();
