@@ -99,6 +99,10 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   pipeline cache kept between starts.
 - **Custom Vulkan drivers.** Install Mesa **Turnip** or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
 - **In-game overlay.** HUD (FPS, temperatures, CPU / GPU / RAM load) and live settings.
+- **Start from a frontend.** Beacon and other Android frontends can start a game of the library by its id (usually the
+  "Bundle id" in the game's **Details**):
+  `am start -n com.K1rAQu.Machlator/com.K1rAQu.Machlator.LaunchGameActivity -e game_id <id>`
+  (the part before the `/` is the package name of the APK you installed, see **Install and update** below)
 - English, Ukrainian and Russian interface.
 
 ## Requirements

@@ -80,6 +80,14 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen"
             android:windowSoftInputMode="stateHidden" />
 
+        <!-- Starts a game by its id for other apps (frontends such as Beacon); shows nothing itself. singleTask: it always
+             comes up in the launcher's own task, above whatever is open there, never in the task of the app that asked. -->
+        <activity
+            android:name=".LaunchGameActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.NoDisplay" />
+
         <!-- The editor of a game's on-screen layout, without the game: always on its side, as the layout is used. -->
         <activity
             android:name=".LayoutEditActivity"
