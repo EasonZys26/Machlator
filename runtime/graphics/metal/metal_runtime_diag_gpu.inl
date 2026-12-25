@@ -397,6 +397,7 @@ std::vector<SlowUnit> g_ts_slowest;  // top distinct units of the current window
 double g_ts_window_gpu_ms = 0.0;      // sum of command buffer GPU spans (guarded by g_ts_mtx)
 uint64_t g_ts_window_cbs = 0;
 double g_ts_window_max_cb_ms = 0.0;
+GpuPauses g_ts_pauses;  // where no timed unit ran, between the command buffers of the timed frames (guarded by g_ts_mtx)
 std::atomic<uint64_t> g_gpu_busy_ns_total{0};  // all command buffer GPU spans (HUD GPU load when kgsl is closed)
 // Per-shader aggregate of EVERY timed unit of the window (not only the slowest ones): where the GPU time goes.
 struct ProfileAgg {
@@ -963,6 +964,7 @@ void gpu_timing_collect(uint64_t submit_seq) {
     // Every unit's description, for the per-shader aggregate (profile_unit_key).
     std::vector<std::pair<double, std::string>> all;
     all.reserve(units.size());
+    std::vector<GpuPauses::Piece> pieces;  // the units between two waits for an event: unit k ran from ts[k] to ts[k + 1]
     {
         std::lock_guard lock(g_trace_mtx);
         for (const auto& [ms, s] : units) {
@@ -972,6 +974,16 @@ void gpu_timing_collect(uint64_t submit_seq) {
             } else {
                 all.emplace_back(ms, desc.substr(0, 240));
             }
+        }
+        const auto name = [&](size_t k) {
+            int cat = 0;
+            return profile_unit_key(g_bc_desc[units[k].second % kBcSlots], cat).substr(0, 120);
+        };
+        size_t begin = 0;
+        for (size_t k = 0; k <= units.size(); ++k) {
+            if (k != units.size() && g_bc_desc[units[k].second % kBcSlots] != kEventWaitUnit) continue;
+            if (k > begin) pieces.push_back({ts[begin], ts[k], name(begin), name(k - 1)});
+            begin = k + 1;
         }
     }
     // Sampled profiling: one frame in kProfileEvery carries timestamps; scale to an every-frame estimate.
@@ -986,6 +998,7 @@ void gpu_timing_collect(uint64_t submit_seq) {
     }
     std::lock_guard lock(g_ts_mtx);
     g_ts_window_gpu_ms += cb_ms;
+    for (GpuPauses::Piece& p : pieces) g_ts_pauses.add(std::move(p), 20 * slack);  // 20 ms: another timed frame
     g_ts_window_max_cb_ms = std::max(g_ts_window_max_cb_ms, cb_ms);
     ++g_ts_window_cbs;
     for (const auto& [ms, desc] : all) {
@@ -1034,8 +1047,10 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
     std::unordered_map<std::string, RtAgg> rt;
     double gpu_ms, max_cb, cat_ms[3];
     uint64_t cbs, cat_n[3];
+    GpuPauses::Window pauses;
     {
         std::lock_guard lock(g_ts_mtx);
+        pauses = g_ts_pauses.take();
         top.swap(g_ts_slowest);
         agg.swap(g_ts_agg);
         rt.swap(g_ts_rt);
@@ -1064,6 +1079,21 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
              "other %.2f ms (%.1f units)",
              cat_ms[0] / fdiv, static_cast<double>(cat_n[0]) / fdiv, cat_ms[1] / fdiv,
              static_cast<double>(cat_n[1]) / fdiv, cat_ms[2] / fdiv, static_cast<double>(cat_n[2]) / fdiv);
+    if (pauses.frames != 0) {
+        const double per = g_ts_period_ns * 1e-6 / pauses.frames;
+        MLR_LOGI(kTag, "GPU pauses: %.1f ms/frame (%.0f%% of the %.1f ms from the first unit of a frame to its last) with no timed "
+                 "unit running, in %.1f places a frame (%u timed frames): barriers and submissions between command buffers, and work "
+                 "that is not timed",
+                 static_cast<double>(pauses.paused) * per,
+                 pauses.whole != 0 ? 100.0 * static_cast<double>(pauses.paused) / static_cast<double>(pauses.whole) : 0.0,
+                 static_cast<double>(pauses.whole) * per, static_cast<double>(pauses.pauses) / pauses.frames, pauses.frames);
+        for (size_t i = 0; i < std::min<size_t>(8, pauses.rows.size()); ++i) {
+            const GpuPauses::Row& r = pauses.rows[i];
+            MLR_LOGI(kTag, "  GPU pause %zu: %.2f ms/frame x%.1f/frame max %.2f ms: %s", i + 1, static_cast<double>(r.sum) * per,
+                     static_cast<double>(r.count) / pauses.frames, static_cast<double>(r.longest) * g_ts_period_ns * 1e-6,
+                     r.where.c_str());
+        }
+    }
     std::vector<std::pair<std::string, ProfileAgg>> rows(agg.begin(), agg.end());
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
     const double total = cat_ms[0] + cat_ms[1] + cat_ms[2];
