@@ -72,6 +72,7 @@ extern "C" int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr* attr, int
 extern "C" int darwin_pthread_create(pthread_t* thread, const DarwinPthreadAttr* attr, void* (*start)(void*), void* arg);
 extern "C" int darwin_pthread_get_qos_class_np(pthread_t thr, int* qos, int* rel);
 extern "C" unsigned darwin_if_nametoindex(const char* name);  // darwin_sysctl_env.cpp
+extern "C" int darwin_sysctlnametomib(const char* name, int* mibp, size_t* sizep);  // darwin_sysctl_env.cpp
 extern "C" void darwin_qos_note_main_thread();
 }  // namespace machlator::darwin
 
@@ -3325,10 +3326,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         return kKernFailure;
     });
     reg(sys, "_exc_server", +[](const void*, void*) -> int { return 0; });  // no Mach exception message ever comes
-    reg(sys, "_sysctlnametomib", +[](const char*, int*, size_t*) -> int {
-        set_err(2);  // ENOENT: callers fall back to sysctlbyname
-        return -1;
-    });
+    reg(sys, "_sysctlnametomib", &darwin_sysctlnametomib);
     // Vouchers (QoS / importance tracking that follows work between processes): none here.
     reg(sys, "_voucher_adopt", +[](void*) -> void* { return nullptr; });
     reg(sys, "_os_release", +[](void* obj) {

@@ -346,6 +346,7 @@ struct MType {
     TexKind tex = TexKind::T2D;
     uint32_t as = 0;   // BufRef / BufPtr: 1 device, 2 constant, 3 threadgroup, 6 object_data
     bool mat = false;  // Array: a matrix floatCxR, n columns of type elem (floatR), column-major as in Metal
+    bool packed = false;  // Vector: packed_<T>N: the scalar's alignment and a tightly packed store size (12 for float3)
 };
 
 struct TemplateArgs {
@@ -498,7 +499,8 @@ private:
 
     int intern(const MType& t) {
         const uint32_t key[] = {static_cast<uint32_t>(t.k), static_cast<uint32_t>(t.s), t.n, static_cast<uint32_t>(t.elem),
-                                static_cast<uint32_t>(t.sid), static_cast<uint32_t>(t.tex), t.as, t.mat ? 1u : 0u};
+                                static_cast<uint32_t>(t.sid), static_cast<uint32_t>(t.tex), t.as, t.mat ? 1u : 0u,
+                                t.packed ? 1u : 0u};
         if (const uint32_t* id = type_keys_.find(key, std::size(key))) return static_cast<int>(*id);
         types_.push_back(t);
         const int id = static_cast<int>(types_.size() - 1);
@@ -512,12 +514,13 @@ private:
         t.s = s;
         return intern(t);
     }
-    int t_vec(SK s, uint32_t n) {
+    int t_vec(SK s, uint32_t n, bool packed = false) {
         if (n == 1) return t_scalar(s);
         MType t;
         t.k = MType::Vector;
         t.s = s;
         t.n = n;
+        t.packed = packed;
         return intern(t);
     }
     int t_array(int elem, uint32_t n) {
@@ -697,10 +700,10 @@ private:
             base = n == 1 ? el : t_vec(sk(el), static_cast<uint32_t>(n));
         } else if (numeric_type_from_name(r.name, base)) {
         } else if (r.name.rfind("packed_", 0) == 0 && numeric_type_from_name(r.name.substr(7), base) &&
-                   (width(base) == 2 || width(base) == 4)) {
-            // packed_float4 / packed_half2 / packed_uint4 ...: the same bytes and the same stride as the plain
-            // vector (only 3-wide packed vectors are smaller); the lower alignment matters in a struct only, where
-            // collect_structs refuses them. Civilization VI 1.4.6: `device packed_float4 *f4dp`.
+                   width(base) >= 2 && width(base) <= 4) {
+            // packed_float3 / packed_int3 / packed_half2 ...: the scalar's alignment and no tail padding, so a
+            // packed_float3 field is 12 bytes at offset 4 rather than 16 at offset 16 (see air_layout.cpp).
+            base = t_vec(sk(base), width(base), true);
         } else if (r.name == "atomic_uint" || r.name == "atomic_int") {
             // Same storage as uint / int; Metal allows only the atomic_*_explicit functions on them (call_builtin).
             base = t_scalar(r.name == "atomic_uint" ? SK::UInt : SK::Int);
@@ -812,10 +815,11 @@ private:
     uint32_t a_half() {
         return air_intern({AirType::Half}, [](AirType& t) { t.bits = 16; });
     }
-    uint32_t a_vec(uint32_t elem, uint32_t n) {
-        return air_intern({AirType::Vector, n, elem}, [&](AirType& t) {
+    uint32_t a_vec(uint32_t elem, uint32_t n, bool packed = false) {
+        return air_intern({AirType::Vector, n, elem, packed ? 1u : 0u}, [&](AirType& t) {
             t.count = n;
             t.elems = {elem};
+            t.packed = packed;
         });
     }
     uint32_t a_arr(uint32_t elem, uint32_t n) {
@@ -856,7 +860,7 @@ private:
         switch (x.k) {
             case MType::Void: return a_void();
             case MType::Scalar: return a_scalar(x.s);
-            case MType::Vector: return a_vec(a_scalar(x.s), x.n);
+            case MType::Vector: return a_vec(a_scalar(x.s), x.n, x.packed);
             case MType::Array: return a_arr(air_t(x.elem), x.n);
             case MType::Struct: {
                 StructInfo& si = structs_[static_cast<size_t>(x.sid)];
@@ -1397,6 +1401,19 @@ private:
 
     RVal convert(RVal x, int to, SrcLoc l) {
         if (x.t == to) return x;
+        // packed vector <-> plain vector: the same lanes in registers, a different AIR type only for the memory
+        // layout (alignment / stride) of struct fields, so the value is rebuilt with the target type.
+        if (is_num(x.t) && is_num(to) && sk(x.t) == sk(to) && width(x.t) == width(to) &&
+            ty(x.t).packed != ty(to).packed) {
+            if (is_const(x.v)) return {make_vec_const(to, const_comps(x.v, x.t)), to};
+            const uint32_t at = air_t(to);
+            uint32_t agg = c_undef(at);
+            const uint32_t st = a_scalar(sk(to));
+            for (uint32_t k = 0; k < width(to); ++k) {
+                agg = i_insertval(agg, i_extract(x.v, c_i32(k), st), k, at);
+            }
+            return {agg, to};
+        }
         if (is_ptr_t(to) && is_num(x.t) && width(x.t) == 1 && is_int_sk(sk(x.t)) && is_const(x.v) && cnum(x.v, sk(x.t)).i == 0) {
             return {c_null(air_t(to)), to};  // nullptr
         }
@@ -2176,10 +2193,6 @@ int Compiler::member_type(const StructMember& mb) {
         // is never dereferenced).
         t = t_vec(SK::UInt, 2);
     } else {
-        if (!ptr && n.rfind("packed_", 0) == 0) {
-            // A packed vector's alignment is its scalar's: in a struct, its offset is not a plain vector's.
-            fail(mb.loc, "struct member of type " + n + " is not supported");
-        }
         t = resolve_type(mb.type);
     }
     const MType mt = ty(t);
@@ -5046,8 +5059,8 @@ LV Compiler::eval_place(const Expr& e) {
             if (auto ta = type_alias_.find(n); ta != type_alias_.end() && is_num(ta->second)) ct = ta->second;
             if (n == "vec" && !callee.cast_type().name.empty()) ct = resolve_type(callee.cast_type());  // vec<T, N>(...)
             if (ct < 0 && n.rfind("packed_", 0) == 0 && numeric_type_from_name(n.substr(7), ct) &&
-                width(ct) != 2 && width(ct) != 4) {
-                ct = -1;  // packed_float3(...): not the plain vector (resolve_type)
+                width(ct) >= 2 && width(ct) <= 4) {
+                ct = t_vec(sk(ct), width(ct), true);  // packed_float3(...)
             }
             if (ct >= 0 || numeric_type_from_name(n, ct) || matrix_type_from_name(n, ct)) {
                 std::vector<RVal> args;

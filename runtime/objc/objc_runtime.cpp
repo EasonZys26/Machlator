@@ -2751,13 +2751,19 @@ ObjcClass* rt_objc_allocateClassPair(ObjcClass* superclass, const char* name, si
     ObjcClass* super = superclass ? normalize_class(superclass) : nullptr;
     const size_t size = (super ? super->instance_size : sizeof(ObjcObject)) + extra_bytes;
     ObjcClass* cls = register_class(name, super, size);
+    if (cls) cls->dynamic_unregistered = true;
     MLR_LOGI(kTag, "objc_allocateClassPair(%s, \"%s\", extra %zu) -> %p (instance size %zu), caller=%p",
              super && super->name ? super->name : "nil", name, extra_bytes, static_cast<void*>(cls), size,
              __builtin_return_address(0));
     return cls;
 }
 void rt_objc_registerClassPair(ObjcClass* cls) {
-    MLR_LOGI(kTag, "objc_registerClassPair(%s)", cls && cls->name ? cls->name : "nil");
+    ObjcClass* c = cls && is_host_class(cls) ? normalize_class(cls) : nullptr;
+    if (c) {
+        std::lock_guard lock(g_objc_mtx);
+        c->dynamic_unregistered = false;
+    }
+    MLR_LOGI(kTag, "objc_registerClassPair(%s)", c && c->name ? c->name : "nil");
 }
 // class_addMethod: NO when the class itself already implements the selector (a superclass's method is overridden).
 bool rt_class_addMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types) {
@@ -3553,6 +3559,104 @@ void* refl_class_createInstance(ObjcClass* cls, size_t extra_bytes) {
     if (!c) return nullptr;
     return alloc_object(c, std::max(c->instance_size, sizeof(ObjcObject)) + extra_bytes);
 }
+// --- Instance variables added at run time (class_addIvar) --------------------------------------------------------
+// A class made with objc_allocateClassPair may take ivars until objc_registerClassPair. Each is placed after the
+// superclass's ivars and the ivars already added, aligned as the caller asks (log2, as objc/runtime.h defines), and
+// the instance size is rounded up to a pointer boundary as in objc4. Names and type encodings are copied: the caller's
+// strings (Rust CString in objc2's ClassBuilder) do not outlive the call.
+ObjcIvar* refl_ivar_find_own(ObjcClass* c, const char* name) {
+    if (!c || !name) return nullptr;
+    for (ObjcIvar& iv : c->ivars) {
+        if (iv.name && std::strcmp(iv.name, name) == 0) return &iv;
+    }
+    return nullptr;
+}
+bool refl_class_addIvar(ObjcClass* cls, const char* name, size_t size, uint8_t alignment, const char* types) {
+    if (!cls || !is_host_class(cls) || !name || !*name) return false;
+    ObjcClass* c = normalize_class(cls);
+    if (!c || c->is_metaclass || c->from_game) return false;
+    ObjcClass* const inside = c;
+    std::lock_guard lock(g_objc_mtx);
+    if (!c->dynamic_unregistered) return false;  // as objc4: only before objc_registerClassPair
+    if (c->live.load(std::memory_order_relaxed) != 0) return false;
+    if (refl_ivar_find_own(c, name)) return false;
+    for (const auto& entry : g_classes) {
+        ObjcClass* other = entry.second;
+        if (other == c) continue;
+        for (ObjcClass* s = other->superclass; s; s = s->superclass) {
+            if (s == c) return false;  // a subclass already has the old size
+        }
+    }
+    const uint8_t log2_align = std::min<uint8_t>(alignment, 20);
+    const size_t align = size_t{1} << log2_align;
+    const size_t offset = (c->instance_size + align - 1) & ~(align - 1);
+    ObjcIvar iv;
+    iv.name = strdup(name);
+    iv.type = types ? strdup(types) : nullptr;
+    iv.offset = static_cast<ptrdiff_t>(offset);
+    iv.size = size;
+    iv.alignment = log2_align;
+    c->ivars.push_back(iv);
+    c->instance_size = (offset + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+    const size_t new_size = c->instance_size;
+    MLR_LOGI(kTag, "class_addIvar(%s, %s, size %zu, align 2^%u, \"%s\") -> %p offset %zu (instance size %zu), caller=%p",
+             c->name ? c->name : "?", name, size, log2_align, types ? types : "", static_cast<void*>(inside), offset,
+             new_size, __builtin_return_address(0));
+    return true;
+}
+ObjcIvar* refl_class_getInstanceVariable(ObjcClass* cls, const char* name) {
+    if (!cls || !is_host_class(cls) || !name) return nullptr;
+    ObjcClass* c = normalize_class(cls);
+    std::lock_guard lock(g_objc_mtx);
+    for (int depth = 0; c && is_host_class(c) && depth < 64; c = normalize_class(c->superclass), ++depth) {
+        if (ObjcIvar* iv = refl_ivar_find_own(c, name)) return iv;
+    }
+    return nullptr;
+}
+void* refl_class_copyIvarList(ObjcClass* cls, unsigned int* out_count) {
+    ObjcClass* c = cls && is_host_class(cls) ? normalize_class(cls) : nullptr;
+    if (!c) {
+        if (out_count) *out_count = 0;
+        return nullptr;
+    }
+    std::lock_guard lock(g_objc_mtx);
+    const size_t n = c->ivars.size();
+    if (out_count) *out_count = static_cast<unsigned int>(n);
+    if (n == 0) return nullptr;
+    auto** list = static_cast<ObjcIvar**>(std::calloc(n + 1, sizeof(ObjcIvar*)));
+    for (size_t i = 0; i < n; ++i) list[i] = &c->ivars[i];
+    return list;
+}
+const char* refl_ivar_getName(ObjcIvar* iv) { return iv ? iv->name : nullptr; }
+const char* refl_ivar_getTypeEncoding(ObjcIvar* iv) { return iv ? iv->type : nullptr; }
+ptrdiff_t refl_ivar_getOffset(ObjcIvar* iv) { return iv ? iv->offset : 0; }
+void* refl_object_getIvar(void* obj, ObjcIvar* iv) {
+    if (!obj || !iv || iv->offset < 0 || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    void* value = nullptr;
+    std::memcpy(&value, static_cast<uint8_t*>(obj) + iv->offset, sizeof(value));
+    return value;
+}
+void refl_object_setIvar(void* obj, ObjcIvar* iv, void* value) {
+    if (!obj || !iv || iv->offset < 0 || !is_valid_heap_objc_ptr(obj)) return;
+    std::memcpy(static_cast<uint8_t*>(obj) + iv->offset, &value, sizeof(value));
+}
+ObjcIvar* refl_object_getInstanceVariable(void* obj, const char* name, void** out) {
+    if (out) *out = nullptr;
+    if (!obj || !name || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    ObjcClass* c = rt_object_getClass(obj);
+    ObjcIvar* iv = refl_class_getInstanceVariable(c, name);
+    if (iv && out) *out = refl_object_getIvar(obj, iv);
+    return iv;
+}
+void* refl_object_setInstanceVariable(void* obj, const char* name, void* value) {
+    if (!obj || !name || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    ObjcClass* c = rt_object_getClass(obj);
+    ObjcIvar* iv = refl_class_getInstanceVariable(c, name);
+    if (!iv) return nullptr;
+    void* old = refl_object_getIvar(obj, iv);
+    refl_object_setIvar(obj, iv, value);
+    return old;
+}
 void refl_objc_removeAssociatedObjects(void* obj) {
     if (obj) drop_associations(static_cast<ObjcObject*>(obj));
 }
@@ -3708,10 +3812,10 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_class_getClassMethod", &refl_class_getClassMethod);
     reg("_class_copyMethodList", &refl_class_copyMethodList);
     reg("_class_createInstance", &refl_class_createInstance);
-    reg("_class_addIvar", +[](ObjcClass*, const char*, size_t, uint8_t, const char*) -> bool { return false; });  // none is added
-    reg("_class_getInstanceVariable", +[](ObjcClass*, const char*) -> void* { return nullptr; });
+    reg("_class_addIvar", &refl_class_addIvar);
+    reg("_class_getInstanceVariable", &refl_class_getInstanceVariable);
     reg("_class_getClassVariable", +[](ObjcClass*, const char*) -> void* { return nullptr; });
-    reg("_class_copyIvarList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
+    reg("_class_copyIvarList", &refl_class_copyIvarList);
     reg("_class_getIvarLayout", +[](ObjcClass*) -> const uint8_t* { return nullptr; });
     reg("_class_setIvarLayout", +[](ObjcClass*, const uint8_t*) {});
     reg("_class_getWeakIvarLayout", +[](ObjcClass*) -> const uint8_t* { return nullptr; });
@@ -3740,9 +3844,9 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     });
     reg("_class_copyProtocolList", +[](ObjcClass*, unsigned int* out) -> void* { return refl_empty_list(out); });
     reg("_class_getImageName", +[](ObjcClass*) -> const char* { return nullptr; });
-    reg("_ivar_getName", +[](void*) -> const char* { return nullptr; });
-    reg("_ivar_getOffset", +[](void*) -> ptrdiff_t { return 0; });
-    reg("_ivar_getTypeEncoding", +[](void*) -> const char* { return nullptr; });
+    reg("_ivar_getName", &refl_ivar_getName);
+    reg("_ivar_getOffset", &refl_ivar_getOffset);
+    reg("_ivar_getTypeEncoding", &refl_ivar_getTypeEncoding);
     reg("_method_getName", &refl_method_getName);
     reg("_method_getImplementation", &refl_method_getImplementation);
     reg("_method_setImplementation", &refl_method_setImplementation);
@@ -3773,13 +3877,10 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
         c = c ? normalize_class(c) : nullptr;
         return static_cast<uint8_t*>(obj) + (c ? c->instance_size : sizeof(ObjcObject));
     });
-    reg("_object_getIvar", +[](void*, void*) -> void* { return nullptr; });
-    reg("_object_setIvar", +[](void*, void*, void*) {});
-    reg("_object_getInstanceVariable", +[](void*, const char*, void** out) -> void* {
-        if (out) *out = nullptr;
-        return nullptr;
-    });
-    reg("_object_setInstanceVariable", +[](void*, const char*, void*) -> void* { return nullptr; });
+    reg("_object_getIvar", &refl_object_getIvar);
+    reg("_object_setIvar", &refl_object_setIvar);
+    reg("_object_getInstanceVariable", &refl_object_getInstanceVariable);
+    reg("_object_setInstanceVariable", &refl_object_setInstanceVariable);
     reg("_property_getName", +[](void*) -> const char* { return nullptr; });
     reg("_property_getAttributes", +[](void*) -> const char* { return nullptr; });
     reg("_property_copyAttributeList", +[](void*, unsigned int* out) -> void* { return refl_empty_list(out); });

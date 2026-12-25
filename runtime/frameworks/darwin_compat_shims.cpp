@@ -27,6 +27,8 @@
 #include <sys/system_properties.h>
 #include <android/choreographer.h>
 #include <android/looper.h>
+#include <linux/membarrier.h>
+#include <sys/syscall.h>
 #endif
 
 #include <algorithm>
@@ -80,6 +82,16 @@ extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
 extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long flags);
+// LLVM libunwind's C API, linked into this library with libc++abi (the same unwinder macho_unwind.cpp feeds the
+// mapped Mach-O images). CoreCLR's SEH unwinder (PAL_VirtualUnwind) asks libSystem for these.
+extern "C" int unw_getcontext(void*);
+extern "C" int unw_init_local(void*, void*);
+extern "C" int unw_step(void*);
+extern "C" int unw_get_reg(void*, int, uintptr_t*);
+extern "C" int unw_get_fpreg(void*, int, double*);
+extern "C" int unw_set_reg(void*, int, uintptr_t);
+extern "C" int unw_set_fpreg(void*, int, double);
+extern "C" int unw_is_signal_frame(void*);
 extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller);  // darwin_memory.cpp
 extern "C" void darwin_set_en0_address(const uint8_t* address);                      // darwin_sysctl_env.cpp
 extern "C" void darwin_note_vm_deallocate(void* p, size_t len);
@@ -1097,11 +1109,63 @@ int compat_task_info(uint32_t, int flavor, uint32_t* info, uint32_t* count) {
              caller_text(__builtin_return_address(0)).c_str());
     return kKernInvalidArgument;
 }
+// task_threads(task, &threads, &count): every thread of this task as a Mach port. Here a thread port is simply its
+// Linux tid (see mach_thread_info / thread_suspend in darwin_libsystem_ext.cpp), so enumerate /proc/self/task. The
+// caller releases the array with vm_deallocate, which is munmap here: allocate with mmap, not malloc.
+// CoreCLR's thread manager (Thread::GetThreads / GC suspension on macOS) calls this at startup and treats a failure as
+// fatal (Slay the Spire 2 2026-12-25: "task_threads: not supported (KERN_FAILURE)" followed by abort).
 int compat_task_threads(uint32_t, void** list, uint32_t* count) {
-    if (list) *list = nullptr;
-    if (count) *count = 0;
-    UE4_ONCE("task_threads", "not supported (KERN_FAILURE)");
-    return kKernFailure;
+    if (!list || !count) return kKernInvalidArgument;
+    *list = nullptr;
+    *count = 0;
+    DIR* dir = ::opendir("/proc/self/task");
+    if (!dir) return kKernFailure;
+    std::vector<uint32_t> tids;
+    while (struct dirent* e = ::readdir(dir)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char* end = nullptr;
+        const unsigned long tid = std::strtoul(e->d_name, &end, 10);
+        if (end && *end == 0 && tid > 0) tids.push_back(static_cast<uint32_t>(tid));
+    }
+    ::closedir(dir);
+    if (tids.empty()) return kKernFailure;
+    std::sort(tids.begin(), tids.end());
+    const size_t bytes = tids.size() * sizeof(uint32_t);
+    const size_t page = static_cast<size_t>(::getpagesize());
+    const size_t alloc = std::max(page, (bytes + page - 1) & ~(page - 1));
+    void* mem = ::mmap(nullptr, alloc, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return kKernFailure;
+    std::memcpy(mem, tids.data(), bytes);
+    *list = mem;
+    *count = static_cast<uint32_t>(tids.size());
+    MLR_LOGI(kTag, "task_threads -> %u thread(s) (%zu bytes)", *count, bytes);
+    return kKernSuccess;
+}
+
+// thread_get_register_pointer_values(thread, &sp, &count, values): the thread's stack pointer and the registers that
+// could hold pointers, for conservative stack scanning. CoreCLR's FlushProcessWriteBuffers (minipal
+// memorybarrierprocesswide.c) calls it once per thread from task_threads to make every core execute a memory barrier.
+// A Mach thread is a Linux tid here. On the calling thread's turn, issue Android's process-wide barrier (membarrier);
+// the other entries only need to report success (the caller ignores their register values).
+int compat_thread_get_register_pointer_values(uint32_t thread, uintptr_t* sp, size_t* count, uintptr_t* values) {
+    if (!sp || !count || !values) return kKernInvalidArgument;
+    *sp = 0;
+    *count = 0;
+    if (thread == static_cast<uint32_t>(::syscall(SYS_gettid))) {
+#ifdef __ANDROID__
+        static std::once_flag s_register;
+        std::call_once(s_register, [] {
+            ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);
+        });
+        if (::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+#endif
+        *sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        values[0] = *sp;
+        *count = 1;
+    }
+    return kKernSuccess;
 }
 
 // VM: VM_FLAGS_ANYWHERE 0x1 (else fixed), VM_FLAGS_OVERWRITE 0x4000; the upper byte is a tag.
@@ -1514,10 +1578,12 @@ int compat_check_fd_set_overflow(int, const void*, int) { return 1; }
 // driven by -[NSApplication run] (frameworks_core: the extra tick) and by CFRunLoopRunInMode on the main thread.
 
 struct RlSource;
+struct RlObserver;
 struct RunLoopObj : objc::ObjcObject {
     std::mutex mtx;
     std::condition_variable cv;
     std::vector<std::pair<RlSource*, std::string>> sources;
+    std::vector<std::pair<RlObserver*, std::string>> observers;
     std::vector<std::string> mode_stack;
     bool woken = false;
     bool is_main = false;
@@ -1602,6 +1668,106 @@ int perform_signaled(RunLoopObj* rl, const std::string& mode, bool only_one) {
     return static_cast<int>(todo.size());
 }
 
+// CFRunLoop observers, the block-based ones included: Godot's macOS main loop runs Main::iteration from a
+// kCFRunLoopBeforeWaiting observer and keeps the loop awake with CFRunLoopWakeUp in it (os_macos.mm start_main).
+struct BlockLiteral {
+    void* isa;
+    int flags, reserved;
+    void (*invoke)(void*);
+};
+template <typename... A>
+void call_block(void* blk, A... args) {
+    reinterpret_cast<void (*)(void*, A...)>(static_cast<BlockLiteral*>(blk)->invoke)(blk, args...);
+}
+
+struct RlObserver : objc::ObjcObject {
+    uint64_t activities = 0;
+    bool repeats = true;
+    bool valid = true;
+    long order = 0;
+    void* block = nullptr;
+    ~RlObserver() {
+        if (block) darwin_Block_release(block);
+    }
+};
+objc::ObjcClass* g_cls_rl_observer = nullptr;
+constexpr uint64_t kActivityBeforeWaiting = 1ULL << 5;
+constexpr uint64_t kActivityAfterWaiting = 1ULL << 6;
+
+void perform_activity(RunLoopObj* rl, uint64_t activity, const std::string& mode) {
+    if (!rl) return;
+    struct Entry {
+        RlObserver* o;
+        long order;
+    };
+    std::vector<Entry> todo;
+    {
+        std::lock_guard lock(rl->mtx);
+        for (auto& [o, m] : rl->observers) {
+            if (!o->valid || !(o->activities & activity) || !mode_matches(m, mode)) continue;
+            objc::retain_object(o);
+            todo.push_back({o, o->order});
+        }
+    }
+    std::stable_sort(todo.begin(), todo.end(), [](const Entry& a, const Entry& b) { return a.order < b.order; });
+    for (Entry& e : todo) {
+        RlObserver* o = e.o;
+        if (o->valid) {
+            if (!o->repeats) o->valid = false;
+            call_block(o->block, static_cast<void*>(o), static_cast<unsigned long>(activity));
+        }
+        objc::release_object(o);
+    }
+}
+
+void* compat_cf_runloop_observer_create_with_handler(void*, uint64_t activities, bool repeats, long order, void* block) {
+    if (!block) return nullptr;
+    auto* o = objc::make_object<RlObserver>(g_cls_rl_observer);
+    o->activities = activities;
+    o->repeats = repeats;
+    o->valid = true;
+    o->order = order;
+    o->block = darwin_Block_copy(block);
+    return o;
+}
+void compat_cf_runloop_add_observer(void* rl_raw, void* obs_raw, void* mode_obj) {
+    RunLoopObj* rl = as_run_loop(rl_raw);
+    if (!rl || !obs_raw || objc::object_class(obs_raw) != g_cls_rl_observer) return;
+    auto* o = static_cast<RlObserver*>(obs_raw);
+    const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
+    {
+        std::lock_guard lock(rl->mtx);
+        for (auto& [eo, em] : rl->observers) {
+            if (eo == o && em == mode) return;
+        }
+        objc::retain_object(o);
+        rl->observers.emplace_back(o, mode);
+    }
+}
+void compat_cf_runloop_remove_observer(void* rl_raw, void* obs_raw, void* mode_obj) {
+    RunLoopObj* rl = as_run_loop(rl_raw);
+    if (!rl || !obs_raw || objc::object_class(obs_raw) != g_cls_rl_observer) return;
+    auto* o = static_cast<RlObserver*>(obs_raw);
+    const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
+    bool removed = false;
+    {
+        std::lock_guard lock(rl->mtx);
+        for (auto it = rl->observers.begin(); it != rl->observers.end(); ++it) {
+            if (it->first == o && it->second == mode) {
+                rl->observers.erase(it);
+                removed = true;
+                break;
+            }
+        }
+    }
+    if (removed) objc::release_object(o);
+}
+void compat_cf_runloop_observer_invalidate(void* obs_raw) {
+    if (obs_raw && objc::object_class(obs_raw) == g_cls_rl_observer) {
+        static_cast<RlObserver*>(obs_raw)->valid = false;
+    }
+}
+
 // The main thread's sources, at every turn of the main run loop (frameworks_core extra tick).
 void main_loop_extra_tick() {
     if (!g_main_rl) return;
@@ -1619,6 +1785,8 @@ void main_loop_extra_tick() {
     }
     const int n = perform_signaled(g_main_rl, mode, false);
     if (n > 0) g_main_handled.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+    // Like CoreFoundation, tell observers the loop is about to sleep: Godot advances the game from this callback.
+    perform_activity(g_main_rl, kActivityBeforeWaiting, mode);
 }
 
 void* compat_cf_runloop_get_current() { return current_run_loop(); }
@@ -1745,6 +1913,7 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
             if (handled == 0 && waited && return_after_source && darwin_dispatch_main_queue_held()) handled = 1;
         } else {
             handled = perform_signaled(rl, mode, return_after_source);
+            perform_activity(rl, kActivityBeforeWaiting, mode);
         }
         if (handled > 0 && return_after_source) {
             result = kRunHandledSource;
@@ -1764,6 +1933,8 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
             rl->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)),
                               [&] { return rl->woken || rl->stop.load() || any_signaled_locked(rl, mode); });
             rl->woken = false;
+            lock.unlock();
+            perform_activity(rl, kActivityAfterWaiting, mode);
         }
     }
     {
@@ -1839,6 +2010,17 @@ void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uin
         if (self->info_release && self->info) self->info_release(self->info);
     });
     return t;
+}
+void cf_timer_block_callout(void* timer, void* info) {
+    if (info) call_block(info, timer);  // void (^)(CFRunLoopTimerRef timer)
+}
+void* compat_cf_runloop_timer_create_with_handler(void*, double fire_at, double interval, uint64_t flags, long order,
+                                                  void* block) {
+    if (!block) return nullptr;
+    CfTimerContext ctx{};
+    ctx.info = darwin_Block_copy(block);
+    ctx.release = +[](const void* p) { darwin_Block_release(const_cast<void*>(p)); };
+    return compat_cf_runloop_timer_create(nullptr, fire_at, interval, flags, order, &cf_timer_block_callout, &ctx);
 }
 void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
     auto* t = static_cast<CfTimerObj*>(timer);
@@ -3781,6 +3963,12 @@ void rl_source_signal_host(void* source) { compat_cf_runloop_source_signal(sourc
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
     g_dyld = &dyld;
+    // CoreCLR's globalization shim opens macOS's /usr/lib/libicucore.dylib; answer it from Android's system ICU
+    // (libicuuc.so + libicui18n.so), as .NET for Android does. With no ICU the managed runtime stops at startup
+    // ("Couldn't find a valid ICU package").
+    dyld.add_host_provided_dylib("libicucore.dylib");
+    dyld.add_host_provided_dylib("libicucore.A.dylib");
+    darwin::set_dlsym_fallback(&darwin::icu_host_dlsym);
     g_resolver = &resolver;
     g_main_pthread = pthread_self();
     set_nslog_observer(&compat_nslog_observer);
@@ -3797,6 +3985,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     g_cls_opaque = objc::register_class("__MachlatorOpaqueCF", nsobj);
     g_cls_display_link = objc::register_class("__CVDisplayLink", nsobj, sizeof(DisplayLinkObj));
     g_cls_rl_source = objc::register_class("__NSCFRunLoopSource", nsobj, sizeof(RlSource));
+    g_cls_rl_observer = objc::register_class("__NSCFRunLoopObserver", nsobj, sizeof(RlObserver));
 
     auto reg = [&](const char* lib, const char* name, auto fn) {
         resolver.register_host_library_symbol(lib, name, reinterpret_cast<void*>(fn));
@@ -5072,6 +5261,20 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_thread_suspend", &compat_kern_failure);
     reg(sys, "_thread_resume", &compat_kern_failure);
     reg(sys, "_task_threads", &compat_task_threads);
+    reg(sys, "_thread_get_register_pointer_values", &compat_thread_get_register_pointer_values);
+    // libunwind: the guest's libcoreclr walks frames through libunwind (seh-unwind.cpp: unw_getcontext, unw_init_local,
+    // unw_set_reg, unw_set_fpreg, unw_step, unw_get_reg, unw_get_fpreg, unw_is_signal_frame). The ABI is LLVM
+    // libunwind's on both macOS and Android (unw_context_t 66 words, unw_cursor_t 78 words on arm64; same register
+    // numbers), and this library's dl_iterate_phdr already shows libunwind every loaded Mach-O image, so forward
+    // straight to the host's copy.
+    reg(sys, "_unw_getcontext", &unw_getcontext);
+    reg(sys, "_unw_init_local", &unw_init_local);
+    reg(sys, "_unw_step", &unw_step);
+    reg(sys, "_unw_get_reg", &unw_get_reg);
+    reg(sys, "_unw_get_fpreg", &unw_get_fpreg);
+    reg(sys, "_unw_set_reg", &unw_set_reg);
+    reg(sys, "_unw_set_fpreg", &unw_set_fpreg);
+    reg(sys, "_unw_is_signal_frame", &unw_is_signal_frame);
     reg(sys, "_task_info", &compat_task_info);
     reg(sys, "_host_statistics", &compat_host_statistics);
     reg(sys, "_mach_vm_allocate", &compat_mach_vm_allocate);
@@ -5141,6 +5344,11 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopRunInMode", &compat_cf_runloop_run_in_mode);
     reg(cf, "_CFRunLoopRun", &cf_runloop_run);
     reg(cf, "_CFRunLoopStop", &cf_runloop_stop);
+    reg(cf, "_CFRunLoopObserverCreateWithHandler", &compat_cf_runloop_observer_create_with_handler);
+    reg(cf, "_CFRunLoopAddObserver", &compat_cf_runloop_add_observer);
+    reg(cf, "_CFRunLoopRemoveObserver", &compat_cf_runloop_remove_observer);
+    reg(cf, "_CFRunLoopObserverInvalidate", &compat_cf_runloop_observer_invalidate);
+    reg(cf, "_CFRunLoopTimerCreateWithHandler", &compat_cf_runloop_timer_create_with_handler);
     reg(cf, "_CFRunLoopTimerCreate", &compat_cf_runloop_timer_create);
     reg(cf, "_CFRunLoopAddTimer", &compat_cf_runloop_add_timer);
     reg(cf, "_CFRunLoopTimerInvalidate", &compat_cf_runloop_timer_invalidate);

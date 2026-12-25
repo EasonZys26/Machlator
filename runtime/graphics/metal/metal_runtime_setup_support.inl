@@ -19,6 +19,10 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     g_cls_fx_spatial_desc = objc::register_class("MTLFXSpatialScalerDescriptor", nsobj, sizeof(D));
     g_cls_fx_temporal = objc::register_class("MlrMTLFXTemporalScaler", nsobj, sizeof(S));
     g_cls_fx_spatial = objc::register_class("MlrMTLFXSpatialScaler", nsobj, sizeof(S));
+    // MTLFXSpatialScaler / MTLFXTemporalScaler declare -device, as the classes in setup_register do.
+    for (objc::ObjcClass* c : {g_cls_fx_temporal, g_cls_fx_spatial}) {
+        objc::register_method(c, "device", reinterpret_cast<objc::IMP>(+[](S*, objc::SEL) -> void* { return g_default_device; }));
+    }
 
 #define MLR_FX_U64(cls, T, getter, setter, field)                                                                    \
     objc::register_method(cls, setter, reinterpret_cast<objc::IMP>(+[](T* d, objc::SEL, uint64_t v) { if (d) d->field = v; })); \
@@ -189,6 +193,7 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
     using FI = MlrMTLFXFrameInterpolator;
     g_cls_fx_interp_desc = objc::register_class("MTLFXFrameInterpolatorDescriptor", nsobj, sizeof(FD));
     g_cls_fx_interp = objc::register_class("MlrMTLFXFrameInterpolator", nsobj, sizeof(FI));
+    objc::register_method(g_cls_fx_interp, "device", reinterpret_cast<objc::IMP>(+[](FI*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls_fx_interp_desc, "init", default_init_imp<FD>());
     MLR_FX_U64(g_cls_fx_interp_desc, FD, "colorTextureFormat", "setColorTextureFormat:", color_fmt);
     MLR_FX_U64(g_cls_fx_interp_desc, FD, "depthTextureFormat", "setDepthTextureFormat:", depth_fmt);
