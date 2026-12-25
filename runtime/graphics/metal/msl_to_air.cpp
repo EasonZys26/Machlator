@@ -1058,6 +1058,51 @@ private:
         return keyed_const(key, at, [&](AirValue& v) { v.elems = comps; });
     }
 
+    // as_type of a constant, worked out here: the bits of v's lanes, the low word first, as lanes of t (as many bits in
+    // all). Unity writes the integers of a Direct3D shader's constant table so: float4(as_type<float>(0xFFFFFFFCu), ...).
+    // False: a lane would be a signalling NaN, which does not keep its bits on the way through a double.
+    bool bitcast_const(uint32_t v, int from, int t, uint32_t& out) {
+        uint8_t bits[32] = {};
+        const uint32_t from_bytes = sk_bits(sk(from)) / 8, to_bytes = sk_bits(sk(t)) / 8;
+        size_t at = 0;
+        for (uint32_t c : const_comps(v, from)) {
+            uint64_t lane = 0;
+            if (sk(from) == SK::Float) {
+                const float x = static_cast<float>(cnum(c, SK::Float).f);
+                uint32_t w = 0;
+                std::memcpy(&w, &x, 4);
+                lane = w;
+            } else if (sk(from) == SK::Half) {
+                lane = m_.values[c].is_null ? 0 : m_.values[c].u_val;
+            } else {
+                lane = static_cast<uint64_t>(cnum(c, sk(from)).i);
+            }
+            if (at + from_bytes > sizeof(bits)) return false;
+            std::memcpy(bits + at, &lane, from_bytes);
+            at += from_bytes;
+        }
+        std::vector<uint32_t> lanes;
+        for (uint32_t k = 0; k < width(t); ++k) {
+            uint64_t lane = 0;
+            std::memcpy(&lane, bits + k * to_bytes, to_bytes);
+            CNum x;
+            x.i = static_cast<int64_t>(lane);
+            if (sk(t) == SK::Float) {
+                if ((lane & 0x7F800000u) == 0x7F800000u && (lane & 0x7FFFFFu) != 0 && !(lane & 0x400000u)) return false;
+                const uint32_t w = static_cast<uint32_t>(lane);
+                float y = 0;
+                std::memcpy(&y, &w, 4);
+                x.f = y;
+            } else if (sk(t) == SK::Half) {
+                if ((lane & 0x7C00u) == 0x7C00u && (lane & 0x3FFu) != 0) return false;  // any NaN: a half goes through a float
+                x.f = half_bits_to_float(static_cast<uint16_t>(lane));
+            }
+            lanes.push_back(make_scalar_const(sk(t), x));
+        }
+        out = make_vec_const(t, lanes);
+        return true;
+    }
+
     // ---- function declarations of the air.* intrinsics ----
     std::map<std::string, uint32_t> fn_decls_;
     uint32_t declare_fn(const std::string& name, uint32_t ret, const std::vector<uint32_t>& params) {
@@ -5552,6 +5597,8 @@ LV Compiler::eval_place(const Expr& e) {
                 if (width(v.t) == width(t) && (sk(v.t) == sk(t) || (is_int_sk(sk(v.t)) && is_int_sk(sk(t))))) {
                     return lv_of({v.v, t});
                 }
+                // In the value of a program-scope constant: no instruction can stand there.
+                if (uint32_t c = 0; const_only_ && is_const(v.v) && bitcast_const(v.v, v.t, t, c)) return lv_of({c, t});
                 return lv_of({i_cast(11 /* bitcast */, v.v, air_t(t)), t});
             }
             return lv_of(construct(t, {v}, e.loc));

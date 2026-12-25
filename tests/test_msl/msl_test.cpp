@@ -2577,6 +2577,44 @@ fragment float4 other_form(In in [[stage_in]], texture2d<float> t [[texture(0)]]
     set_helper_texel_reads(false);
     EXPECT_NE(forms[0], forms[1]);
 }
+// as_type in the value of a program-scope constant: how Unity writes a Direct3D shader's table of integers (issue 120)
+TEST(MslConstants, AsTypeInAConstantTable) {
+    const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n";
+    const std::string body = R"(
+constant float4 ImmCB_0[4] = {
+    float4(as_type<float>(0xFFFFFFFCu), 0.0, 0.0, 0.0), float4(as_type<float>(0x00000003u), 1.0, 0.0, 0.0),
+    float4(as_type<float>(0x3F800000u), 0.0, 2.0, 0.0), float4(0.0, as_type<float>(0x40490FDBu), 0.0, 0.0) };
+constant uint kBits[2] = { as_type<uint>(1.0f), as_type<uint>(-2.5f) };
+constant uint2 kPair = as_type<uint2>(half4(1.0h, 2.0h, -3.0h, 0.0h));
+struct Out { float4 c [[color(0)]]; };
+fragment Out f(float4 pos [[position]]) {
+    Out o;
+    int i = int(pos.x) & 3;
+    o.c = float4(float(as_type<int>(ImmCB_0[i].x)), ImmCB_0[i].y, float(kBits[i & 1]), float(kPair[i & 1]));
+    return o;
+}
+)";
+    air::AirModule mod;
+    MetallibFunction fn;
+    std::string err;
+    ASSERT_TRUE(compile_msl_to_air(head + body, "", MslOptions{}, mod, fn, err)) << err;
+    std::vector<uint32_t> words;
+    ASSERT_EQ(lower_and_write("const_as_type", fn, mod, words), "");
+    const auto has = [&](uint32_t w) {  // OpConstant <type> <id> <value>
+        for (size_t i = 5; i < words.size(); i += std::max<uint32_t>(1, words[i] >> 16)) {
+            if ((words[i] & 0xFFFFu) == 43 && (words[i] >> 16) == 4 && words[i + 3] == w) return true;
+        }
+        return false;
+    };
+    for (const uint32_t w : {0xFFFFFFFCu, 0x00000003u, 0x3F800000u, 0x40490FDBu, 0xC0200000u, 0x40003C00u, 0x0000C200u}) {
+        EXPECT_TRUE(has(w)) << std::hex << w;
+    }
+    // A signalling NaN would lose its bits on the way: refused, not drawn wrong.
+    air::AirModule mod2;
+    MetallibFunction fn2;
+    EXPECT_FALSE(compile_msl_to_air(head + "constant float kS = as_type<float>(0x7F800001u);\nfragment float4 f() { return kS; }\n", "",
+                                    MslOptions{}, mod2, fn2, err));
+}
 // A source as deep as they come compiles on whatever thread asks, and one past every measure is an error, not an overflow
 TEST(MslNesting, DeepSourcesCompileOrAreRefused) {
     const auto times = [](const std::string& s, int n) { std::string r; for (int i = 0; i < n; ++i) r += s; return r; };

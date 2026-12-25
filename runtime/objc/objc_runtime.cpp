@@ -3274,7 +3274,9 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 if (!cat) continue;
                 const char* cat_name = cat->name ? reinterpret_cast<const char*>(cat->name) : "?";
                 ObjcClass* target = cat->cls ? normalize_class(reinterpret_cast<void*>(cat->cls)) : nullptr;
-                if (!target) {
+                // normalize_class hands back what it does not know: a Swift class that was never registered is not one of
+                // ours to add methods to (Crimson Desert ended here, issues 87 and 95).
+                if (!target || !is_host_class(target)) {
                     ++categories_without_class;
                     MLR_LOGW(kTag, "ObjC category (%s) on a class that is not loaded (cls %p): its methods are not "
                              "attached", cat_name, reinterpret_cast<void*>(cat->cls));
