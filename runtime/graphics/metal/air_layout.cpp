@@ -64,6 +64,11 @@ uint64_t air_type_align(const AirModule& mod, uint32_t tid, int depth) {
         case AirType::Pointer:
             return air_pow2_ceil(std::max<uint64_t>(1, (air_scalar_bits(mod, tid) + 7) / 8));
         case AirType::Vector: {
+            if (t.packed) {
+                // packed_<T>N: alignment of one scalar, not of the vector's rounded store size (packed_float3: 4).
+                const uint64_t sb = air_scalar_bits(mod, t.elems.empty() ? 0 : t.elems[0]);
+                return air_pow2_ceil(std::max<uint64_t>(1, (std::max<uint64_t>(8, sb) + 7) / 8));
+            }
             const uint64_t bits = air_vector_bits(mod, t);
             return air_pow2_ceil(std::max<uint64_t>(1, (bits + 7) / 8));
         }

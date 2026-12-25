@@ -595,16 +595,20 @@ public:
                     else if (t == ">" && depth == 0) { close = j; break; }
                     else if (t == ";" || t == "{" || t == "}") break;
                 }
-                if (comma && close && close + 1 < in.size() && in[close + 1].kind == Token::Ident) {
+                // `constant array<T, N>& name` (SPIRV-Cross passes resource arrays to helpers by reference) is a
+                // buffer / pointer parameter: lower it like `constant T name[N]`, the form C arrays already take.
+                size_t name_at = close + 1;
+                if (punct(name_at, "&") || punct(name_at, "*")) ++name_at;
+                if (comma && close && name_at < in.size() && in[name_at].kind == Token::Ident) {
                     for (size_t k = a + 2; k < comma; ++k) out.push_back(in[k]);
-                    out.push_back(in[close + 1]);
+                    out.push_back(in[name_at]);
                     Token lb = in[close], rb = in[close];
                     lb.text = "[";
                     rb.text = "]";
                     out.push_back(lb);
                     for (size_t k = comma + 1; k < close; ++k) out.push_back(in[k]);
                     out.push_back(rb);
-                    i = close + 1;
+                    i = name_at;
                     continue;
                 }
             }
@@ -673,8 +677,16 @@ public:
                         if (accept("...")) {
                             pack = ident();
                         } else {
-                            tparams.push_back(ident());
-                            order.push_back({tparams.back(), true});
+                            // `typename E = typename enable_if<is_integral<T>::value>::type`: SPIRV-Cross's
+                            // constrained helper templates. The defaulted parameter only constrains overload
+                            // resolution and is never named at the call site, so it is not a parameter to deduce.
+                            const std::string tn = ident();
+                            if (accept("=")) {
+                                skip_template_default();
+                            } else {
+                                tparams.push_back(tn);
+                                order.push_back({tparams.back(), true});
+                            }
                         }
                     } else if (is_ident("access") && peek(1).kind == Token::Ident) {
                         next();  // `template<typename T, access a> struct ...`: struct templates only
@@ -686,6 +698,7 @@ public:
                         next();  // `template <int N>`, `template <size_t Num>`: an integer parameter
                         vparams.push_back(ident());
                         order.push_back({vparams.back(), false});
+                        if (accept("=")) skip_template_default();
                     } else {
                         error("only type and integer template parameters are supported");
                     }
@@ -989,6 +1002,20 @@ private:
             return;
         }
         s.methods.push_back(std::move(f));
+    }
+
+    // Tokens of a template parameter's default (`= typename enable_if<...>::type`, `= 4`) up to the next
+    // top-level `,` or the closing `>` of the template's parameter list.
+    void skip_template_default() {
+        int depth = 0;
+        while (!at_end()) {
+            if (is(">>")) split_shift_right();
+            if (is("<") || is("(") || is("[")) { ++depth; next(); continue; }
+            if (is(")" ) || is("]")) { if (depth > 0) --depth; next(); continue; }
+            if (is(">")) { if (depth == 0) return; --depth; next(); continue; }
+            if (is(",") && depth == 0) return;
+            next();
+        }
     }
 
     void parse_struct(const std::vector<std::pair<std::string, bool>>& tmpl = {}) {

@@ -1159,6 +1159,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_inst_desc, InstanceDesc, "setInstanceTransformationMatrixLayout:", "instanceTransformationMatrixLayout", uint64_t, matrix_layout)
 
     g_cls_accel = objc::register_class("MlrMTLAccelerationStructure", nsobj, sizeof(AccelStruct));
+    objc::register_method(g_cls_accel, "device", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls_accel, "size", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
     objc::register_method(g_cls_accel, "allocatedSize", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->size : 0; }));
     objc::register_method(g_cls_accel, "gpuResourceID", reinterpret_cast<objc::IMP>(+[](AccelStruct* a, objc::SEL) -> uint64_t { return a ? a->gpu_id : 0; }));
@@ -1167,6 +1168,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     objc::register_method(g_cls_accel, "setPurgeableState:", reinterpret_cast<objc::IMP>(+[](AccelStruct*, objc::SEL, uint64_t) -> uint64_t { return 2; }));
 
     g_cls_accel_enc = objc::register_class("MlrMTLAccelerationStructureCommandEncoder", nsobj, sizeof(AccelEncoder));
+    objc::register_method(g_cls_accel_enc, "device", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL) -> void* { return g_default_device; }));
     objc::register_method(g_cls_accel_enc, "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_build));
     objc::register_method(g_cls_accel_enc, "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_refit));
     // MTLAccelerationStructureRefitOptions (vertex data / per-primitive data) only say which inputs changed; the refit
@@ -1303,6 +1305,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     objc::register_method(g_cls_linked, "groups", reinterpret_cast<objc::IMP>(+[](LinkedFunctions*, objc::SEL) -> void* { return nullptr; }));
 
     g_cls_fn_handle = objc::register_class("MlrMTLFunctionHandle", nsobj, sizeof(FunctionHandle));
+    objc::register_method(g_cls_fn_handle, "device", reinterpret_cast<objc::IMP>(+[](FunctionHandle*, objc::SEL) -> void* { return g_default_device; }));
     for (auto [cls, name, ctor] : {std::tuple{&g_cls_vft_desc, "MTLVisibleFunctionTableDescriptor", "visibleFunctionTableDescriptor"},
                                    std::tuple{&g_cls_ift_desc, "MTLIntersectionFunctionTableDescriptor", "intersectionFunctionTableDescriptor"}}) {
         *cls = objc::register_class(name, nsobj, sizeof(FunctionTableDesc));
@@ -1311,6 +1314,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
         MLR_RT_PROP(*cls, FunctionTableDesc, "setFunctionCount:", "functionCount", uint64_t, function_count)
     }
     g_cls_fn_table = objc::register_class("MlrMTLFunctionTable", nsobj, sizeof(FunctionTable));
+    objc::register_method(g_cls_fn_table, "device", reinterpret_cast<objc::IMP>(+[](FunctionTable*, objc::SEL) -> void* { return g_default_device; }));
     objc::add_protocols(g_cls_fn_table, {"MTLVisibleFunctionTable", "MTLIntersectionFunctionTable", "MTLResource", "MTLAllocation"});
     objc::register_method(g_cls_fn_table, "setFunction:atIndex:", reinterpret_cast<objc::IMP>(+[](FunctionTable* t, objc::SEL, FunctionHandle* h, uint64_t i) {
         table_set(t, i, h && h->isa == g_cls_fn_handle ? h->id : 0);
