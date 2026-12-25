@@ -2108,7 +2108,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // whatever order the threads took the lock, which reordered blending / depth-equal passes from frame to frame.
     struct ParallelRenderEnc : objc::ObjcObject {
         MlrMTLCommandBuffer* cmd_buf = nullptr;
-        MlrMTLRenderCommandEncoder* root_enc = nullptr;
+        // The root encoder's object, with a reference of this encoder's own. Its state is there until the command
+        // buffer lets its encoders go; a call that comes later finds none (root() == nullptr) and does nothing, and
+        // does not look at cmd_buf or at the sub-encoders either, whose states went at the same time.
+        MlrEncoderObject* root_obj = nullptr;
+        MlrMTLRenderCommandEncoder* root() const { return enc_state::of<MlrMTLRenderCommandEncoder>(root_obj); }
         std::vector<MlrMTLRenderCommandEncoder*>* subs = nullptr;  // creation order (objects are calloc'ed)
         // MetalDebugOptions::parallel_inline when the encoder was made: the root pass is begun with INLINE contents and
         // the sub-encoders record into cmd_buf itself (each draw under its recording lock, so sub-encoders on several
@@ -2118,19 +2122,18 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     };
     static objc::ObjcClass* cls_parallel_enc = objc::register_class("MlrMTLParallelRenderCommandEncoder", nsobj, sizeof(ParallelRenderEnc));
     objc::register_method(cls_parallel_enc, "renderCommandEncoder", reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL) -> void* {
-        if (!pe) return nullptr;
-        auto* sub = static_cast<MlrMTLRenderCommandEncoder*>(objc::alloc_object(g_cls_render_enc, sizeof(MlrMTLRenderCommandEncoder)));
-        sub->cmd_buf = pe->cmd_buf;
+        MlrMTLRenderCommandEncoder* const root = pe ? pe->root() : nullptr;
+        if (!root) return nullptr;  // nil, or its command buffer is over
+        MlrMTLRenderCommandEncoder* const sub = new_render_encoder(pe->cmd_buf);
         sub->rec = nullptr;  // no recording target until its secondary command buffer exists
         sub->parallel_child = true;
-        sub->parallel_root = pe->root_enc;
+        sub->parallel_root = root;
         sub->raster = EncoderRasterState{};  // each sub-encoder starts from the Metal defaults
         sub->vs_args_dirty = true;
         sub->fs_args_dirty = true;
-        MlrMTLRenderCommandEncoder* root = pe->root_enc;
-        if (!root || !root->in_render_pass || !pe->cmd_buf || pe->cmd_buf->cmd == VK_NULL_HANDLE || !pe->subs) {
+        if (!root->in_render_pass || !pe->cmd_buf || pe->cmd_buf->cmd == VK_NULL_HANDLE || !pe->subs) {
             gbuf_log::g_subs_unrecorded.fetch_add(1, std::memory_order_relaxed);
-            return adopt_cb_transient(pe->cmd_buf, sub);  // the root pass was skipped: the sub-encoder records nothing
+            return adopt_cb_transient(pe->cmd_buf, sub->obj);  // the root pass was skipped: the sub-encoder records nothing
         }
         sub->is_swapchain_pass = root->is_swapchain_pass;
         sub->active_render_pass = root->active_render_pass;
@@ -2169,7 +2172,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             sub->vp_pending = sub->sc_pending = true;
             pe->subs->push_back(sub);
             sub->parallel_idx = static_cast<uint32_t>(pe->subs->size());
-            return adopt_cb_transient(pe->cmd_buf, sub);
+            return adopt_cb_transient(pe->cmd_buf, sub->obj);
         }
         // Shared recording mode on pe->cmd_buf: pool list has g_cmd_pool_mtx, g_cmd_handles has g_cmd_book_mtx,
         // and pe->cmd_buf->rec_mtx serializes pe->subs without stalling sibling recording threads on g_vk_cmd_mtx.
@@ -2194,7 +2197,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     cmd_pool_release_locked(sec_pool, nullptr, 0, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
                 }
                 gbuf_log::g_subs_unrecorded.fetch_add(1, std::memory_order_relaxed);
-                return adopt_cb_transient(pe->cmd_buf, sub);
+                return adopt_cb_transient(pe->cmd_buf, sub->obj);
             }
             VkCommandBufferInheritanceInfo inh{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
             inh.renderPass = root->active_render_pass;
@@ -2224,12 +2227,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
         // The parallel encoder reads the sub-encoder again at its own endEncoding, after the worker thread that
         // recorded it may have popped its pool: the command buffer's reference keeps it alive until completion.
-        return adopt_cb_transient(pe->cmd_buf, sub);
+        return adopt_cb_transient(pe->cmd_buf, sub->obj);
     }));
     objc::register_method(cls_parallel_enc, "endEncoding", reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL) {
         if (!pe) return;
-        MlrMTLRenderCommandEncoder* root = pe->root_enc;
+        MlrMTLRenderCommandEncoder* root = pe->root();
         std::vector<MlrMTLRenderCommandEncoder*>* subs = nullptr;
+        if (!root) {  // its command buffer is over: the sub-encoders' states went with the root's
+            delete std::exchange(pe->subs, nullptr);
+            return;
+        }
         if (pe->cmd_buf) {
             RecGuard rg(pe->cmd_buf);
             subs = pe->subs;
@@ -2309,17 +2316,17 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }));
     objc::register_method(cls_parallel_enc, "setColorStoreAction:atIndex:",
         reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL, uint64_t sa, uint64_t idx) {
-            if (pe) msaa_resolve::set_action(pe->root_enc, idx, sa);
+            if (pe) msaa_resolve::set_action(pe->root(), idx, sa);
             note_late_store_action("color", sa, idx);
         }));
     objc::register_method(cls_parallel_enc, "setDepthStoreAction:",
         reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL, uint64_t sa) {
-            if (pe) msaa_resolve::set_action(pe->root_enc, MlrMTLRenderCommandEncoder::kDepthResolve, sa);
+            if (pe) msaa_resolve::set_action(pe->root(), MlrMTLRenderCommandEncoder::kDepthResolve, sa);
             note_late_store_action("depth", sa, 0);
         }));
     objc::register_method(cls_parallel_enc, "setStencilStoreAction:",
         reinterpret_cast<objc::IMP>(+[](ParallelRenderEnc* pe, objc::SEL, uint64_t sa) {
-            if (pe) msaa_resolve::set_action(pe->root_enc, MlrMTLRenderCommandEncoder::kStencilResolve, sa);
+            if (pe) msaa_resolve::set_action(pe->root(), MlrMTLRenderCommandEncoder::kStencilResolve, sa);
             note_late_store_action("stencil", sa, 0);
         }));
     objc::register_method(cls_parallel_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
@@ -2332,17 +2339,21 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             auto* pe = static_cast<ParallelRenderEnc*>(objc::alloc_object(cls_parallel_enc, sizeof(ParallelRenderEnc)));
             pe->cmd_buf = cb;
             pe->inline_mode = g_parallel_inline.load(std::memory_order_relaxed);
-            pe->root_enc = static_cast<MlrMTLRenderCommandEncoder*>(cb_render_encoder_impl(cb, rpd, !pe->inline_mode));
+            pe->root_obj = cb_render_encoder_impl(cb, rpd, !pe->inline_mode)->obj;
             pe->subs = new std::vector<MlrMTLRenderCommandEncoder*>();
             // A parallel encoder that is never ended still owns its list.
             objc::set_object_dtor(pe, +[](objc::ObjcObject* o) {
                 auto* p = static_cast<ParallelRenderEnc*>(o);
                 delete p->subs;
                 p->subs = nullptr;
+                if (p->root_obj) objc::release_object(p->root_obj);
+                p->root_obj = nullptr;
             });
-            // The root encoder is internal (the game never sees it): its creation reference goes to the command
-            // buffer. The parallel encoder itself is returned at +0 like every encoder.
-            adopt_cb_transient(cb, pe->root_enc, /*returned_to_game=*/false);
+            // The root encoder is internal (the game never sees it). Its creation reference is this encoder's (root_obj);
+            // the command buffer gets one of its own, and lets the root's state go with its other encoders'. The parallel
+            // encoder itself is returned at +0 like every encoder.
+            objc::retain_object(pe->root_obj);
+            adopt_cb_transient(cb, pe->root_obj, /*returned_to_game=*/false);
             return adopt_cb_transient(cb, pe);
         }));
     objc::register_method(g_cls_cmd_buf, "blitCommandEncoder", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::cb_blit_encoder));
@@ -2436,6 +2447,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_cmd_buf, "label", reinterpret_cast<objc::IMP>(+[](MlrMTLCommandBuffer*, objc::SEL) -> void* { return nullptr; }));  // labels are not kept
 
     ExtraMetalTypes::cls_blit_enc() = objc::register_class("MlrMTLBlitCommandEncoder", nsobj, sizeof(ExtraMetalTypes::BlitEncoder));
+    // Metal 4's compute encoder runs these methods on its own object (metal_runtime_mtl4.inl, register_compute_encoder).
+    static_assert(offsetof(MlrEncoderObject, cmd_buf) == offsetof(ExtraMetalTypes::BlitEncoder, cmd_buf));
     // Buffer blits run on the GPU in command order (earlier builds did them with memcpy/memset at encode
     // time: before the GPU work that produces the source, and racing with in-flight readers of the
     // destination). Caller records into `cmd` under g_vk_cmd_mtx (either mode).
@@ -3589,28 +3602,28 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             upload_run_close_locked(be->cmd_buf);
         }));
 
-    g_cls_render_enc = objc::register_class("MlrMTLRenderCommandEncoder", nsobj, sizeof(MlrMTLRenderCommandEncoder));
-    objc::register_method(g_cls_render_enc, "setRenderPipelineState:", reinterpret_cast<objc::IMP>(&enc_set_pso));
-    objc::register_method(g_cls_render_enc, "setViewport:", reinterpret_cast<objc::IMP>(&enc_set_viewport));
-    objc::register_method(g_cls_render_enc, "setScissorRect:", reinterpret_cast<objc::IMP>(&enc_set_scissor));
+    g_cls_render_enc = objc::register_class("MlrMTLRenderCommandEncoder", nsobj, sizeof(MlrEncoderObject));
+    objc::register_method(g_cls_render_enc, "setRenderPipelineState:", MLR_ENC_IMP(&enc_set_pso));
+    objc::register_method(g_cls_render_enc, "setViewport:", MLR_ENC_IMP(&enc_set_viewport));
+    objc::register_method(g_cls_render_enc, "setScissorRect:", MLR_ENC_IMP(&enc_set_scissor));
     // The array forms: the first entry is used ([[viewport_array_index]] is not translated).
-    objc::register_method(g_cls_render_enc, "setViewports:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL s, const MTLViewport* v, uint64_t n) {
+    objc::register_method(g_cls_render_enc, "setViewports:count:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL s, const MTLViewport* v, uint64_t n) {
         static std::atomic<bool> s_warned{false};
         if (n > 1 && !s_warned.exchange(true)) MLR_LOGW(kTag, "setViewports:count: %llu: only the first viewport is used", static_cast<unsigned long long>(n));
         if (v && n) enc_set_viewport(e, s, v[0]);
     }));
-    objc::register_method(g_cls_render_enc, "setScissorRects:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL s, const MTLScissorRect* r, uint64_t n) {
+    objc::register_method(g_cls_render_enc, "setScissorRects:count:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL s, const MTLScissorRect* r, uint64_t n) {
         static std::atomic<bool> s_warned{false};
         if (n > 1 && !s_warned.exchange(true)) MLR_LOGW(kTag, "setScissorRects:count: %llu: only the first rectangle is used", static_cast<unsigned long long>(n));
         if (r && n) enc_set_scissor(e, s, r[0]);
     }));
     // Reading this pass's attachments as textures: no barrier can be recorded for it inside the pass here.
-    objc::register_method(g_cls_render_enc, "textureBarrier", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL) {
+    objc::register_method(g_cls_render_enc, "textureBarrier", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL) {
         static std::atomic<bool> s_warned{false};
         if (!s_warned.exchange(true)) MLR_LOGW(kTag, "-[MTLRenderCommandEncoder textureBarrier] is accepted but records nothing");
     }));
     // Fixed-function state: recorded on the encoder and applied as Vulkan dynamic state before the next draw.
-    objc::register_method(g_cls_render_enc, "setDepthStencilState:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, ExtraMetalTypes::DepthStencilState* s) {
+    objc::register_method(g_cls_render_enc, "setDepthStencilState:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, ExtraMetalTypes::DepthStencilState* s) {
         if (!e) return;
         const DepthStencilValues nv = (s && s->isa == ExtraMetalTypes::cls_ds_state()) ? s->vals : DepthStencilValues{};
         if (!(e->raster.ds == nv)) {
@@ -3618,14 +3631,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             e->raster.dirty = true;
         }
     }));
-    objc::register_method(g_cls_render_enc, "setStencilReferenceValue:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint32_t v) {
+    objc::register_method(g_cls_render_enc, "setStencilReferenceValue:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint32_t v) {
         if (!e) return;
         if (e->raster.stencil_ref_front != v || e->raster.stencil_ref_back != v) {
             e->raster.stencil_ref_front = e->raster.stencil_ref_back = v;
             e->raster.dirty = true;
         }
     }));
-    objc::register_method(g_cls_render_enc, "setStencilFrontReferenceValue:backReferenceValue:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint32_t f, uint32_t b) {
+    objc::register_method(g_cls_render_enc, "setStencilFrontReferenceValue:backReferenceValue:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint32_t f, uint32_t b) {
         if (!e) return;
         if (e->raster.stencil_ref_front != f || e->raster.stencil_ref_back != b) {
             e->raster.stencil_ref_front = f;
@@ -3633,7 +3646,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             e->raster.dirty = true;
         }
     }));
-    objc::register_method(g_cls_render_enc, "setCullMode:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint64_t v) {
+    objc::register_method(g_cls_render_enc, "setCullMode:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint64_t v) {
         if (!e) return;
         const uint32_t cv = static_cast<uint32_t>(v);
         if (e->raster.cull != cv) {
@@ -3641,7 +3654,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             e->raster.dirty = true;
         }
     }));
-    objc::register_method(g_cls_render_enc, "setFrontFacingWinding:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint64_t v) {
+    objc::register_method(g_cls_render_enc, "setFrontFacingWinding:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint64_t v) {
         if (!e) return;
         const uint32_t wv = static_cast<uint32_t>(v);
         if (e->raster.winding != wv) {
@@ -3649,13 +3662,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             e->raster.dirty = true;
         }
     }));
-    objc::register_method(g_cls_render_enc, "setTriangleFillMode:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, uint64_t v) {
+    objc::register_method(g_cls_render_enc, "setTriangleFillMode:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, uint64_t v) {
         static std::atomic<uint32_t> s_warn{0};
         if (v != 0 && s_warn.fetch_add(1, std::memory_order_relaxed) < 3) {
             MLR_LOGW(kTag, "setTriangleFillMode:%llu (lines) not implemented: triangles stay filled", static_cast<unsigned long long>(v));
         }
     }));
-    objc::register_method(g_cls_render_enc, "setDepthClipMode:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint64_t v) {
+    objc::register_method(g_cls_render_enc, "setDepthClipMode:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, uint64_t v) {
         if (!e) return;
         const uint32_t mode = (v != 0) ? 1u : 0u;
         if (e->raster.depth_clip_mode != mode) {
@@ -3671,7 +3684,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }
     }));
-    objc::register_method(g_cls_render_enc, "setDepthBias:slopeScale:clamp:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, float bias, float slope, float clamp) {
+    objc::register_method(g_cls_render_enc, "setDepthBias:slopeScale:clamp:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, float bias, float slope, float clamp) {
         if (!e) return;
         if (e->raster.bias != bias || e->raster.bias_slope != slope || e->raster.bias_clamp != clamp) {
             e->raster.bias = bias;
@@ -3680,7 +3693,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             e->raster.dirty = true;
         }
     }));
-    objc::register_method(g_cls_render_enc, "setBlendColorRed:green:blue:alpha:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, float r, float g, float b, float a) {
+    objc::register_method(g_cls_render_enc, "setBlendColorRed:green:blue:alpha:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL, float r, float g, float b, float a) {
         if (!e) return;
         if (e->raster.blend_color[0] != r || e->raster.blend_color[1] != g ||
             e->raster.blend_color[2] != b || e->raster.blend_color[3] != a) {
@@ -3692,19 +3705,19 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
     }));
     // The forms without stages (macOS 10.13 on) are still called; residency needs nothing here in any form.
-    objc::register_method(g_cls_render_enc, "useHeap:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*) {}));
-    objc::register_method(g_cls_render_enc, "useHeaps:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
-    objc::register_method(g_cls_render_enc, "useResource:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t) {}));
-    objc::register_method(g_cls_render_enc, "useResources:count:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
-    objc::register_method(g_cls_render_enc, "useHeaps:count:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
-    objc::register_method(g_cls_render_enc, "useResource:usage:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t, uint64_t) {}));
-    objc::register_method(g_cls_render_enc, "useResources:count:usage:stages:", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useHeap:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_render_enc, "useHeaps:count:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResource:usage:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResources:count:usage:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useHeaps:count:stages:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResource:usage:stages:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, void*, uint64_t, uint64_t) {}));
+    objc::register_method(g_cls_render_enc, "useResources:count:usage:stages:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_render_enc, "setVertexBuffer:offset:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             enc_set_vertex_buffer(enc, buf, off, idx);
         }));
     objc::register_method(g_cls_render_enc, "setVertexBufferOffset:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32 || !enc->vs_buf_base[idx]) return;
             const uint64_t bda = enc->vs_buf_base[idx] + off;
             if (enc->vs_args.buffers[idx] != bda) {
@@ -3715,12 +3728,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vb_off[idx] = enc->vb_base_off[idx] + off;
         }));
     objc::register_method(g_cls_render_enc, "setVertexBuffer:offset:attributeStride:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t stride, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t stride, uint64_t idx) {
             enc_set_vertex_buffer(enc, buf, off, idx);
             enc_set_vertex_stride(enc, stride, idx);
         }));
     objc::register_method(g_cls_render_enc, "setVertexBufferOffset:attributeStride:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t stride, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t stride, uint64_t idx) {
             if (!enc || idx >= 32 || !enc->vs_buf_base[idx]) return;
             const uint64_t bda = enc->vs_buf_base[idx] + off;
             if (enc->vs_args.buffers[idx] != bda) {
@@ -3732,7 +3745,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc_set_vertex_stride(enc, stride, idx);
         }));
     objc::register_method(g_cls_render_enc, "setVertexBuffers:offsets:attributeStrides:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, const uint64_t* strides, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, const uint64_t* strides, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < 32; ++i) {
                 enc_set_vertex_buffer(enc, bufs ? bufs[i] : nullptr, offs ? offs[i] : 0, r.location + i);
@@ -3740,7 +3753,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setVertexBytes:length:attributeStride:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t stride, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t stride, uint64_t idx) {
             if (!enc || idx >= 32 || !bytes || len == 0) return;
             VkBuffer vb = VK_NULL_HANDLE;
             VkDeviceSize vo = 0;
@@ -3759,14 +3772,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc_set_vertex_stride(enc, stride, idx);
         }));
     objc::register_method(g_cls_render_enc, "setVertexBuffers:offsets:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < 32; ++i) {
                 enc_set_vertex_buffer(enc, bufs ? bufs[i] : nullptr, offs ? offs[i] : 0, r.location + i);
             }
         }));
     objc::register_method(g_cls_render_enc, "setVertexBytes:length:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
             if (!enc || idx >= 32 || !bytes || len == 0) return;
             VkBuffer vb = VK_NULL_HANDLE;
             VkDeviceSize vo = 0;
@@ -3785,7 +3798,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc->vb_stride[idx] = 0;
         }));
     objc::register_method(g_cls_render_enc, "setVertexTexture:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
             if (!enc || idx >= kMaxStageTextures) return;
             const uint32_t slot = (tex && tex->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL) : 0u;
             note_high_texture(idx, slot);
@@ -3795,7 +3808,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setVertexTextures:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < kMaxStageTextures; ++i) {
                 MlrMTLTexture* t = texs ? texs[i] : nullptr;
@@ -3808,7 +3821,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setVertexSamplerState:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, uint64_t idx) {
             if (!enc || idx >= 16) return;
             const uint32_t slot = (smp && smp->gpu_id >= 0x20000001ULL) ? static_cast<uint32_t>(smp->gpu_id - 0x20000001ULL) : 0u;
             if (enc->vs_args.samplers[idx] != slot) {
@@ -3817,7 +3830,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setVertexSamplerStates:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < 16; ++i) {
                 auto* s = smps ? smps[i] : nullptr;
@@ -3829,7 +3842,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setFragmentBuffer:offset:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32) return;
             heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
@@ -3846,7 +3859,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setFragmentBufferOffset:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32 || !enc->fs_buf_base[idx]) return;
             uint64_t bda = enc->fs_buf_base[idx] + off;
             if (enc->fs_args.buffers[idx] != bda) {
@@ -3856,7 +3869,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc_set_view_word(enc->fs_args, enc->fs_args_dirty, idx, enc->fs_rslot[idx], off);
         }));
     objc::register_method(g_cls_render_enc, "setFragmentBuffers:offsets:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < 32; ++i) {
                 uint64_t idx = r.location + i;
@@ -3878,7 +3891,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setFragmentBytes:length:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
             if (!enc || idx >= 32 || !bytes || len == 0) return;
             VkBuffer vb = VK_NULL_HANDLE;
             VkDeviceSize vo = 0;
@@ -3891,7 +3904,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             enc_set_view_word(enc->fs_args, enc->fs_args_dirty, idx, 0, 0);
         }));
     objc::register_method(g_cls_render_enc, "setFragmentTexture:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
             if (!enc || idx >= kMaxStageTextures) return;
             if (idx < 4) enc->fs_tex_obj[idx] = tex;
             const uint32_t slot = (tex && tex->gpu_id >= 0x10000001ULL) ? static_cast<uint32_t>(tex->gpu_id - 0x10000001ULL) : 0u;
@@ -3903,7 +3916,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setFragmentTextures:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < kMaxStageTextures; ++i) {
                 MlrMTLTexture* t = texs ? texs[i] : nullptr;
@@ -3918,7 +3931,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setFragmentSamplerState:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, uint64_t idx) {
             if (!enc || idx >= 16) return;
             const uint32_t slot = (smp && smp->gpu_id >= 0x20000001ULL) ? static_cast<uint32_t>(smp->gpu_id - 0x20000001ULL) : 0u;
             if (enc->fs_args.samplers[idx] != slot) {
@@ -3927,7 +3940,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setFragmentSamplerStates:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < 16; ++i) {
                 auto* s = smps ? smps[i] : nullptr;
@@ -3938,54 +3951,54 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 }
             }
         }));
-    objc::register_method(g_cls_render_enc, "drawPrimitives:vertexStart:vertexCount:", reinterpret_cast<objc::IMP>(&enc_draw_primitives));
+    objc::register_method(g_cls_render_enc, "drawPrimitives:vertexStart:vertexCount:", MLR_ENC_IMP(&enc_draw_primitives));
     objc::register_method(g_cls_render_enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t vs, uint64_t vc, uint64_t ic) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t vs, uint64_t vc, uint64_t ic) {
             enc_draw_primitives_impl(enc, prim, vs, vc, ic, 0);
         }));
     objc::register_method(g_cls_render_enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t vs, uint64_t vc, uint64_t ic, uint64_t bi) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t vs, uint64_t vc, uint64_t ic, uint64_t bi) {
             enc_draw_primitives_impl(enc, prim, vs, vc, ic, bi);
         }));
     objc::register_method(g_cls_render_enc, "drawPrimitives:indirectBuffer:indirectBufferOffset:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, MlrMTLBuffer* ibuf, uint64_t ioff) {
             enc_draw_indirect(enc, prim, ibuf, ioff);
         }));
-    objc::register_method(g_cls_render_enc, "setVisibilityResultMode:offset:", reinterpret_cast<objc::IMP>(&enc_set_visibility_result_mode));
+    objc::register_method(g_cls_render_enc, "setVisibilityResultMode:offset:", MLR_ENC_IMP(&enc_set_visibility_result_mode));
     // Deferred store actions (UE4 FMetalRenderPass and Unity set MTLStoreActionUnknown, then the real one at pass
     // end): Unknown already maps to STORE when the render pass begins, so the late action is only recorded, except
     // for an attachment with a resolve texture, whose resolve happens when the pass ends (msaa_resolve::).
     objc::register_method(g_cls_render_enc, "setColorStoreAction:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa, uint64_t idx) {
             msaa_resolve::set_action(enc, idx, sa);
             note_late_store_action("color", sa, idx);
         }));
     objc::register_method(g_cls_render_enc, "setDepthStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa) {
             msaa_resolve::set_action(enc, MlrMTLRenderCommandEncoder::kDepthResolve, sa);
             note_late_store_action("depth", sa, 0);
         }));
     objc::register_method(g_cls_render_enc, "setStencilStoreAction:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t sa) {
             msaa_resolve::set_action(enc, MlrMTLRenderCommandEncoder::kStencilResolve, sa);
             note_late_store_action("stencil", sa, 0);
         }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t icnt, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t icnt, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff) {
             enc_draw_indexed_impl(enc, prim, icnt, itype, ibuf, ioff, 1, 0, 0);
         }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t icnt, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff, uint64_t inst, int64_t bv, uint64_t bi) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t icnt, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff, uint64_t inst, int64_t bv, uint64_t bi) {
             enc_draw_indexed_impl(enc, prim, icnt, itype, ibuf, ioff, inst, bv, bi);
         }));
     objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff, MlrMTLBuffer* indbuf, uint64_t indoff) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, uint64_t itype, MlrMTLBuffer* ibuf, uint64_t ioff, MlrMTLBuffer* indbuf, uint64_t indoff) {
             enc_draw_indexed_indirect(enc, prim, itype, ibuf, ioff, indbuf, indoff);
         }));
     // Tessellation (metal_tess.hpp). The factor buffer goes into the vertex stage's StageArgs grid words, which the
     // generated control stage reads; patchStart too, per draw.
     objc::register_method(g_cls_render_enc, "setTessellationFactorBuffer:offset:instanceStride:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t stride) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t stride) {
             if (!enc) return;
             const uint64_t base = buf ? buf->vk_buf.device_address : 0;
             const uint64_t a = base ? base + off : 0;
@@ -4002,24 +4015,24 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_render_enc, "setTessellationFactorScale:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL, float scale) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL, float scale) {
             static std::atomic<uint32_t> s_warn{0};
             if (scale != 1.0f && s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
                 MLR_LOGW(kTag, "setTessellationFactorScale:%g ignored (factors used unscaled)", static_cast<double>(scale));
             }
         }));
     objc::register_method(g_cls_render_enc, "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t ncp, uint64_t start, uint64_t count, MlrMTLBuffer* pib, uint64_t, uint64_t inst, uint64_t bi) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t ncp, uint64_t start, uint64_t count, MlrMTLBuffer* pib, uint64_t, uint64_t inst, uint64_t bi) {
             enc_draw_patches_impl(enc, ncp, start, count, pib, nullptr, 0, inst, bi);
         }));
     objc::register_method(g_cls_render_enc, "drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t ncp, uint64_t start, uint64_t count, MlrMTLBuffer* pib, uint64_t, MlrMTLBuffer* cpib, uint64_t cpoff, uint64_t inst, uint64_t bi) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t ncp, uint64_t start, uint64_t count, MlrMTLBuffer* pib, uint64_t, MlrMTLBuffer* cpib, uint64_t cpoff, uint64_t inst, uint64_t bi) {
             enc_draw_patches_impl(enc, ncp, start, count, pib, cpib, cpoff, inst, bi);
         }));
     for (const char* sel : {"drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:",
                             "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:"
                             "controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:"}) {
-        objc::register_method(g_cls_render_enc, sel, reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL) {
+        objc::register_method(g_cls_render_enc, sel, MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             static std::atomic<uint32_t> s_warn{0};
             if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
                 MLR_LOGW(kTag, "indirect drawPatches / drawIndexedPatches not implemented: draw dropped (pso vs=%s)",
@@ -4027,19 +4040,19 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     }
-    objc::register_method(g_cls_render_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_render_enc, "insertDebugSignpost:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_render_enc, "popDebugGroup", reinterpret_cast<objc::IMP>(+[](MlrMTLRenderCommandEncoder*, objc::SEL) {}));
-    objc::register_method(g_cls_render_enc, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_render_enc, "endEncoding", reinterpret_cast<objc::IMP>(&enc_end_encoding));
+    objc::register_method(g_cls_render_enc, "pushDebugGroup:", MLR_ENC_IMP(&objc::unkept_arg_method));
+    objc::register_method(g_cls_render_enc, "insertDebugSignpost:", MLR_ENC_IMP(&objc::unkept_arg_method));
+    objc::register_method(g_cls_render_enc, "popDebugGroup", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder*, objc::SEL) {}));
+    objc::register_method(g_cls_render_enc, "setLabel:", MLR_ENC_IMP(&objc::unkept_arg_method));
+    objc::register_method(g_cls_render_enc, "endEncoding", MLR_ENC_IMP(&enc_end_encoding));
 
-    g_cls_compute_enc = objc::register_class("MlrMTLComputeCommandEncoder", nsobj, sizeof(MlrMTLComputeCommandEncoder));
-    objc::register_method(g_cls_compute_enc, "setComputePipelineState:", reinterpret_cast<objc::IMP>(&cenc_set_pso));
-    objc::register_method(g_cls_compute_enc, "useHeaps:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
-    objc::register_method(g_cls_compute_enc, "useResource:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {}));
-    objc::register_method(g_cls_compute_enc, "useResources:count:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
+    g_cls_compute_enc = objc::register_class("MlrMTLComputeCommandEncoder", nsobj, sizeof(MlrEncoderObject));
+    objc::register_method(g_cls_compute_enc, "setComputePipelineState:", MLR_ENC_IMP(&cenc_set_pso));
+    objc::register_method(g_cls_compute_enc, "useHeaps:count:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
+    objc::register_method(g_cls_compute_enc, "useResource:usage:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {}));
+    objc::register_method(g_cls_compute_enc, "useResources:count:usage:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_compute_enc, "setBuffer:offset:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32) return;
             enc->cs_span[idx] = heapmem::back_bound(buf ? &buf->vk_buf : nullptr, off);
             uint64_t base = buf ? buf->vk_buf.device_address : 0;
@@ -4048,13 +4061,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             cenc_set_buffer_slot(enc, idx, base ? (base + off) : 0);
         }));
     objc::register_method(g_cls_compute_enc, "setBufferOffset:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32 || !enc->cs_buf_base[idx]) return;
             if (enc->cs_span[idx]) heapmem::back_range(enc->cs_span[idx], off, 1, /*blit=*/false);
             cenc_set_buffer_slot(enc, idx, enc->cs_buf_base[idx] + off);
         }));
     objc::register_method(g_cls_compute_enc, "setBuffers:offsets:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* const* bufs, const uint64_t* offs, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < 32; ++i) {
                 uint64_t idx = r.location + i;
@@ -4068,7 +4081,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_compute_enc, "setBytes:length:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, const void* bytes, uint64_t len, uint64_t idx) {
             if (!enc || idx >= 32 || !bytes || len == 0) return;
             VkBuffer vb = VK_NULL_HANDLE;
             VkDeviceSize vo = 0;
@@ -4079,7 +4092,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             cenc_set_buffer_slot(enc, idx, bda);
         }));
     objc::register_method(g_cls_compute_enc, "setTexture:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLTexture* tex, uint64_t idx) {
             if (!enc || idx >= kMaxStageTextures) return;
             note_high_texture(idx, tex ? 1u : 0u);
             cenc_set_table_word(enc, enc->cs_args.texture(idx),
@@ -4089,7 +4102,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (idx < 4) enc->cs_tex_obj[idx] = tex;
         }));
     objc::register_method(g_cls_compute_enc, "setTextures:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLTexture* const* texs, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < kMaxStageTextures; ++i) {
                 MlrMTLTexture* t = texs ? texs[i] : nullptr;
@@ -4102,14 +4115,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
         }));
     objc::register_method(g_cls_compute_enc, "setSamplerState:atIndex:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, uint64_t idx) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* smp, uint64_t idx) {
             if (!enc || idx >= 16) return;
             cenc_set_table_word(enc, enc->cs_args.samplers[idx],
                                 (smp && smp->gpu_id >= 0x20000001ULL) ? static_cast<uint32_t>(smp->gpu_id - 0x20000001ULL)
                                                                       : 0u);
         }));
     objc::register_method(g_cls_compute_enc, "setSamplerStates:withRange:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, ExtraMetalTypes::SamplerState* const* smps, NSRange r) {
             if (!enc) return;
             for (uint64_t i = 0; i < r.length && (r.location + i) < 16; ++i) {
                 auto* s = smps ? smps[i] : nullptr;
@@ -4118,7 +4131,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                                                       : 0u);
             }
         }));
-    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t length, uint64_t index) {
+    objc::register_method(g_cls_compute_enc, "setThreadgroupMemoryLength:atIndex:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t length, uint64_t index) {
         if (!enc) return;
         if (index < kThreadgroupArgs) {
             enc->threadgroup_words[index] = static_cast<uint32_t>((std::min<uint64_t>(length, kMaxThreadgroupBytes) + 3) / 4);
@@ -4131,18 +4144,18 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
     }));
     // Recorded by the next dispatch; a serial encoder's dispatches have a barrier each anyway.
-    objc::register_method(g_cls_compute_enc, "memoryBarrierWithScope:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t) {
+    objc::register_method(g_cls_compute_enc, "memoryBarrierWithScope:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, uint64_t) {
         if (enc) enc->barrier_due = true;
     }));
-    objc::register_method(g_cls_compute_enc, "memoryBarrierWithResources:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, const void*, uint64_t) {
+    objc::register_method(g_cls_compute_enc, "memoryBarrierWithResources:count:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, const void*, uint64_t) {
         if (enc) enc->barrier_due = true;
     }));
-    objc::register_method(g_cls_compute_enc, "dispatchThreadgroups:threadsPerThreadgroup:", reinterpret_cast<objc::IMP>(&cenc_dispatch));
+    objc::register_method(g_cls_compute_enc, "dispatchThreadgroups:threadsPerThreadgroup:", MLR_ENC_IMP(&cenc_dispatch));
     // setStageInRegion: -- the vertices (x) and instances (y) a kernel with [[stage_in]] is run for. Unity sends it
     // before every hull-kernel dispatch (UnityPlayer 6000.3.19 + 0x11d706c: origin (0, base instance, 0), size
     // (patches * control points, instances, 1)). Not implemented up to 0.3.55. The size clips the dispatch
     // (cenc_dispatch); the origin is kept out: a non-zero x origin would shift every fetch and is logged.
-    objc::register_method(g_cls_compute_enc, "setStageInRegion:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLRegion r) {
+    objc::register_method(g_cls_compute_enc, "setStageInRegion:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLRegion r) {
         if (!enc) return;
         enc->stage_in_grid[0] = static_cast<uint32_t>(std::min<uint64_t>(r.size.width, UINT32_MAX));
         enc->stage_in_grid[1] = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(r.size.height, 1), UINT32_MAX));
@@ -4159,15 +4172,15 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                      static_cast<unsigned long long>(r.origin.x));
         }
     }));
-    objc::register_method(g_cls_compute_enc, "setStageInRegionWithIndirectBuffer:indirectBufferOffset:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {
+    objc::register_method(g_cls_compute_enc, "setStageInRegionWithIndirectBuffer:indirectBufferOffset:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
             MLR_LOGW(kTag, "setStageInRegionWithIndirectBuffer: not implemented: the stage-in region stays as it was");
         }
     }));
-    objc::register_method(g_cls_compute_enc, "dispatchThreads:threadsPerThreadgroup:", reinterpret_cast<objc::IMP>(&cenc_dispatch_threads));
+    objc::register_method(g_cls_compute_enc, "dispatchThreads:threadsPerThreadgroup:", MLR_ENC_IMP(&cenc_dispatch_threads));
     objc::register_method(g_cls_compute_enc, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* ibuf, uint64_t ioff, MTLSize tg) {
+        MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* ibuf, uint64_t ioff, MTLSize tg) {
             if (!ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
             static const uint32_t no_grid[3] = {0, 0, 0};
             PushConstantsData pc{};
@@ -4199,11 +4212,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                            ibuf->vk_buf.device_address + ioff, nullptr, &res);
             }
         }));
-    objc::register_method(g_cls_compute_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_compute_enc, "insertDebugSignpost:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_compute_enc, "popDebugGroup", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL) {}));
-    objc::register_method(g_cls_compute_enc, "setLabel:", reinterpret_cast<objc::IMP>(&objc::unkept_arg_method));
-    objc::register_method(g_cls_compute_enc, "endEncoding", reinterpret_cast<objc::IMP>(&cenc_end_encoding));
+    objc::register_method(g_cls_compute_enc, "pushDebugGroup:", MLR_ENC_IMP(&objc::unkept_arg_method));
+    objc::register_method(g_cls_compute_enc, "insertDebugSignpost:", MLR_ENC_IMP(&objc::unkept_arg_method));
+    objc::register_method(g_cls_compute_enc, "popDebugGroup", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL) {}));
+    objc::register_method(g_cls_compute_enc, "setLabel:", MLR_ENC_IMP(&objc::unkept_arg_method));
+    objc::register_method(g_cls_compute_enc, "endEncoding", MLR_ENC_IMP(&cenc_end_encoding));
 
     // Ray tracing (docs/raytracing.md): acceleration structures, linked functions, function tables. Last, because it
     // adds methods to the device, heap, library, command buffer, compute pipeline and compute encoder classes. The
@@ -4313,7 +4326,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             s_long = reinterpret_cast<DrawIdx>(it->second);
             s_long_sel = objc::register_selector(long_name);
             objc::register_method(g_cls_render_enc, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:",
-                reinterpret_cast<objc::IMP>(+[](void* enc, objc::SEL, uint64_t prim, uint64_t count, uint64_t type, void* buf,
+                MLR_ENC_IMP(+[](void* enc, objc::SEL, uint64_t prim, uint64_t count, uint64_t type, void* buf,
                                                uint64_t off, uint64_t instances) {
                     s_long(enc, s_long_sel, prim, count, type, buf, off, instances, 0, 0);
                 }));
@@ -4337,8 +4350,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             objc::register_method(c, "updateFence:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) { s_note("updateFence:"); }));
             objc::register_method(c, "waitForFence:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) { s_note("waitForFence:"); }));
         }
-        objc::register_method(g_cls_render_enc, "updateFence:afterStages:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*, uint64_t) { s_note("updateFence:afterStages:"); }));
-        objc::register_method(g_cls_render_enc, "waitForFence:beforeStages:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*, uint64_t) { s_note("waitForFence:beforeStages:"); }));
+        objc::register_method(g_cls_render_enc, "updateFence:afterStages:", MLR_ENC_IMP(+[](void*, objc::SEL, void*, uint64_t) { s_note("updateFence:afterStages:"); }));
+        objc::register_method(g_cls_render_enc, "waitForFence:beforeStages:", MLR_ENC_IMP(+[](void*, objc::SEL, void*, uint64_t) { s_note("waitForFence:beforeStages:"); }));
     }
 
     g_cls_drawable = objc::register_class("MlrCAMetalDrawable", nsobj, sizeof(MlrCAMetalDrawable));

@@ -1363,14 +1363,13 @@ bool concurrent_compute() {
     return s_on;
 }
 void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
-    auto* enc = static_cast<MlrMTLComputeCommandEncoder*>(objc::alloc_object(g_cls_compute_enc, sizeof(MlrMTLComputeCommandEncoder)));
-    enc->cmd_buf = cb;
+    MlrMTLComputeCommandEncoder* const enc = new_compute_encoder(cb);
     enc->concurrent = dispatch_type == 1 && concurrent_compute();
-    enc->barrier_due = true;  // the object is calloc'ed
+    enc->barrier_due = true;  // the state is a block of zeros
     hot_add(dispatch_type == 1 ? kHotComputeEncConcurrent : kHotComputeEncSerial);
     if (cb) ++cb->enc_since_rp;  // render pass statistics
     note_other_work(cb);
-    return adopt_cb_transient(cb, enc);
+    return adopt_cb_transient(cb, enc->obj);  // the object: what a program gets
 }
 void* cb_compute_encoder(MlrMTLCommandBuffer* cb, objc::SEL) { return make_compute_encoder(cb, 0); }
 void* cb_compute_encoder_type(MlrMTLCommandBuffer* cb, objc::SEL, uint64_t type) { return make_compute_encoder(cb, type); }

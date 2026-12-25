@@ -215,10 +215,7 @@ First begin(MlrMTLRenderCommandEncoder* enc, const DrawCall& c, VkPipeline& vari
 void record_locked(MlrMTLRenderCommandEncoder* enc, const First& f, const DrawCall& c) {
     push_tail_locked(enc->rec, kPcMergeTableAt, f.address + kTableAt);
     vkCmdDrawIndexedIndirect(enc->rec->cmd, f.buffer, f.at, 1, sizeof(VkDrawIndexedIndirectCommand));
-    if (!enc->merge_runs) {
-        enc->merge_runs = new Runs;
-        objc::set_object_dtor(enc, &render_encoder_dtor);
-    }
+    if (!enc->merge_runs) enc->merge_runs = new Runs;  // goes with the encoder's state (render_encoder_gone)
     Runs& g = *enc->merge_runs;
     if (g.seq + 1 != enc->draw_seq) g.open = 0;  // something else was recorded since the last run began
     g.seq = enc->draw_seq;

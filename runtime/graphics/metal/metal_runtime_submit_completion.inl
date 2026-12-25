@@ -334,6 +334,7 @@ void cb_release_kept(MlrMTLCommandBuffer* cb) {
     for (uint32_t i = 0; i < kept; ++i) {
         if (objc::ObjcObject* k = table[i]) {
             table[i] = nullptr;
+            enc_let_go(k);
             objc::release_object(k);
         }
     }
@@ -399,7 +400,10 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     for (void* h : info.completed_handlers) release_guest_block(h);
     for (void* h : info.scheduled_handlers) release_guest_block(h);
     for (MlrCAMetalDrawable* d : info.presented) objc::release_object(d);
-    for (objc::ObjcObject* k : info.keep) objc::release_object(k);
+    for (objc::ObjcObject* k : info.keep) {
+        enc_let_go(k);
+        objc::release_object(k);
+    }
 }
 
 void drawable_dtor(objc::ObjcObject* o) {
@@ -1236,7 +1240,10 @@ void completion_thread_main() {
         // The GPU is done with this command buffer: its encoders (and what else it kept alive) lose the reference
         // the command buffer held (adopt_cb_transient): first those it keeps inline (created first), then the rest.
         if (pc.cb) cb_release_kept(pc.cb);
-        for (objc::ObjcObject* k : pc.sync.keep) objc::release_object(k);
+        for (objc::ObjcObject* k : pc.sync.keep) {
+            enc_let_go(k);
+            objc::release_object(k);
+        }
         // Nothing records into it any more and nobody reads its tables: they go now, not with the object, which a thread
         // without an autorelease pool keeps until it ends.
         if (pc.cb) cb_recording_done(pc.cb, /*finished=*/true);

@@ -610,10 +610,7 @@ struct EncoderState {
     const MlrMTLRenderPipelineState* traced = nullptr;
 };
 EncoderState* state_of(MlrMTLRenderCommandEncoder* enc) {
-    if (!enc->mesh) {
-        enc->mesh = new EncoderState;
-        objc::set_object_dtor(enc, &render_encoder_dtor);
-    }
+    if (!enc->mesh) enc->mesh = new EncoderState;  // goes with the encoder's state (render_encoder_gone)
     return enc->mesh;
 }
 void encoder_gone(MlrMTLRenderCommandEncoder* enc) {
@@ -655,47 +652,48 @@ void put_sampler(MlrMTLRenderCommandEncoder* enc, int s, const objc::ObjcObject*
     st->dirty[s] = true;
 }
 
+// A setter of the object or the mesh stage (S of offer_setters): a method of the render encoder (MLR_ENC_IMP).
+#define MLR_MESH_SET(rest, ...) \
+    objc::register_method(g_cls_render_enc, (std::string(S == kObject ? "setObject" : "setMesh") + rest).c_str(), \
+                          MLR_ENC_IMP(__VA_ARGS__))
 template <int S>
 void offer_setters() {
     using objc::IMP;
     using objc::SEL;
     using Enc = MlrMTLRenderCommandEncoder;
     using Sampler = objc::ObjcObject;
-    const auto on = [](const char* rest, auto fn) {
-        const std::string sel = std::string(S == kObject ? "setObject" : "setMesh") + rest;
-        objc::register_method(g_cls_render_enc, sel.c_str(), reinterpret_cast<IMP>(fn));
-    };
-    on("Buffer:offset:atIndex:", +[](Enc* e, SEL, MlrMTLBuffer* b, uint64_t off, uint64_t i) { put_buffer(e, S, b, off, i); });
-    on("BufferOffset:atIndex:", +[](Enc* e, SEL, uint64_t off, uint64_t i) {
+    MLR_MESH_SET("Buffer:offset:atIndex:", +[](Enc* e, SEL, MlrMTLBuffer* b, uint64_t off, uint64_t i) { put_buffer(e, S, b, off, i); });
+    MLR_MESH_SET("BufferOffset:atIndex:", +[](Enc* e, SEL, uint64_t off, uint64_t i) {
         if (!e || i >= 32) return;
         EncoderState* st = state_of(e);
         if (st->base[S][i]) put_address(st, S, i, st->base[S][i] + off);
     });
-    on("Buffers:offsets:withRange:", +[](Enc* e, SEL, MlrMTLBuffer* const* b, const uint64_t* off, NSRange r) {
+    MLR_MESH_SET("Buffers:offsets:withRange:", +[](Enc* e, SEL, MlrMTLBuffer* const* b, const uint64_t* off, NSRange r) {
         for (uint64_t i = 0; i < r.length && r.location + i < 32; ++i) {
             put_buffer(e, S, b ? b[i] : nullptr, off ? off[i] : 0, r.location + i);
         }
     });
-    on("Bytes:length:atIndex:", +[](Enc* e, SEL, const void* bytes, uint64_t len, uint64_t i) {
+    MLR_MESH_SET("Bytes:length:atIndex:", +[](Enc* e, SEL, const void* bytes, uint64_t len, uint64_t i) {
         if (!e || i >= 32 || !bytes || len == 0) return;
         EncoderState* st = state_of(e);
         const uint64_t bda = alloc_args_ring(e->rec, e->cmd_buf, bytes, static_cast<size_t>(len));
         st->base[S][i] = bda;
         put_address(st, S, i, bda);
     });
-    on("Texture:atIndex:", +[](Enc* e, SEL, MlrMTLTexture* t, uint64_t i) { put_texture(e, S, t, i); });
-    on("Textures:withRange:", +[](Enc* e, SEL, MlrMTLTexture* const* t, NSRange r) {
+    MLR_MESH_SET("Texture:atIndex:", +[](Enc* e, SEL, MlrMTLTexture* t, uint64_t i) { put_texture(e, S, t, i); });
+    MLR_MESH_SET("Textures:withRange:", +[](Enc* e, SEL, MlrMTLTexture* const* t, NSRange r) {
         for (uint64_t i = 0; i < r.length && r.location + i < kMaxStageTextures; ++i) put_texture(e, S, t ? t[i] : nullptr, r.location + i);
     });
-    on("SamplerState:atIndex:", +[](Enc* e, SEL, Sampler* p, uint64_t i) { put_sampler(e, S, p, i); });
-    on("SamplerState:lodMinClamp:lodMaxClamp:atIndex:", +[](Enc* e, SEL, Sampler* p, float, float, uint64_t i) { put_sampler(e, S, p, i); });
-    on("SamplerStates:withRange:", +[](Enc* e, SEL, Sampler* const* p, NSRange r) {
+    MLR_MESH_SET("SamplerState:atIndex:", +[](Enc* e, SEL, Sampler* p, uint64_t i) { put_sampler(e, S, p, i); });
+    MLR_MESH_SET("SamplerState:lodMinClamp:lodMaxClamp:atIndex:", +[](Enc* e, SEL, Sampler* p, float, float, uint64_t i) { put_sampler(e, S, p, i); });
+    MLR_MESH_SET("SamplerStates:withRange:", +[](Enc* e, SEL, Sampler* const* p, NSRange r) {
         for (uint64_t i = 0; i < r.length && r.location + i < 16; ++i) put_sampler(e, S, p ? p[i] : nullptr, r.location + i);
     });
-    on("SamplerStates:lodMinClamps:lodMaxClamps:withRange:", +[](Enc* e, SEL, Sampler* const* p, const float*, const float*, NSRange r) {
+    MLR_MESH_SET("SamplerStates:lodMinClamps:lodMaxClamps:withRange:", +[](Enc* e, SEL, Sampler* const* p, const float*, const float*, NSRange r) {
         for (uint64_t i = 0; i < r.length && r.location + i < 16; ++i) put_sampler(e, S, p ? p[i] : nullptr, r.location + i);
     });
 }
+#undef MLR_MESH_SET
 
 void set_object_memory(MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t bytes, uint64_t idx) {
     if (enc && idx < kMeshThreadgroupSlots) state_of(enc)->memory_words[idx] = static_cast<uint32_t>((std::min<uint64_t>(bytes, 1u << 20) + 3) / 4);
@@ -866,12 +864,10 @@ void offer_methods() {
             }));
         offer_setters<kObject>();
         offer_setters<kMesh>();
-        const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_render_enc, sel, reinterpret_cast<IMP>(fn)); };
-        on("setObjectThreadgroupMemoryLength:atIndex:", &set_object_memory);
-        on("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &enc_draw_groups);
-        on("drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &enc_draw_threads);
-        on("drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-           &enc_draw_groups_indirect);
+        objc::register_method(g_cls_render_enc, "setObjectThreadgroupMemoryLength:atIndex:", MLR_ENC_IMP(&set_object_memory));
+        objc::register_method(g_cls_render_enc, "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", MLR_ENC_IMP(&enc_draw_groups));
+        objc::register_method(g_cls_render_enc, "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", MLR_ENC_IMP(&enc_draw_threads));
+        objc::register_method(g_cls_render_enc, "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", MLR_ENC_IMP(&enc_draw_groups_indirect));
         const auto ask = [](const char* sel, uint64_t (*fn)(MlrMTLRenderPipelineState*, SEL)) {
             objc::register_method(g_cls_pso, sel, reinterpret_cast<IMP>(fn));
         };

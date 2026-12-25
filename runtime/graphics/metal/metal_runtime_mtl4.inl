@@ -261,30 +261,32 @@ void renc_order_draws(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t after, uint
     vkCmdPipelineBarrier(enc->rec->cmd, dep.srcStageMask, dep.dstStageMask, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
+// A method of a Metal 4 encoder class (`m4_cls` of the function it stands in): MLR_ENC_IMP, as for the classic ones.
+#define MLR_M4_ON(sel, ...) objc::register_method(m4_cls, sel, MLR_ENC_IMP(__VA_ARGS__))
 void register_render_encoder() {
-    g_cls_renc = objc::register_class("MlrMTL4RenderCommandEncoder", g_cls_render_enc, sizeof(MlrMTLRenderCommandEncoder));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_renc, sel, reinterpret_cast<IMP>(fn)); };
-    on("setArgumentTable:atStages:", &renc_set_table);
-    on("endEncoding", &renc_end);
-    on("drawPrimitives:vertexStart:vertexCount:", &renc_draw);
-    on("drawPrimitives:vertexStart:vertexCount:instanceCount:", &renc_draw_inst);
-    on("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", &renc_draw_base);
-    on("drawPrimitives:indirectBuffer:", &renc_draw_indirect);
-    on("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:", &renc_indexed);
-    on("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:", &renc_indexed_inst);
-    on("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:",
+    g_cls_renc = objc::register_class("MlrMTL4RenderCommandEncoder", g_cls_render_enc, sizeof(MlrEncoderObject));
+    objc::ObjcClass* const m4_cls = g_cls_renc;  // MLR_M4_ON
+    MLR_M4_ON("setArgumentTable:atStages:", &renc_set_table);
+    MLR_M4_ON("endEncoding", &renc_end);
+    MLR_M4_ON("drawPrimitives:vertexStart:vertexCount:", &renc_draw);
+    MLR_M4_ON("drawPrimitives:vertexStart:vertexCount:instanceCount:", &renc_draw_inst);
+    MLR_M4_ON("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", &renc_draw_base);
+    MLR_M4_ON("drawPrimitives:indirectBuffer:", &renc_draw_indirect);
+    MLR_M4_ON("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:", &renc_indexed);
+    MLR_M4_ON("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:", &renc_indexed_inst);
+    MLR_M4_ON("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:",
        &renc_indexed_base);
-    on("drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:", &renc_indexed_indirect);
+    MLR_M4_ON("drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:", &renc_indexed_indirect);
     // Between passes the runtime orders everything itself; inside one, what a program asks for (kOrderSelfDep).
     for (const char* sel : {"barrierAfterQueueStages:beforeStages:visibilityOptions:",
                             "barrierAfterStages:beforeQueueStages:visibilityOptions:"}) {
-        on(sel, +[](void*, SEL, uint64_t, uint64_t, uint64_t) {});
+        MLR_M4_ON(sel, +[](void*, SEL, uint64_t, uint64_t, uint64_t) {});
     }
-    on("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", &renc_order_draws);
-    on("updateFence:afterEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
-    on("waitForFence:beforeEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
-    on("writeTimestampWithGranularity:afterStage:intoHeap:atIndex:", +[](void*, SEL, int64_t, uint64_t, void*, uint64_t) {});
-    on("setDepthTestMinBound:maxBound:", +[](MlrMTLRenderCommandEncoder* e, SEL, float lo, float hi) {
+    MLR_M4_ON("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:", &renc_order_draws);
+    MLR_M4_ON("updateFence:afterEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
+    MLR_M4_ON("waitForFence:beforeEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
+    MLR_M4_ON("writeTimestampWithGranularity:afterStage:intoHeap:atIndex:", +[](void*, SEL, int64_t, uint64_t, void*, uint64_t) {});
+    MLR_M4_ON("setDepthTestMinBound:maxBound:", +[](MlrMTLRenderCommandEncoder* e, SEL, float lo, float hi) {
         if (!e || !(lo <= hi)) return;  // Metal refuses such bounds
         lo = std::clamp(lo, 0.0f, 1.0f);
         hi = std::clamp(hi, 0.0f, 1.0f);
@@ -299,21 +301,21 @@ void register_render_encoder() {
     });
     // struct { uint32_t viewport, target; } per view: one view with a layer of its own is how a program draws into another
     // layer of the pass.
-    on("setVertexAmplificationCount:viewMappings:", +[](void*, SEL, uint64_t n, const uint32_t* views) {
+    MLR_M4_ON("setVertexAmplificationCount:viewMappings:", +[](void*, SEL, uint64_t n, const uint32_t* views) {
         if (n > 1) missing("amplify", "vertex amplification: only the first view is drawn");
         else if (n == 1 && views && (views[0] || views[1])) missing("layer", "a draw into another layer by a view mapping: goes to the pass's first");
     });
-    on("setColorAttachmentMap:", +[](void*, SEL, void* map) {
+    MLR_M4_ON("setColorAttachmentMap:", +[](void*, SEL, void* map) {
         if (map) missing("map", "a colour attachment map: the shader's outputs go to the attachments of their own numbers");
     });
-    on("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+    MLR_M4_ON("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
        &renc_mesh_groups);
-    on("drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &renc_mesh_threads);
-    on("drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &renc_mesh_indirect);
+    MLR_M4_ON("drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &renc_mesh_threads);
+    MLR_M4_ON("drawMeshThreadgroupsWithIndirectBuffer:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:", &renc_mesh_indirect);
 }
 
 // --- MTL4ComputeCommandEncoder -----------------------------------------------------------------------------------------
-using IndirectDispatch = void (*)(MlrMTLComputeCommandEncoder*, SEL, MlrMTLBuffer*, uint64_t, MTLSize);
+using IndirectDispatch = void (*)(MlrEncoderObject*, SEL, MlrMTLBuffer*, uint64_t, MTLSize);
 IndirectDispatch g_indirect_dispatch = nullptr;
 
 void before_dispatch(MlrMTLComputeCommandEncoder* enc) {
@@ -334,10 +336,10 @@ void before_dispatch(MlrMTLComputeCommandEncoder* enc) {
 }
 
 void register_compute_encoder() {
-    g_cls_cenc = objc::register_class("MlrMTL4ComputeCommandEncoder", g_cls_compute_enc, sizeof(MlrMTLComputeCommandEncoder));
-    const auto on = [](const char* sel, auto fn) { objc::register_method(g_cls_cenc, sel, reinterpret_cast<IMP>(fn)); };
+    g_cls_cenc = objc::register_class("MlrMTL4ComputeCommandEncoder", g_cls_compute_enc, sizeof(MlrEncoderObject));
+    objc::ObjcClass* const m4_cls = g_cls_cenc;  // MLR_M4_ON
     // The blit encoder's copies, fills and mipmaps: they use nothing of their object but the command buffer, which lies at
-    // the same place in both.
+    // the same place in both (the encoder's object, not its state: these methods get the object as it is).
     if (objc::ObjcClass* blit = objc::lookup_class("MlrMTLBlitCommandEncoder")) {
         for (const auto& [name, imp] : blit->methods) {
             if (name == "endEncoding" || name == "setLabel:" || name.find("ebug") != std::string::npos) continue;
@@ -349,39 +351,39 @@ void register_compute_encoder() {
         it != g_cls_compute_enc->methods.end()) {
         g_indirect_dispatch = reinterpret_cast<IndirectDispatch>(it->second);
     }
-    on("setArgumentTable:", +[](MlrMTLComputeCommandEncoder* enc, SEL, ArgumentTable* t) {
+    MLR_M4_ON("setArgumentTable:", +[](MlrMTLComputeCommandEncoder* enc, SEL, ArgumentTable* t) {
         if (!enc || enc->m4_table == t) return;
         enc->m4_table = t;
         enc->m4_version = 0;
     });
-    on("dispatchThreadgroups:threadsPerThreadgroup:", +[](MlrMTLComputeCommandEncoder* enc, SEL s, MTLSize groups, MTLSize tg) {
+    MLR_M4_ON("dispatchThreadgroups:threadsPerThreadgroup:", +[](MlrMTLComputeCommandEncoder* enc, SEL s, MTLSize groups, MTLSize tg) {
         before_dispatch(enc);
         cenc_dispatch(enc, s, groups, tg);
     });
-    on("dispatchThreads:threadsPerThreadgroup:", +[](MlrMTLComputeCommandEncoder* enc, SEL s, MTLSize threads, MTLSize tg) {
+    MLR_M4_ON("dispatchThreads:threadsPerThreadgroup:", +[](MlrMTLComputeCommandEncoder* enc, SEL s, MTLSize threads, MTLSize tg) {
         before_dispatch(enc);
         cenc_dispatch_threads(enc, s, threads, tg);
     });
-    on("dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:",
+    MLR_M4_ON("dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:",
        +[](MlrMTLComputeCommandEncoder* enc, SEL s, uint64_t args, MTLSize tg) {
            const HeldBuffer a(args, 12, "arguments of an indirect dispatch");
            if (!a.buf || !g_indirect_dispatch) return;
            before_dispatch(enc);
-           g_indirect_dispatch(enc, s, a.buf, a.off, tg);
+           g_indirect_dispatch(enc->obj, s, a.buf, a.off, tg);  // the class's method: it takes the object
        });
-    on("dispatchThreadsWithIndirectBuffer:", +[](void*, SEL, uint64_t) {
+    MLR_M4_ON("dispatchThreadsWithIndirectBuffer:", +[](void*, SEL, uint64_t) {
         missing("threads", "dispatchThreadsWithIndirectBuffer: the dispatch is left out");
     });
     for (const char* sel : {"barrierAfterQueueStages:beforeStages:visibilityOptions:",
                             "barrierAfterStages:beforeQueueStages:visibilityOptions:",
                             "barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:"}) {
-        on(sel, +[](MlrMTLComputeCommandEncoder* enc, SEL, uint64_t, uint64_t, uint64_t) { if (enc) enc->barrier_due = true; });
+        MLR_M4_ON(sel, +[](MlrMTLComputeCommandEncoder* enc, SEL, uint64_t, uint64_t, uint64_t) { if (enc) enc->barrier_due = true; });
     }
-    on("updateFence:afterEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
-    on("waitForFence:beforeEncoderStages:", +[](MlrMTLComputeCommandEncoder* enc, SEL, void*, uint64_t) { if (enc) enc->barrier_due = true; });
-    on("writeTimestampWithGranularity:intoHeap:atIndex:", +[](void*, SEL, int64_t, void*, uint64_t) {});
+    MLR_M4_ON("updateFence:afterEncoderStages:", +[](void*, SEL, void*, uint64_t) {});
+    MLR_M4_ON("waitForFence:beforeEncoderStages:", +[](MlrMTLComputeCommandEncoder* enc, SEL, void*, uint64_t) { if (enc) enc->barrier_due = true; });
+    MLR_M4_ON("writeTimestampWithGranularity:intoHeap:atIndex:", +[](void*, SEL, int64_t, void*, uint64_t) {});
     // The classic encoder's end orders the dispatches; a run of texture uploads ends as at the end of a blit encoder.
-    on("endEncoding", +[](MlrMTLComputeCommandEncoder* enc, SEL s) {
+    MLR_M4_ON("endEncoding", +[](MlrMTLComputeCommandEncoder* enc, SEL s) {
         if (!enc || !enc->cmd_buf) return;
         {
             RecGuard rg(enc->cmd_buf);
@@ -390,6 +392,8 @@ void register_compute_encoder() {
         cenc_end_encoding(enc, s);
     });
 }
+
+#undef MLR_M4_ON
 
 // --- MTL4CommandBuffer -------------------------------------------------------------------------------------------------
 struct CommandBuffer : objc::ObjcObject {
@@ -420,7 +424,7 @@ void* cb_render(CommandBuffer* c, SEL s, MlrMTLRenderPassDescriptor* rpd) {
         missing("unbegun", "an encoder was asked of a command buffer that was not begun: nil");
         return nullptr;
     }
-    auto* enc = static_cast<MlrMTLRenderCommandEncoder*>(cb_render_encoder(c->cb, s, rpd));
+    auto* const enc = static_cast<objc::ObjcObject*>(cb_render_encoder(c->cb, s, rpd));  // the encoder's object
     if (enc) enc->isa = g_cls_renc;
     return enc;
 }
@@ -430,7 +434,7 @@ void* cb_compute(CommandBuffer* c, SEL) {
         return nullptr;
     }
     // Metal 4 orders dispatches only where the program puts a barrier.
-    auto* enc = static_cast<MlrMTLComputeCommandEncoder*>(make_compute_encoder(c->cb, 1));
+    auto* const enc = static_cast<objc::ObjcObject*>(make_compute_encoder(c->cb, 1));  // the encoder's object
     if (enc) enc->isa = g_cls_cenc;
     return enc;
 }

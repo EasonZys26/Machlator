@@ -70,8 +70,8 @@ inline void ubo_slot_set_ring(UboSlot* slots, uint64_t idx, VkBuffer vb, uint64_
 
 // Occlusion queries of render passes with a visibilityResultBuffer (enc_set_visibility_result_mode): one
 // VK_QUERY_TYPE_OCCLUSION pool per command buffer, taken from a free list by its first pass that reserves queries
-// and given back when that pass's encoder is freed, which happens after the command buffer completed (the command
-// buffer holds its encoders until then). Each pass reserves (and resets) its own range of the pool.
+// and given back when the command buffer lets that pass's encoder go, which is after the GPU completed it
+// (render_encoder_gone). Each pass reserves (and resets) its own range of the pool.
 struct VisQueryPool {
     VkQueryPool pool = VK_NULL_HANDLE;
     vk::VkAllocatedBuffer marks{};  // MACHLATOR_VIS_MARK: eight bytes for each query, written by the draws themselves
@@ -99,7 +99,20 @@ namespace gbuf_log {
 struct DrawRec;  // metal_runtime_diag_draw_stats.inl
 }
 
-struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
+// The object a program holds for a render or compute encoder (metal_runtime_enc_state.hpp). Small, so that one a thread
+// without an autorelease pool keeps for the whole run holds little. What the encoder records with is its state, the
+// struct below (or MlrMTLComputeCommandEncoder): a block of its own, which goes back to its pool when the command buffer
+// lets the encoder go (enc_let_go). The runtime's own code works with the state; `obj` in it is this object.
+struct MlrEncoderObject : objc::ObjcObject {
+    MlrMTLCommandBuffer* cmd_buf;  // where the blit encoder's object has its own: Metal 4's compute encoder runs its methods
+    std::atomic<void*> state;      // by `kind`; nullptr once it was given back
+    uint8_t kind;                  // kEncRender / kEncCompute
+};
+constexpr uint8_t kEncRender = 0, kEncCompute = 1;
+
+// A render encoder's state. Zero when the encoder is made, but for `obj` and `cmd_buf`.
+struct MlrMTLRenderCommandEncoder {
+    MlrEncoderObject* obj = nullptr;  // what the program gets and the command buffer keeps
     MlrMTLCommandBuffer* cmd_buf = nullptr;
     // Where draws and state are recorded (cmd, raster_owner, bound descriptor set, topology): cmd_buf itself, or
     // for a sub-encoder of a parallel encoder a private recording state whose cmd is the sub-encoder's secondary
@@ -344,7 +357,9 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     bool trail_begun = false;  // ... and whether this encoder has drawn
 };
 
-struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
+// A compute encoder's state. Zero when the encoder is made, but for `obj` and `cmd_buf`.
+struct MlrMTLComputeCommandEncoder {
+    MlrEncoderObject* obj = nullptr;  // as in MlrMTLRenderCommandEncoder
     MlrMTLCommandBuffer* cmd_buf = nullptr;
     MlrMTLComputePipelineState* active_pso = nullptr;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
@@ -476,6 +491,86 @@ objc::ObjcClass* g_cls_pso = nullptr;
 objc::ObjcClass* g_cls_compute_pso = nullptr;
 objc::ObjcClass* g_cls_layer = nullptr;
 objc::ObjcClass* g_cls_drawable = nullptr;
+
+// --- Encoder objects and their states (metal_runtime_enc_state.hpp) ---------------------------------------------------
+// Blocks for the states, zero when handed out. Up to kEncStatesKept of each kind wait for the next encoder (2 MiB of
+// render states, 0.6 MiB of compute ones); what comes back beyond that goes to the allocator. Never destroyed: threads
+// may still record when the process ends.
+constexpr uint32_t kEncStatesKept = 256;
+enc_state::Pool& g_render_enc_states = *new enc_state::Pool(sizeof(MlrMTLRenderCommandEncoder), kEncStatesKept);
+enc_state::Pool& g_compute_enc_states = *new enc_state::Pool(sizeof(MlrMTLComputeCommandEncoder), kEncStatesKept);
+std::atomic<int64_t> g_enc_objects_alive{0};  // for the "Encoders" line of the log
+
+// A method of the encoder classes, for objc::register_method: MLR_ENC_IMP(function or +[] lambda). One whose first
+// parameter is the encoder's state is called with the state of the object the message went to, and not at all (the
+// answer is zero) once that state was given back. One that takes the object as void* or objc::ObjcObject* does not look
+// into the encoder and is registered as it is. Anything else does not compile.
+template <auto Fn>
+struct EncMethod;
+template <class R, class... A, R (*Fn)(MlrMTLRenderCommandEncoder*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = &enc_state::Call<MlrEncoderObject, MlrMTLRenderCommandEncoder, Fn>::run;
+};
+template <class R, class... A, R (*Fn)(MlrMTLComputeCommandEncoder*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = &enc_state::Call<MlrEncoderObject, MlrMTLComputeCommandEncoder, Fn>::run;
+};
+template <class R, class... A, R (*Fn)(void*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = Fn;
+};
+template <class R, class... A, R (*Fn)(objc::ObjcObject*, objc::SEL, A...)>
+struct EncMethod<Fn> {
+    static constexpr auto imp = Fn;
+};
+#define MLR_ENC_IMP(...) reinterpret_cast<objc::IMP>(EncMethod<(__VA_ARGS__)>::imp)
+
+void render_encoder_gone(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_rec_render_encoder.inl
+
+// The state of `o` goes back to its pool, with what the encoder still owned. Once per object, whoever asks first: the
+// command buffer that lets the encoder go, or the object's own end.
+inline void enc_state_gone(MlrEncoderObject* o) {
+    void* const s = enc_state::detach(o);
+    if (!s) return;
+    if (o->kind == kEncRender) {
+        render_encoder_gone(static_cast<MlrMTLRenderCommandEncoder*>(s));
+        g_render_enc_states.give(s);
+    } else {
+        g_compute_enc_states.give(s);
+    }
+}
+inline void enc_object_dtor(objc::ObjcObject* o) {
+    enc_state_gone(static_cast<MlrEncoderObject*>(o));
+    g_enc_objects_alive.fetch_sub(1, std::memory_order_relaxed);
+}
+// A command buffer lets go of `k`, an object it kept until its GPU work was done (or until it died uncommitted): if `k`
+// is an encoder, its state goes now, whoever else still holds the object. Metal 4's encoder classes are subclasses.
+inline void enc_let_go(objc::ObjcObject* k) {
+    const objc::ObjcClass* c = k->isa;
+    if (c && c != g_cls_render_enc && c != g_cls_compute_enc) c = c->superclass;
+    if (c && (c == g_cls_render_enc || c == g_cls_compute_enc)) enc_state_gone(static_cast<MlrEncoderObject*>(k));
+}
+
+// A new encoder of `cb`: the object and its state, both zero but for their links.
+template <class State>
+inline State* enc_new(objc::ObjcClass* cls, uint8_t kind, MlrMTLCommandBuffer* cb) {
+    auto* const o = static_cast<MlrEncoderObject*>(objc::alloc_object(cls, sizeof(MlrEncoderObject)));
+    auto* const s = static_cast<State*>((kind == kEncRender ? g_render_enc_states : g_compute_enc_states).take());
+    s->obj = o;
+    s->cmd_buf = cb;
+    o->cmd_buf = cb;
+    o->kind = kind;
+    o->state.store(s, std::memory_order_release);
+    objc::set_object_dtor(o, &enc_object_dtor);
+    g_enc_objects_alive.fetch_add(1, std::memory_order_relaxed);
+    return s;
+}
+inline MlrMTLRenderCommandEncoder* new_render_encoder(MlrMTLCommandBuffer* cb) {
+    return enc_new<MlrMTLRenderCommandEncoder>(g_cls_render_enc, kEncRender, cb);
+}
+inline MlrMTLComputeCommandEncoder* new_compute_encoder(MlrMTLCommandBuffer* cb) {
+    return enc_new<MlrMTLComputeCommandEncoder>(g_cls_compute_enc, kEncCompute, cb);
+}
 
 MlrMTLDevice* g_default_device = nullptr;
 
