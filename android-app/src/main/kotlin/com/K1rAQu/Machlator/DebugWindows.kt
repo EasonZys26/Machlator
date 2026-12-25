@@ -101,6 +101,8 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ENGINE_OBJECTS", "0", str(R.string.on_by_default_unreal_engine_4), onByDefault = true),
             RuntimeSwitch("MACHLATOR_FACTORY_OBJECTS", "0", str(R.string.switch_factory_objects), onByDefault = true),
             RuntimeSwitch("MACHLATOR_PACK_MAPS", "0", str(R.string.switch_pack_maps), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_LAZY_CODE", "1", str(R.string.switch_lazy_code)),
+            RuntimeSwitch("MACHLATOR_ARGS_RING_LEAN", "1", str(R.string.switch_args_ring_lean)),
             RuntimeSwitch("MACHLATOR_MEMORY_TWICE", "0", str(R.string.switch_memory_twice), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MEM_RESERVE_MIB", "1024", str(R.string.switch_mem_reserve)),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", str(R.string.every_30_s_logs_how_much)),

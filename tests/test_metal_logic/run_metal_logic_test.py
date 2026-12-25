@@ -16,8 +16,10 @@ TESTS = {
     "alloc_guard": ["tests/test_metal_logic/alloc_guard_test.cpp"],
     "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
                          "runtime/graphics/metal/compile_governor.cpp"],
+    "args_spare": ["tests/test_metal_logic/args_spare_test.cpp"],
     "begun_pipelines": ["tests/test_metal_logic/begun_pipelines_test.cpp"],
     "bake_skip": ["tests/test_metal_logic/bake_skip_test.cpp"],
+    "cmd_parts": ["tests/test_metal_logic/cmd_parts_test.cpp"],
     "compute_run": ["tests/test_metal_logic/compute_run_test.cpp"],
     "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "cpu_copy": ["tests/test_metal_logic/cpu_copy_test.cpp"],
@@ -43,6 +45,8 @@ TESTS = {
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
     "map_packer": ["tests/test_metal_logic/map_packer_test.cpp"],
+    "lazy_code": ["tests/test_metal_logic/lazy_code_test.cpp"],        # the loader's
+    "memory_names": ["tests/test_metal_logic/memory_names_test.cpp"],  # the memory report's
     "memory_views": ["tests/test_metal_logic/memory_views_test.cpp"],
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],
     "msl_entries": ["tests/test_metal_logic/msl_entries_test.cpp"],

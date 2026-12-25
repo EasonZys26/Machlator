@@ -570,6 +570,9 @@ __attribute__((visibility("default"))) int mlr_vkhook_heap_stats(VkHookHeapStats
 
 __attribute__((visibility("default"))) uint64_t mlr_vkhook_heap_trim(void) { return driver_heap::trim(); }
 
+// Every ten seconds or so: free pages nobody took since the last call give their memory back (driver_heap::settle).
+__attribute__((visibility("default"))) uint64_t mlr_vkhook_heap_settle(void) { return driver_heap::settle(); }
+
 // libvndksupport: void* android_load_sphal_library(const char* name, int flag)
 __attribute__((visibility("default"))) void* android_load_sphal_library(const char* filename, int flags) {
     android_dlextinfo ext{};

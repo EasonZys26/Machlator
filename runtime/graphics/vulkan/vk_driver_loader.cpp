@@ -62,6 +62,7 @@ MlrVkHookKgslRefusalsFn g_hook_refusals = nullptr;
 MlrVkHookFaultsSurvivedFn g_hook_faults_survived = nullptr;
 MlrVkHookHeapStatsFn g_hook_heap_stats = nullptr;
 MlrVkHookHeapTrimFn g_hook_heap_trim = nullptr;
+MlrVkHookHeapTrimFn g_hook_heap_settle = nullptr;
 
 // Readable mapping check (/proc/self/maps) before decoding code bytes of libdl.
 bool address_readable(uintptr_t addr) {
@@ -258,6 +259,7 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
     g_hook_faults_survived = reinterpret_cast<MlrVkHookFaultsSurvivedFn>(dlsym(hook, "mlr_vkhook_faults_survived"));
     g_hook_heap_stats = reinterpret_cast<MlrVkHookHeapStatsFn>(dlsym(hook, "mlr_vkhook_heap_stats"));
     g_hook_heap_trim = reinterpret_cast<MlrVkHookHeapTrimFn>(dlsym(hook, "mlr_vkhook_heap_trim"));
+    g_hook_heap_settle = reinterpret_cast<MlrVkHookHeapTrimFn>(dlsym(hook, "mlr_vkhook_heap_settle"));
     VkHookParams params{};
     params.abi_version = kVkHookAbiVersion;
     params.driver_dir = cfg.driver_dir.c_str();
@@ -315,6 +317,8 @@ bool custom_driver_heap_stats(DriverHeapStats* out) {
 uint64_t custom_driver_faults_survived() { return g_hook_faults_survived ? g_hook_faults_survived() : 0; }
 
 uint64_t custom_driver_heap_trim() { return g_hook_heap_trim ? g_hook_heap_trim() : 0; }
+
+uint64_t custom_driver_heap_settle() { return g_hook_heap_settle ? g_hook_heap_settle() : 0; }
 
 namespace {
 // msm_kgsl.h: struct kgsl_pagefault_report, kgsl_fault, kgsl_fault_report (graphics-kernel, Linux 5.15 and newer).

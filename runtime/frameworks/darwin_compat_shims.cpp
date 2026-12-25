@@ -62,6 +62,7 @@
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/freed_memory.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../loader/lazy_code.hpp"
 #include "carbon_keylayout.hpp"
 #include "code_signature.hpp"
 #include "curl_shims.hpp"
@@ -1195,6 +1196,8 @@ int compat_mach_make_memory_entry_64(uint32_t, uint64_t* size, uint64_t, int, ui
 int compat_mach_vm_read_overwrite(uint32_t, uint64_t addr, uint64_t size, uint64_t data, uint64_t* outsize) {
     iovec local{reinterpret_cast<void*>(data), static_cast<size_t>(size)};
     iovec remote{reinterpret_cast<void*>(addr), static_cast<size_t>(size)};
+    // The kernel reads: code of the game that has not come from its file yet would be "no memory" to it.
+    loader::lazy_code::make_present(reinterpret_cast<const void*>(addr), static_cast<size_t>(size));
     const ssize_t n = ::process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
     if (n < 0 || static_cast<uint64_t>(n) != size) {
         if (outsize) *outsize = n > 0 ? static_cast<uint64_t>(n) : 0;

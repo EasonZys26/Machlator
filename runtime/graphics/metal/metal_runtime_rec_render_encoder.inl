@@ -1191,7 +1191,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         enc->bake_image = reinterpret_cast<uint64_t>(t->vk_img.image);
         enc->bake_level = t->view_base_mip + static_cast<uint32_t>(catts[0]->level) +
                           ((t->view_base_layer + static_cast<uint32_t>(catts[0]->slice)) << 8);
-        cb->scratch_draws.pass_begins(enc->bake_image, enc->bake_level);
+        if (ScratchDraws* drawn = cb->scratch.peek()) drawn->pass_begins(enc->bake_image, enc->bake_level);
     }
     enc->split = false;
     if (g_split_pass.width != 0 && ext.width == g_split_pass.width && ext.height == g_split_pass.height && !partial_area &&
@@ -1834,7 +1834,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         if (enc->overlap_fragments_wrote) cb->overlap_chain.fragments_wrote();
         pass_overlap::count_pass(enc->overlapping);
     }
-    ++cb->work.passes;
+    ++cb->parts.get().work.passes;
     trail::on_pass(enc, cb);
     if (enc->probe_pass || bc_wanted(cb)) {
         // Attachment summary for the GPU breadcrumb of this pass (PSO tags are appended by setRenderPipelineState).

@@ -17,6 +17,7 @@
 #include "../core/logger.hpp"
 #include "../darwin/darwin_tsd.hpp"
 #include "../loader/dyld_compat.hpp"
+#include "../loader/lazy_code.hpp"
 #include "pac_a_key.hpp"
 #include "stub_pool.hpp"
 #include "tpidrro_inplace.hpp"
@@ -591,6 +592,7 @@ void strengthen_acquire_loads(loader::LoadedImage* img) {
             const uintptr_t lo = reinterpret_cast<uintptr_t>(host) & ~(page_sz - 1);
             const uintptr_t hi = (reinterpret_cast<uintptr_t>(host + n) + page_sz - 1) & ~(page_sz - 1);
             auto* range = reinterpret_cast<void*>(lo);
+            loader::lazy_code::make_present(range, hi - lo);  // the search above has read it all already
             if (mprotect(range, hi - lo, PROT_READ | PROT_WRITE) == 0) {
                 // LDAR / LDARB / LDARH: size 001000 110 11111 111111 Rn Rt
                 for (uint32_t* p : sites) *p = (*p & 0xC00003FFu) | 0x08DFFC00u;

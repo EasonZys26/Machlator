@@ -674,14 +674,13 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     bool graphics_desc_bound = false;
     bool compute_desc_bound = false;
     // Push constants last sent to `cmd` with the shared pipeline layout (push_shared_constants_locked,
-    // metal_runtime_core_state.inl): bytes [0, pc_known) of pc_sent, while pc_cmd is `cmd` and pc_epoch is the current
-    // g_pc_epoch. pc_known is also cleared wherever graphics_desc_bound / compute_desc_bound are (a new recording,
+    // metal_runtime_core_state.inl): bytes [0, pc_known) of parts' pc_sent, while pc_cmd is `cmd` and pc_epoch is the
+    // current g_pc_epoch. pc_known is also cleared wherever graphics_desc_bound / compute_desc_bound are (a new recording,
     // vkCmdExecuteCommands, internal passes and engines that record with entry points of their own). Same guard as
     // raster_owner.
     VkCommandBuffer pc_cmd = VK_NULL_HANDLE;
     uint64_t pc_epoch = 0;
     uint32_t pc_known = 0;
-    alignas(8) uint8_t pc_sent[256]{};
     int32_t cur_prim_topology = -1;
     int32_t cur_prim_restart = -1;
     // A draw without rasterization was recorded (its vertex function writes memory) and no barrier since that a vertex
@@ -691,18 +690,19 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // copies, indirect arguments, the host): see flush_compute_writes_locked.
     bool compute_finish_pending = false;
     // Blit-encoder buffer copies / fills were recorded into `cmd` and their writes are not yet made visible to
-    // non-transfer consumers (flush_compute_writes_locked records that barrier). xfer_ranges: GPU address ranges they
+    // non-transfer consumers (flush_compute_writes_locked records that barrier). xfer: GPU address ranges they
     // read / wrote since the last barrier in front of a transfer; a further buffer copy whose ranges overlap none of
-    // them needs no barrier (see xfer_begin_locked). Same guard as compute_finish_pending.
+    // them needs no barrier (see xfer_begin_locked). Same guard as compute_finish_pending. A block of its own
+    // (metal_runtime_cmd_parts.hpp): none = an empty table.
     bool xfer_pending = false;
-    XferRanges xfer_ranges;
+    cmd_parts::Part<XferRanges> xfer;
     VkImage last_upload_image = VK_NULL_HANDLE;  // statistics: destination of the previous buffer->texture copy
     // Open run of blit-encoder buffer -> texture uploads (upload_run_close_locked): consecutive uploads into one
     // image share one pair of layout transitions instead of a pair each. Inside this command buffer upload_image
     // stays in TRANSFER_DST_OPTIMAL until the run is closed; its tracked layout (vk_img.current_layout) already
     // says upload_home, which is what the image is in for every command buffer that runs before or after this one.
-    // upload_boxes: the regions the run wrote, so that a copy overlapping an earlier one starts a new run (ordered
-    // by its transitions) instead of racing it. Same guard as compute_finish_pending.
+    // parts' upload_boxes: the regions the run wrote (the first upload_n of them), so that a copy overlapping an earlier
+    // one starts a new run (ordered by its transitions) instead of racing it. Same guard as compute_finish_pending.
     VkImage upload_image = VK_NULL_HANDLE;
     VkImageLayout upload_home = VK_IMAGE_LAYOUT_UNDEFINED;
     uint32_t upload_mips = 1, upload_layers = 1;
@@ -711,7 +711,8 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     struct UploadBox {
         uint32_t mip, layer;
         int32_t x0, y0, z0, x1, y1, z1;
-    } upload_boxes[16]{};
+    };
+    static constexpr uint32_t kUploadBoxes = 16;
     // Copies out of textures into buffers noted and not recorded yet (metal_runtime_readback_run.hpp,
     // readback_run_close_locked). Made at the first one, freed with the command buffer. Never open together with a run of
     // uploads or with compute_finish_pending / xfer_pending: its first copy flushes those, and each of them closes it.
@@ -765,7 +766,10 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     std::atomic<uint32_t> tex_copies{0};
     std::atomic<bool> other_work{false};
     std::atomic<bool> wait_left_out{false};  // a -waitUntilCompleted returned early: the game is told it is completed
-    ScratchDraws scratch_draws;  // compression draws that are spared if the texture goes without the level (bake_skip.hpp)
+    bool finished_counted = false;  // it is one of g_cb_finished_alive (cb_recording_done, cmd_buffer_dtor)
+    // Compression draws that are spared if the texture goes without the level (bake_skip.hpp). A block of its own: none =
+    // nothing was drawn that could be spared, which is every command buffer of most games.
+    cmd_parts::Part<ScratchDraws> scratch;
     friend void note_other_work(MlrMTLCommandBuffer* cb) {
         if (!cb) return;
         cb->other_work.store(true, std::memory_order_relaxed);
@@ -825,26 +829,40 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // Args ring chunks (by buffer handle: a chunk is freed only with no reference left, so a handle cannot be reused
     // while listed here) that recording targets of this command buffer took blocks from (the command buffer itself and
     // its parallel sub-encoders): one reference each (ArgsChunk::open), dropped once this command buffer has its
-    // submission number or dies uncommitted (args_release_refs). Guarded by g_bindless_mtx.
+    // submission number or dies uncommitted (args_release_refs). Guarded by g_bindless_mtx. The handles: parts'
+    // args_refs, the first args_ref_n of them.
     static constexpr uint32_t kArgsRefs = 8;
-    VkBuffer args_refs[kArgsRefs]{};
     uint32_t args_ref_n = 0;
     // GPU fault trace (trace_cb): the shaders bound, appended here instead of in a map under g_trace_mtx. trace_busy
     // serialises the parallel sub-encoders of this command buffer, which append from their own threads. Taken (and
     // freed) by trace_submit, or by cmd_buffer_dtor for a command buffer never committed.
     std::string* trace = nullptr;
     std::atomic<bool> trace_busy{false};
-    // Its render passes and copies, in numbers, for the same report. Guarded by this command buffer's recording lock.
-    submit_note::WorkNote work;
     // Objects kept alive until completion (adopt_cb_transient): the first kKeepInline without a lock (a slot is claimed
-    // with keep_n.fetch_add), any further ones in g_cbsync[cb].keep. Released by the completion thread, or by
-    // cmd_buffer_dtor for a command buffer never committed.
+    // with keep_n.fetch_add) in parts' keep_inline, any further ones in g_cbsync[cb].keep. Released by the completion
+    // thread, or by cmd_buffer_dtor for a command buffer never committed.
     static constexpr uint32_t kKeepInline = 24;
     std::atomic<uint32_t> keep_n{0};
-    objc::ObjcObject* keep_inline[kKeepInline]{};
-    // The last two buffers a blit kept (keep_for_cb): a buffer already kept is not kept again (a kept buffer cannot be
-    // freed, so its address stays unique). Guarded by this command buffer's recording lock.
-    const void* blit_kept[2]{};
+    // The tables only the recording needs, in a block of their own (metal_runtime_cmd_parts.hpp): made at the first use
+    // of any of them, freed when the GPU has finished the command buffer (cb_recording_done) or with the object. They
+    // were 1192 of the object's 4904 bytes, the two blocks above (`xfer`, `scratch`) 3024 more, and an object that a
+    // thread without an autorelease pool made stays until that thread ends.
+    struct RecordingParts {
+        // The push constants last sent: see pc_known.
+        alignas(8) uint8_t pc_sent[256];
+        // The regions of the open run of uploads: see upload_n.
+        UploadBox upload_boxes[kUploadBoxes];
+        // See args_ref_n.
+        VkBuffer args_refs[kArgsRefs];
+        // Its render passes and copies, in numbers, for the fault report. Guarded by the recording lock.
+        submit_note::WorkNote work;
+        // See keep_n.
+        objc::ObjcObject* keep_inline[kKeepInline];
+        // The last two buffers a blit kept (keep_for_cb): a buffer already kept is not kept again (a kept buffer cannot
+        // be freed, so its address stays unique). Guarded by the recording lock.
+        const void* blit_kept[2];
+    };
+    cmd_parts::Part<RecordingParts> parts;
     // Occlusion queries (vis_pool_begin_locked): this command buffer's query pool (owned by the render encoder that
     // took it, which gives it back once the command buffer completed) and its next unreserved query. Guarded by this
     // command buffer's recording lock (render passes begin under it). Zero (calloc) = none.
@@ -855,6 +873,9 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // completion thread after commit.
     std::vector<std::pair<MlrMTLBuffer*, uint64_t>>* vis_check = nullptr;
 };
+// A finished command buffer may stay in memory for the rest of the run (metal_runtime_cmd_parts.hpp), 696 bytes of it on
+// arm64: a table that only the recording needs belongs in RecordingParts or in a block of its own, not in the object.
+static_assert(sizeof(MlrMTLCommandBuffer) <= 1024, "MlrMTLCommandBuffer grew: put recording tables into its blocks");
 
 // Layout shared with air_lower.hpp (kStageArgsGridOffset == offsetof(grid_size)).
 struct StageArgs {

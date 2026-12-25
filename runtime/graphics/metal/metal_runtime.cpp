@@ -42,6 +42,8 @@
 #include "metal_runtime_span_index.hpp"
 #include "metal_runtime_staging_pool.hpp"
 #include "metal_runtime_submit_note.hpp"
+#include "metal_runtime_args_spare.hpp"
+#include "metal_runtime_cmd_parts.hpp"
 #include "metal_runtime_xfer_ranges.hpp"
 #include "present_fit.hpp"
 #include "metal4_tables.hpp"

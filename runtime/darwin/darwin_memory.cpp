@@ -22,7 +22,9 @@
 
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "../loader/lazy_code.hpp"
 #include "../vfs/net_vfs.hpp"
+#include "memory_names.hpp"
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -637,6 +639,9 @@ extern "C" int darwin_mprotect(void* addr, size_t len, int prot) {
         darwin_is_jit_address(reinterpret_cast<uintptr_t>(addr))) {
         eff_prot = t_jit_write_protected ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
     }
+    // The game's own code that has not been read from its file yet (loader/lazy_code.hpp) comes first: a protection
+    // that gives access would show zeros there.
+    if (eff_prot != PROT_NONE) machlator::loader::lazy_code::make_present(addr, len);
     machlator::darwin::before_memory_becomes_executable(addr, len, eff_prot);
     const cold::Change change(addr, len);
     const auto protect = core::g_memory_protect_hook.load(std::memory_order_acquire);
@@ -819,6 +824,10 @@ extern "C" void darwin_log_memory_owners() {
     unsigned long long rss[kOwners] = {}, swap[kOwners] = {}, lazy[kOwners] = {}, huge = 0;
     size_t maps[kOwners] = {}, all_maps = 0;
     Owner cur = kOtherAnon;
+    // "Other anonymous" by the kernel's name for each mapping (memory_names.hpp): static, this thread alone reports.
+    static memory_names::Table names;
+    names = {};
+    memory_names::Entry* named = nullptr;
     char line[768];
     while (std::fgets(line, sizeof(line), f)) {
         unsigned long a = 0, b = 0;
@@ -826,20 +835,32 @@ extern "C" void darwin_log_memory_owners() {
         int name_at = 0;
         if (std::sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &a, &b, perms, &name_at) == 3 && name_at > 0) {
             const char* name = line + name_at;
+            named = nullptr;
             if (std::strstr(name, kGuestVmaName)) cur = kGuest;
             else if (std::strstr(name, "[anon:scudo") || std::strstr(name, "[anon:libc_malloc") || std::strstr(name, "[heap]") || std::strstr(name, "mlr_zone")) cur = kHeap;
             else if (std::strstr(name, "kgsl")) cur = kGpu;
             else if (std::strstr(name, cold::kFileName)) cur = kCold;
+            else if (std::strstr(name, "memfd:mlr-code")) {  // loader/lazy_code.hpp: memory like any other, with a file's name
+                cur = kOtherAnon;
+                named = memory_names::row(names, "[anon:game code read at first use]");
+            }
             else if (name[0] == '/') cur = (std::strncmp(name, "/storage/", 9) == 0 || std::strncmp(name, "/sdcard/", 8) == 0 ||
                                            std::strstr(name, ".app/")) ? kGameFiles : kOtherFiles;
             else cur = kOtherAnon;
+            if (cur == kOtherAnon && !named) named = memory_names::row(names, name);
+            if (named) ++named->mappings;
             ++maps[cur];
             ++all_maps;
             continue;
         }
         unsigned long long kb = 0;
-        if (std::sscanf(line, "Rss: %llu kB", &kb) == 1) rss[cur] += kb;
-        else if (std::sscanf(line, "Swap: %llu kB", &kb) == 1) swap[cur] += kb;
+        if (std::sscanf(line, "Rss: %llu kB", &kb) == 1) {
+            rss[cur] += kb;
+            if (named) named->rss_kb += kb;
+        } else if (std::sscanf(line, "Swap: %llu kB", &kb) == 1) {
+            swap[cur] += kb;
+            if (named) named->swap_kb += kb;
+        }
         else if (std::sscanf(line, "LazyFree: %llu kB", &kb) == 1) lazy[cur] += kb;
         else if (cur == kGuest && std::sscanf(line, "AnonHugePages: %llu kB", &kb) == 1) huge += kb;
     }
@@ -868,6 +889,21 @@ extern "C" void darwin_log_memory_owners() {
              swap[kGpu] >> 10,
              rss[kGameFiles] >> 10, rss[kOtherAnon] >> 10, swap[kOtherAnon] >> 10, rss[kOtherFiles] >> 10,
              lazy[kGuest] >> 10, lazy_other >> 10, madv[0] ? madv : "none so far");
+    {
+        char rows[1100];
+        memory_names::describe(names, 14, rows, sizeof(rows));
+        MLR_LOGI(kTag, "Other anonymous memory by name, MiB in memory + swapped in N mappings: %s", rows[0] ? rows : "none");
+    }
+    if (const loader::lazy_code::Stats c = loader::lazy_code::stats(); c.images) {
+        MLR_LOGI(kTag, "Game code read at its first use (MACHLATOR_LAZY_CODE=1): %.1f of %.1f MiB so far (%.0f %%) in %d "
+                 "image(s); %llu chunks read in %.1f ms together, the longest %.0f us; %llu waits for another thread's "
+                 "read, %llu could not be read",
+                 static_cast<double>(c.present_bytes) / 1048576.0, static_cast<double>(c.bytes) / 1048576.0,
+                 c.bytes ? 100.0 * static_cast<double>(c.present_bytes) / static_cast<double>(c.bytes) : 0.0, c.images,
+                 static_cast<unsigned long long>(c.loads), static_cast<double>(c.load_ns) / 1e6,
+                 static_cast<double>(c.longest_ns) / 1e3, static_cast<unsigned long long>(c.waits),
+                 static_cast<unsigned long long>(c.failed));
+    }
     if (const machlator::darwin::ZoneBlocks z = machlator::darwin::zone_blocks_stats(); z.peak_blocks) {
         MLR_LOGI(kTag, "Large blocks of the game's malloc zones (MACHLATOR_ZONE_BLOCKS=0 turns this off): %llu with %llu MiB in one "
                  "mapping, at most %llu with %llu MiB, %llu had no room", static_cast<unsigned long long>(z.blocks),

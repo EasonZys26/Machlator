@@ -63,6 +63,7 @@
 #include "../darwin/darwin_sync.hpp"
 #include "../darwin/libcxx_bridge.hpp"
 #include "../darwin/freed_memory.hpp"
+#include "../darwin/signal_registers.hpp"
 #include "../darwin/thread_placement.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../frameworks/darwin_compat_shims.hpp"
@@ -83,6 +84,7 @@
 #include "../graphics/metal/spirv_relaxed.hpp"
 #include "../graphics/vulkan/vk_context.hpp"
 #include "../loader/dyld_compat.hpp"
+#include "../loader/lazy_code.hpp"
 #include "../loader/macho_functions.hpp"
 #include "../loader/macho_unwind.hpp"
 #include "../loader/symbol_resolver.hpp"
@@ -697,8 +699,35 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
 // The runtime's own handler for the fatal signals in kCrashSignals: two fault kinds that are not crashes go first (a
 // call into an unresolved import's data slot, a fault in JIT code the guest turns into an exception), then
 // report_fault writes the report, and the signal goes on to the action before ours (debuggerd: the tombstone).
+// Was the access that faulted a write? From what the kernel wrote into the signal frame; false where it cannot be told.
+bool fault_was_write(void* uctx_raw) {
+    auto* uc = static_cast<ucontext_t*>(uctx_raw);
+    if (!uc) return false;
+#if defined(__aarch64__)
+    // ESR_EL1: class 0x24 / 0x25 is a data abort, whose bit 6 says "write"; an instruction abort (0x20 / 0x21) never is.
+    if (const uint8_t* rec = darwin::find_frame_record(uc->uc_mcontext, darwin::kFrameEsr, 16)) {
+        uint64_t esr = 0;
+        std::memcpy(&esr, rec + 8, 8);
+        const uint32_t cls = static_cast<uint32_t>(esr >> 26) & 0x3f;
+        return (cls == 0x24 || cls == 0x25) && (esr & 0x40) != 0;
+    }
+    return false;
+#elif defined(__x86_64__)
+    return (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
+#else
+    return false;
+#endif
+}
+
 void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     const int saved_errno = errno;
+    // Code of the game that is read from its file when it is first used (loader/lazy_code.hpp): there now, the
+    // access runs again.
+    if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR &&
+        loader::lazy_code::on_fault(info->si_addr, fault_was_write(uctx_raw))) {
+        errno = saved_errno;
+        return;
+    }
     // Memory the runtime backs at its first touch (sparse placement heaps): backed now, the access runs again.
     if (sig == SIGSEGV && info && info->si_code == SEGV_ACCERR) {
         if (auto hook = core::g_memory_fault_hook.load(std::memory_order_acquire); hook && hook(info->si_addr)) {
@@ -737,6 +766,10 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
         errno = saved_errno;
         return;
+    }
+    if (sig == SIGSEGV && info && loader::lazy_code::failed_at(info->si_addr)) {
+        emit_crash_line("\n[MACHLATOR_LAZY_CODE=1] The game's code at the address of this fault could not be read from the game's "
+                        "file: a read error of the storage, or the file was changed while the game ran.\n");
     }
     write_fault_report(sig, info, uctx_raw, nullptr);
     if (sig == SIGALRM) _exit(128 + sig);  // the test timer ends the run quietly, as before

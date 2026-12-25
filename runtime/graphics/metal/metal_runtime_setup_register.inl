@@ -2467,9 +2467,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // buffers are retained until the GPU finished the command buffer (released on the completion thread).
     // Called with the command buffer's recording lock held.
     static auto keep_for_cb = +[](MlrMTLCommandBuffer* cb, MlrMTLBuffer* b) {
-        if (!cb || !b || cb->committed || cb->blit_kept[0] == b || cb->blit_kept[1] == b) return;
-        cb->blit_kept[1] = cb->blit_kept[0];
-        cb->blit_kept[0] = b;
+        if (!cb || !b || cb->committed) return;
+        const void** const kept = cb->parts.get().blit_kept;
+        if (kept[0] == b || kept[1] == b) return;
+        kept[1] = kept[0];
+        kept[0] = b;
         objc::retain_object(b);
         adopt_cb_transient(cb, b, /*returned_to_game=*/false);
     };
@@ -2598,12 +2600,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
         if (!tex_level_there(dst, dlevel)) {  // a level the image goes without (texture_mip_skip)
             g_stat_tex_cap_uploads.fetch_add(1, std::memory_order_relaxed);
-            if (const uint32_t n = be->cmd_buf->scratch_draws.left_out(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff)) {
+            // (No table of spared draws in this command buffer: nothing was drawn that could be.)
+            ScratchDraws* const drawn = be->cmd_buf->scratch.peek();
+            if (const uint32_t n = drawn ? drawn->left_out(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff) : 0) {
                 g_stat_bake_spared.fetch_add(n, std::memory_order_relaxed);
             }
             return;
         }
-        be->cmd_buf->scratch_draws.used(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff);
+        if (ScratchDraws* drawn = be->cmd_buf->scratch.peek()) drawn->used(reinterpret_cast<uint64_t>(src->vk_buf.buffer), soff);
         tex_level0_written(dst, dlevel, dslice, "a copy from a buffer");
         // A region past the destination level is invalid in Metal and undefined in Vulkan (the copy may write past
         // the image into whatever shares its memory). 0.1.78 met it in UE4's buffer route of RHICopyTexture (virtual
@@ -2801,11 +2805,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 bic.imageOffset.x + static_cast<int32_t>(bic.imageExtent.width),
                 bic.imageOffset.y + static_cast<int32_t>(bic.imageExtent.height),
                 bic.imageOffset.z + static_cast<int32_t>(bic.imageExtent.depth)};
-            constexpr uint8_t kBoxes = static_cast<uint8_t>(sizeof(cb->upload_boxes) / sizeof(cb->upload_boxes[0]));
+            constexpr uint8_t kBoxes = static_cast<uint8_t>(MlrMTLCommandBuffer::kUploadBoxes);
+            MlrMTLCommandBuffer::UploadBox* const boxes = cb->parts.get().upload_boxes;
             bool joins = cb->upload_image == dst->vk_img.image && !cb->compute_finish_pending && !cb->xfer_pending &&
                          cb->upload_n < kBoxes;
             for (uint8_t i = 0; joins && i < cb->upload_n; ++i) {
-                const auto& b = cb->upload_boxes[i];
+                const auto& b = boxes[i];
                 if (b.mip == box.mip && b.layer == box.layer && box.x0 < b.x1 && b.x0 < box.x1 && box.y0 < b.y1 &&
                     b.y0 < box.y1 && box.z0 < b.z1 && b.z0 < box.z1) {
                     joins = false;  // writes over an earlier copy of the run: keep them ordered
@@ -2826,7 +2831,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 // What the image is in once this command buffer has run (the run is always closed inside it).
                 set_layout(dst->vk_img, cb->upload_home);
             }
-            cb->upload_boxes[cb->upload_n++] = box;
+            boxes[cb->upload_n++] = box;
             vkCmdCopyBufferToImage(cb->cmd, src->vk_buf.buffer, dst->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                    1, &bic);
             trace_copy(cb, CopyKind::kUpload, bic.imageExtent.width, bic.imageExtent.height, dst->vk_img.width,
@@ -3017,8 +3022,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                                  layout_now(src->vk_img), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             vkCmdCopyImageToBuffer(cmd, src->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->vk_buf.buffer, 1, &bic);
         }
-        be->cmd_buf->scratch_draws.copied_out(reinterpret_cast<uint64_t>(src->vk_img.image), mip + (layer << 8),
-                                              reinterpret_cast<uint64_t>(dst->vk_buf.buffer), doff);
+        if (ScratchDraws* drawn = be->cmd_buf->scratch.peek()) {
+            drawn->copied_out(reinterpret_cast<uint64_t>(src->vk_img.image), mip + (layer << 8),
+                              reinterpret_cast<uint64_t>(dst->vk_buf.buffer), doff);
+        }
         trace_copy(be->cmd_buf, CopyKind::kReadback, bic.imageExtent.width, bic.imageExtent.height);
         if (alone) rb_trace::snap_record(cmd, src, be->cmd_buf);  // diagnostic: every level of a watched depth pyramid
         keep_for_cb(be->cmd_buf, dst);  // the GPU writes it: its memory must not go to a new buffer meanwhile
