@@ -975,7 +975,7 @@
     <string name="mali_drivers_note">This phone has a Mali GPU: games run on it only in part so far. If a game ends when its scene appears, try a PanVK driver. These come from their own authors and are experimental; take the package for adrenotools and install it here.</string>
     <string name="map">Map</string>
     <string name="marked_buttons">Marked buttons</string>
-    <string name="marked_buttons_only_while_a_button">\"Marked buttons\": only while a button marked \"Gyroscope while it is on\" is held, the aim button for instance.</string>
+    <string name="marked_buttons_only_while_a_button">\"Marked buttons\": only while a button marked \"Gyroscope while it is on\" is held, the aim button for instance. With a connected controller: while its left trigger is held. Its own gyroscope is used, if it has one.</string>
     <string name="max_clock">Max clock</string>
     <string name="max_clock_the_highest_clock_heat">Max clock: the highest clock heat allows. Awake: the GPU never powers down. Both heat more.</string>
     <string name="may_need_a_restart">may need a restart</string>

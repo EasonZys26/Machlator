@@ -954,7 +954,7 @@
     <string name="mali_drivers_note">Este telefone tem uma GPU Mali: por enquanto os jogos funcionam nela só em parte. Se um jogo fechar quando a cena aparecer, experimente um driver PanVK. Eles são de outros autores e experimentais; baixe o pacote para adrenotools e instale-o aqui.</string>
     <string name="map">Mapa</string>
     <string name="marked_buttons">Botões marcados</string>
-    <string name="marked_buttons_only_while_a_button">\"Botões marcados\": somente enquanto um botão marcado com \"Giroscópio enquanto está ligado\" estiver pressionado, como o botão de mira.</string>
+    <string name="marked_buttons_only_while_a_button">\"Botões marcados\": somente enquanto um botão marcado com \"Giroscópio enquanto está ligado\" estiver pressionado, como o botão de mira. Com um controle conectado: enquanto o gatilho esquerdo dele estiver pressionado. É usado o giroscópio do próprio controle, se houver.</string>
     <string name="max_clock">Relógio máximo</string>
     <string name="max_clock_the_highest_clock_heat">Relógio máximo: o clock mais alto que o calor permite. Acordado: a GPU nunca é desligada. Os dois aquecem mais.</string>
     <string name="may_need_a_restart">pode precisar reiniciar</string>

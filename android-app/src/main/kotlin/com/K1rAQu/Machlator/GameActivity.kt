@@ -1250,7 +1250,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             controlsView.pointerView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT),
         )
-        gyroAim = GyroAim(this) { yaw, pitch, dt -> controlsView.gyro(yaw, pitch, dt) }
+        gyroAim = GyroAim(this) { yaw, pitch, dt, toPad -> if (toPad) gyroStick.turn(yaw, pitch) else controlsView.gyro(yaw, pitch, dt) }
         // A connected keyboard and mouse: the mouse's arrow lies over the controls, under the panel and the editor.
         keyMouse = KeyboardMouse(this, surfaceView, gamePlays = { gameTakesInput() }, runtimeAlive = { launched && !gameReturned },
             onUsed = { keyMouseUsed() }, onSettings = { if (settingsPanel.isShown) settingsPanel.hide() else openSettings() })
@@ -1487,14 +1487,25 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView.scale = live.padScale / 100f
         controlsView.hapticLevel = live.padHaptics
         controlsView.setGyro(live.gyroMode, live.gyroSens, live.gyroInvertX, live.gyroInvertY)
+        gyroStick.mode = live.gyroMode
+        gyroStick.sens = live.gyroSens
+        gyroStick.invertX = live.gyroInvertX
+        gyroStick.invertY = live.gyroInvertY
         applyGyro()
     }
 
-    /** The gyroscope is listened to only while aiming with it is on, the game is in front and no real controller plays. */
+    /**
+     * The gyroscope is listened to only while aiming with it is on and the game is in front: the phone's for the on-screen
+     * controls, a real controller's own for that one.
+     */
     private fun applyGyro() {
         if (!::gyroAim.isInitialized) return
-        val on = live.gyroMode != ControlsEngine.GYRO_OFF && live.padEnabled && !physicalConnected && resumed && !psoWarmupOnly
-        if (on) gyroAim.start() else gyroAim.stop()
+        val on = live.gyroMode != ControlsEngine.GYRO_OFF && resumed && !psoWarmupOnly
+        when {
+            on && physicalConnected -> gyroAim.start(PhysicalGamepad.devices())
+            on && live.padEnabled -> gyroAim.start()
+            else -> gyroAim.stop()
+        }
     }
 
     private var resumed = false
@@ -1630,11 +1641,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         Toast.makeText(this, how + "\n" + where, Toast.LENGTH_LONG).show()
     }
 
+    /** A real controller's state on its way to the game, with its gyroscope's turn in the right stick. */
+    private val gyroStick = GyroStick(padRouter) { gameTakesInput() }
+
     private val physicalPad = PhysicalGamepad(onModeButton = {
         openedByPad = true
         if (settingsPanel.isShown) settingsPanel.hide() else openSettings()
         openedByPad = false
-    }, out = padRouter)
+    }, out = gyroStick)
 
     private lateinit var padNav: PadNav
     private var openedByPad = false
@@ -1686,6 +1700,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             keyMouse.padGone()
             applyPadSettings()
+        } else if (now) {
+            applyGyro()  // another controller, or its sensors came after it
         }
         if (announce && changed) {
             Toast.makeText(
@@ -1739,7 +1755,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (quitting) return true
         if (UiForms.isShown) return super.dispatchGenericMotionEvent(ev)  // the form's (Android moves the focus with a stick)
         if (physicalPad.onMotion(ev)) return true
-        if (keyMouse.onPointer(ev)) return true
+        if (keyMouse.onPointer(ev) || keyMouse.onStylus(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
 

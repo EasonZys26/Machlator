@@ -1371,6 +1371,49 @@ private fun testPadRouter() {
     eq(PadMode.named(null), PadMode.AUTO, "no saved mode: by itself")
 }
 
+private fun testGyroStick() {
+    var last = listOf<Float>()
+    var sent = 0
+    var plays = true
+    val g = GyroStick({ b, lx, ly, rx, ry, lt, rt -> sent++; last = listOf(b.toFloat(), lx, ly, rx, ry, lt, rt) }) { plays }
+    g.state(5, 0.1f, 0.2f, 0.3f, 0.4f, 0f, 1f)
+    eq(last, listOf(5f, 0.1f, 0.2f, 0.3f, 0.4f, 0f, 1f), "gyroscope off: the controller goes through as it is")
+    g.turn(1.2f, 1.2f)
+    eq(sent, 1, "and its turns send nothing")
+    g.mode = ControlsEngine.GYRO_ALWAYS
+    g.turn(1.2f, -0.6f)
+    check(abs(last[3] - 0.8f) < 1e-4f && abs(last[4] - 0.15f) < 1e-4f, "always: half the full rate to the right is half a stick more: $last")
+    eq(last[0], 5f, "the buttons stay as they are")
+    g.turn(9f, 9f)
+    eq(last.subList(3, 5), listOf(1f, 1f), "no more than a whole stick")
+    g.turn(0.005f, -0.005f)
+    eq(last.subList(3, 5), listOf(0.3f, 0.4f), "a controller at rest: its noise moves nothing")
+    val before = sent
+    g.turn(0.004f, 0.003f)
+    eq(sent, before, "and sends nothing")
+    g.sens = 50
+    g.invertX = true
+    g.turn(1.2f, 0f)
+    check(abs(last[3] - 0.05f) < 1e-4f, "half the speed, turned round: $last")
+    g.invertX = false
+    g.sens = 100
+    g.mode = ControlsEngine.GYRO_MARKED
+    g.state(0, 0f, 0f, 0f, 0f, 0f, 0f)
+    eq(last.subList(3, 5), listOf(0f, 0f), "with marked buttons: the trigger is up, the turn is gone")
+    g.turn(1.2f, 0f)
+    eq(last[3], 0f, "and none comes")
+    g.state(0, 0f, 0f, 0f, 0f, 0.6f, 0f)
+    g.turn(1.2f, 0f)
+    check(abs(last[3] - 0.5f) < 1e-4f, "while the left trigger is held it aims")
+    plays = false
+    g.turn(1.3f, 0f)
+    eq(last[3], 0f, "the panel is open: it lets go")
+    // A DualSense: x right, y up, z towards the player. Turned to the right it turns about -y.
+    eq(GyroStick.turnOf(0x054c, 0.5f, -0.7f, 0.1f), 0.7f to 0.5f, "turned right and its far side up")
+    // SDL for Nintendo's: x = -y / 3, y = z / 3.
+    eq(GyroStick.turnOf(0x057e, 0.1f, -0.6f, -0.3f), 0.1f to 0.2f, "the same turn of a Switch Pro controller")
+}
+
 private fun testPadMap() {
     eq(PadScheme.forGame("com.GGG.PathOfExile"), PadScheme.WALK, "Path of Exile walks after the cursor")
     eq(PadScheme.forGame("com.example.game"), PadScheme.WASD, "other games start with W A S D")
@@ -1738,6 +1781,7 @@ fun main() {
     testApart()
     testTicks()
     testPadRouter()
+    testGyroStick()
     testPadMap()
     testPadKeys()
     testPadPointer()
