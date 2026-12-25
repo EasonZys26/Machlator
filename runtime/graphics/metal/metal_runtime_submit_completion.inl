@@ -349,7 +349,7 @@ std::atomic<int64_t> g_cb_alive{0}, g_cb_finished_alive{0};
 // GPU has completed it and its handlers have run (the completion thread, last thing before it lets the command buffer
 // go); false: the object is being destroyed. A call a program still makes on a finished command buffer finds new, empty
 // tables: pc_known says so for the push constants, the others count from zero already (upload_n after the run was
-// closed, args_ref_n and keep_n after the commit and the completion).
+// closed, keep_n after the completion).
 void cb_recording_done(MlrMTLCommandBuffer* cb, bool finished) {
     cb->pc_known = 0;
     cb->parts.drop();

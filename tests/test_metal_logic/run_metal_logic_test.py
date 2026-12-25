@@ -17,6 +17,7 @@ TESTS = {
     "alloc_guard": ["tests/test_metal_logic/alloc_guard_test.cpp"],
     "compile_governor": ["tests/test_metal_logic/compile_governor_test.cpp",
                          "runtime/graphics/metal/compile_governor.cpp"],
+    "args_refs": ["tests/test_metal_logic/args_refs_test.cpp"],
     "args_spare": ["tests/test_metal_logic/args_spare_test.cpp"],
     "begun_pipelines": ["tests/test_metal_logic/begun_pipelines_test.cpp"],
     "bake_skip": ["tests/test_metal_logic/bake_skip_test.cpp"],

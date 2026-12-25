@@ -6,12 +6,15 @@
 // of each, 8348 command buffers alive ten minutes into a run (log 20261222_190210), none of them ever freed.
 //
 // The object cannot go, but what it holds can be small. Up to 0.6.8 a command buffer was 4904 bytes (arm64), of which
-// 4216 were tables only its recording needs: the address ranges of a run of buffer copies (2056), the draws of baked
+// 4152 were tables only its recording needs: the address ranges of a run of buffer copies (2056), the draws of baked
 // pictures that may be spared (968), the boxes of a run of uploads (512), the push constants last sent (256), the
-// objects it keeps alive (192), the numbers of its work for a fault report (152), the argument chunks it refers to
-// (64), the last buffers a blit kept (16). They now lie in blocks of their own, each made when it is first used and
+// objects it keeps alive (192), the numbers of its work for a fault report (152), the last buffers a blit kept (16).
+// They now lie in blocks of their own, each made when it is first used and
 // freed when the GPU has finished the command buffer (or with the object, if it was never committed). What stays is
-// 696 bytes for as long as the game or its thread holds the object.
+// 768 bytes for as long as the game or its thread holds the object.
+//
+// "Has finished" can be before the call that submitted it has returned: what the committing thread still reads after the
+// submission belongs in the object (the args ring's references: metal_runtime_args_refs.hpp, issue 176).
 //
 // A block that is not there reads as the empty table it would be: a zeroed block is exactly what a new command buffer
 // had in its place (the object comes from calloc). So a call that comes after the block was freed finds a new, empty

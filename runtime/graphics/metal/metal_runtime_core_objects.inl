@@ -834,10 +834,11 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // Args ring chunks (by buffer handle: a chunk is freed only with no reference left, so a handle cannot be reused
     // while listed here) that recording targets of this command buffer took blocks from (the command buffer itself and
     // its parallel sub-encoders): one reference each (ArgsChunk::open), dropped once this command buffer has its
-    // submission number or dies uncommitted (args_release_refs). Guarded by g_bindless_mtx. The handles: parts'
-    // args_refs, the first args_ref_n of them.
+    // submission number or dies uncommitted (args_release_refs). Guarded by g_bindless_mtx. In the object and not in
+    // `parts`: the commit drops them after the submission, when the completion thread may have let go of `parts`
+    // already (metal_runtime_args_refs.hpp).
     static constexpr uint32_t kArgsRefs = 8;
-    uint32_t args_ref_n = 0;
+    args_refs::List<VkBuffer, kArgsRefs> args_chunks{};
     // GPU fault trace (trace_cb): the shaders bound, appended here instead of in a map under g_trace_mtx. trace_busy
     // serialises the parallel sub-encoders of this command buffer, which append from their own threads. Taken (and
     // freed) by trace_submit, or by cmd_buffer_dtor for a command buffer never committed.
@@ -849,16 +850,15 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     static constexpr uint32_t kKeepInline = 24;
     std::atomic<uint32_t> keep_n{0};
     // The tables only the recording needs, in a block of their own (metal_runtime_cmd_parts.hpp): made at the first use
-    // of any of them, freed when the GPU has finished the command buffer (cb_recording_done) or with the object. They
-    // were 1192 of the object's 4904 bytes, the two blocks above (`xfer`, `scratch`) 3024 more, and an object that a
+    // of any of them, freed when the GPU has finished the command buffer (cb_recording_done) or with the object. That can
+    // be right after the submission: the committing thread uses nothing of it from there on. They
+    // were 1128 of the object's 4904 bytes, the two blocks above (`xfer`, `scratch`) 3024 more, and an object that a
     // thread without an autorelease pool made stays until that thread ends.
     struct RecordingParts {
         // The push constants last sent: see pc_known.
         alignas(8) uint8_t pc_sent[256];
         // The regions of the open run of uploads: see upload_n.
         UploadBox upload_boxes[kUploadBoxes];
-        // See args_ref_n.
-        VkBuffer args_refs[kArgsRefs];
         // Its render passes and copies, in numbers, for the fault report. Guarded by the recording lock.
         submit_note::WorkNote work;
         // See keep_n.
@@ -879,7 +879,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     std::vector<std::pair<MlrMTLBuffer*, uint64_t>>* vis_check = nullptr;
     mesh_fallback::State* mesh_work = nullptr;  // its mesh draws as compute work (metal_runtime_mesh_fallback.inl); null: none
 };
-// A finished command buffer may stay in memory for the rest of the run (metal_runtime_cmd_parts.hpp), 696 bytes of it on
+// A finished command buffer may stay in memory for the rest of the run (metal_runtime_cmd_parts.hpp), 768 bytes of it on
 // arm64: a table that only the recording needs belongs in RecordingParts or in a block of its own, not in the object.
 static_assert(sizeof(MlrMTLCommandBuffer) <= 1024, "MlrMTLCommandBuffer grew: put recording tables into its blocks");
 

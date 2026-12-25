@@ -1796,16 +1796,10 @@ bool args_take_block(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, Vk
     // `committed` is set before args_release_refs takes this lock: a reference added after the release would never be
     // dropped (a command buffer still encoding while it is committed breaks Metal's rules; the copy is then unreferenced,
     // as all were before).
-    if (owner->committed || owner->args_ref_n >= MlrMTLCommandBuffer::kArgsRefs) return false;
+    if (owner->committed || owner->args_chunks.full()) return false;
     ArgsSpan s;
     if (!args_ring_reserve_locked(want, s)) return false;
-    bool listed = false;
-    VkBuffer* const refs = owner->parts.get().args_refs;
-    for (uint32_t i = 0; i < owner->args_ref_n; ++i) listed = listed || refs[i] == s.buffer;
-    if (!listed) {
-        refs[owner->args_ref_n++] = s.buffer;
-        ++g_args_chunks[g_args_cur].open;
-    }
+    if (owner->args_chunks.add(s.buffer)) ++g_args_chunks[g_args_cur].open;
     hot_add(kHotArgsBlocks);
     target->args_host = s.host;
     target->args_bda = s.bda;
@@ -1819,24 +1813,28 @@ bool args_take_block(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, Vk
 // Drops the references `cb` holds on args ring chunks (R3): after its submission number was assigned (so every
 // chunk's retire ticket, fixed only once no reference is left, waits for this command buffer), or when it dies
 // uncommitted. The unused tail of its own block goes back to the ring when nothing was reserved after it.
+// At commit this comes after the submission: the completion thread may be done with `cb` by now, so nothing here may be
+// read from the blocks it lets go of (cb_recording_done).
 void args_release_refs(MlrMTLCommandBuffer* cb) MLR_EXCLUDES(g_bindless_mtx) {
     // Read without the lock: at commit (or death) nothing records into `cb` or its sub-encoders any more.
-    if (!cb || (cb->args_ref_n == 0 && cb->args_buf == VK_NULL_HANDLE)) return;
+    if (!cb || (cb->args_chunks.n == 0 && cb->args_buf == VK_NULL_HANDLE)) return;
     hot_add(kHotArgsLocks);
     std::lock_guard lock(g_bindless_mtx);
-    // With references there is a block that lists them (args_take_block); without any, none is made for this.
-    VkBuffer* const refs = cb->args_ref_n ? cb->parts.get().args_refs : nullptr;
-    for (uint32_t i = 0; i < cb->args_ref_n; ++i) {
+    cb->args_chunks.give_back([cb](VkBuffer chunk) MLR_NO_THREAD_SAFETY_ANALYSIS {  // the lock is held
         for (ArgsChunk& c : g_args_chunks) {
-            if (c.buf.buffer == refs[i] && c.open > 0) {
+            if (c.buf.buffer == chunk && c.open > 0) {
                 --c.open;
                 c.max_seq = std::max<uint64_t>(c.max_seq, cb->submit_seq);  // 0 when it dies uncommitted
-                break;
+                return;
             }
         }
-        refs[i] = VK_NULL_HANDLE;
-    }
-    cb->args_ref_n = 0;
+        // Never seen; it would mean a chunk that stays taken for the rest of the run (issue 176).
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGE(kTag, "Args ring: command buffer #%llu refers to a chunk the ring does not have",
+                     static_cast<unsigned long long>(cb->submit_seq));
+        }
+    });
     if (cb->args_buf != VK_NULL_HANDLE && !g_args_chunks.empty() && g_args_chunks[g_args_cur].buf.buffer == cb->args_buf &&
         g_args_ring_cursor == cb->args_end) {
         g_args_ring_cursor = cb->args_off;
@@ -1876,7 +1874,7 @@ uint64_t alloc_args_ring(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner
         if (owner && !legacy_record_paths() && (n <= 4 || (n & (n - 1)) == 0)) {
             MLR_LOGW(kTag, "Args ring: copy of %zu bytes WITHOUT a chunk reference for a command buffer still being "
                      "recorded (x%llu; committed=%d, references %u of %u)", size, static_cast<unsigned long long>(n),
-                     owner->committed ? 1 : 0, owner->args_ref_n, MlrMTLCommandBuffer::kArgsRefs);
+                     owner->committed ? 1 : 0, owner->args_chunks.n, MlrMTLCommandBuffer::kArgsRefs);
         }
     }
     std::memcpy(s.host + s.off, data, size);
