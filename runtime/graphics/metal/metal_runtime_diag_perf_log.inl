@@ -1110,6 +1110,25 @@ void log_gpu_memory(long mem_avail) {
                  static_cast<double>(freed) / 1048576.0,
                  static_cast<unsigned long long>(cmd_parts::g_counters.freed.load(std::memory_order_relaxed)));
     }
+    {
+        // Render and compute encoder objects alive (held by the game, by a pool, or by a thread without one until it
+        // ends) and their states, which are blocks apart from the objects (metal_runtime_enc_state.hpp): in use by
+        // command buffers that are not done yet, and kept for the next encoders.
+        const enc_state::PoolStats r = g_render_enc_states.stats();
+        const enc_state::PoolStats c = g_compute_enc_states.stats();
+        const int64_t objects = g_enc_objects_alive.load(std::memory_order_relaxed);
+        const size_t object_bytes = sizeof(MlrEncoderObject) + 32;  // with the object's header
+        const double states = static_cast<double>(r.in_use + r.pooled) * static_cast<double>(g_render_enc_states.block_bytes()) +
+                              static_cast<double>(c.in_use + c.pooled) * static_cast<double>(g_compute_enc_states.block_bytes());
+        MLR_LOGI(kTag, "Encoders: %lld objects alive, %zu bytes each: %.2f MiB | their states, apart from the objects: "
+                 "render %u in use + %u kept for the next ones (%zu bytes each), compute %u + %u (%zu bytes each): %.1f MiB "
+                 "now; in the run %llu blocks made, %llu handed out again, %llu given back to the allocator",
+                 static_cast<long long>(objects), object_bytes,
+                 static_cast<double>(objects > 0 ? objects : 0) * static_cast<double>(object_bytes) / 1048576.0, r.in_use,
+                 r.pooled, g_render_enc_states.block_bytes(), c.in_use, c.pooled, g_compute_enc_states.block_bytes(),
+                 states / 1048576.0, static_cast<unsigned long long>(r.made + c.made),
+                 static_cast<unsigned long long>(r.reused + c.reused), static_cast<unsigned long long>(r.freed + c.freed));
+    }
     if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
         MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles of the game's queues waited for "
                  "their turn, %.1f s in all (up to %u at once now)", dc.inside, dc.most,

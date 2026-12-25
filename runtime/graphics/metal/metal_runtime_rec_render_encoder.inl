@@ -127,15 +127,17 @@ void drop_put_off(MlrMTLRenderCommandEncoder* enc);  // metal_runtime_icb.inl
 }
 namespace meshdesc { void encoder_gone(MlrMTLRenderCommandEncoder* enc); }  // metal_runtime_mesh_desc.inl
 
-// Object destructor of an encoder that took its command buffer's query pool or has put draws off: runs when its last
-// reference goes, which the command buffer holds until the GPU completed it (or until it dies uncommitted), so the pool
-// is idle.
-void render_encoder_dtor(objc::ObjcObject* o) {
-    auto* enc = static_cast<MlrMTLRenderCommandEncoder*>(o);
+// The end of a render encoder's state (enc_state_gone), for one that took its command buffer's query pool or has put
+// draws off: runs when the command buffer lets the encoder go, which is when the GPU completed it (or when it dies
+// uncommitted), so the pool is idle. While the state was the object itself this was the object's destructor, and ran
+// only for encoders that asked for it; an encoder a thread without an autorelease pool held never gave its query pool
+// back.
+void render_encoder_gone(MlrMTLRenderCommandEncoder* enc) {
     drop_postponed(enc);
     icb::drop_put_off(enc);
     if (enc->mesh) meshdesc::encoder_gone(enc);
     if (enc->merge_runs) draw_merge::encoder_gone(enc);
+    if (!enc->vis_pool && !enc->vis_slots) return;  // most encoders: nothing of the queries (nobody records with it now)
     std::lock_guard lock(g_vis_mtx);
     if (enc->vis_pool && enc->vis_pool_owner) g_vis_pool_free.push_back(enc->vis_pool);
     enc->vis_pool = nullptr;
@@ -203,8 +205,7 @@ void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer*
                      kVisPoolQueries, g_vk->occlusion_precise_enabled() ? 1 : 0);
         }
     }
-    enc->vis_pool = p;  // vis_reset 0 until the range is reserved: no query begins
-    if (enc->vis_pool_owner) objc::set_object_dtor(enc, &render_encoder_dtor);
+    enc->vis_pool = p;  // vis_reset 0 until the range is reserved: no query begins (an owner gives it back: render_encoder_gone)
     if (cb->vis_pool_next + reserve > kVisPoolQueries) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -924,9 +925,9 @@ uint8_t vrs_rate_for_pass(const RtSignature& sig, bool swapchain_pass, uint32_t 
 
 // parallel: root of a parallelRenderCommandEncoder. Its render pass is begun with SECONDARY_COMMAND_BUFFERS
 // contents: the sub-encoders record into secondary command buffers, executed in creation order at its end.
-void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor* rpd, bool parallel) {
-    auto* enc = static_cast<MlrMTLRenderCommandEncoder*>(objc::alloc_object(g_cls_render_enc, sizeof(MlrMTLRenderCommandEncoder)));
-    enc->cmd_buf = cb;
+// The answer is the encoder's state; its object (->obj) is what a program gets.
+MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor* rpd, bool parallel) {
+    MlrMTLRenderCommandEncoder* const enc = new_render_encoder(cb);
     enc->rec = cb;
     enc->raster = EncoderRasterState{};
     enc->active_sig = RtSignature{};
@@ -1877,7 +1878,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     return enc;
 }
 void* cb_render_encoder(MlrMTLCommandBuffer* cb, objc::SEL, MlrMTLRenderPassDescriptor* rpd) {
-    return adopt_cb_transient(cb, static_cast<objc::ObjcObject*>(cb_render_encoder_impl(cb, rpd, false)));
+    return adopt_cb_transient(cb, cb_render_encoder_impl(cb, rpd, false)->obj);
 }
 
 // Resolves the pipeline of `pso` for the encoder's pass (and, with g_static_depth_clamp, its depth clip mode) and binds

@@ -313,7 +313,6 @@ bool put_off_ranges(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer
     enc->icb_tables.heads_at = enc->vs_args.buffers[kHeadsAt];
     if (!enc->icb_tables.ranges || !enc->icb_tables.heads.host || !g_may_put_off.load(std::memory_order_relaxed)) return false;
     enc->icb_work = new PutOffEncoding(*enc, {.kind = DrawCall::kIndirect, .prim = prim, .args = args, .args_at = args_at});
-    objc::set_object_dtor(enc, &render_encoder_dtor);
     if (ensure_bindless_infra()) resolve_draw_push_constants(enc, enc->icb_work->ranges.pc);
     if (enc->prof_calls) --enc->prof_calls;  // not a draw that is missing
     g_put_off.fetch_add(1, std::memory_order_relaxed);
@@ -828,23 +827,23 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
                           reinterpret_cast<IMP>(&new_icb));
 
     objc::register_method(g_cls_render_enc, "executeCommandsInBuffer:withRange:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, NSRange r) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, NSRange r) {
             execute(enc, icb, nullptr, 0, r.location, r.length);
         }));
     objc::register_method(g_cls_render_enc, "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, MlrMTLBuffer* rb, uint64_t off) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, Icb* icb, MlrMTLBuffer* rb, uint64_t off) {
             execute(enc, icb, rb, off, 0, 0);
         }));
     objc::register_method(g_cls_render_enc, "memoryBarrierWithScope:afterStages:beforeStages:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, uint64_t scope, uint64_t after, uint64_t before) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, uint64_t scope, uint64_t after, uint64_t before) {
             render_memory_barrier(enc, scope, after, before);
         }));
     objc::register_method(g_cls_render_enc, "memoryBarrierWithResources:count:afterStages:beforeStages:",
-        reinterpret_cast<IMP>(+[](MlrMTLRenderCommandEncoder* enc, SEL, const void*, uint64_t, uint64_t after, uint64_t before) {
+        MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* enc, SEL, const void*, uint64_t, uint64_t after, uint64_t before) {
             render_memory_barrier(enc, 1 | 2, after, before);
         }));
     for (const char* sel : {"executeCommandsInBuffer:withRange:", "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:"}) {
-        objc::register_method(g_cls_compute_enc, sel, reinterpret_cast<IMP>(+[](void*, SEL s, void* icb) {
+        objc::register_method(g_cls_compute_enc, sel, MLR_ENC_IMP(+[](void*, SEL s, void* icb) {
             static std::atomic<uint32_t> n{0};
             if (n.fetch_add(1, std::memory_order_relaxed) < 8) {
                 MLR_LOGW(kTag, "-[MTLComputeCommandEncoder %s] (ICB %p): compute indirect command buffers are not done "

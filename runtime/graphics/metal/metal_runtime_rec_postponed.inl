@@ -226,7 +226,7 @@ VkPipeline draw_pipeline_or_put_off(MlrMTLRenderCommandEncoder* enc, const DrawC
         enc->postponed = new PostponedDraws;
         enc->postponed->order = order;
         enc->postponed->why = static_cast<DrawWait>(enc->pso_why);
-        objc::set_object_dtor(enc, &render_encoder_dtor);  // an encoder the game never ends
+        // An encoder the game never ends: they go with its state (render_encoder_gone).
     }
     PostponedDraw& d = enc->postponed->draws.emplace_back(*enc, call);
     if (ensure_bindless_infra()) resolve_draw_push_constants(enc, d.pc);

@@ -1332,7 +1332,7 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     // them at a buffer index adds nothing here.
     for (const char* sel : {"setIntersectionFunctionTable:atBufferIndex:", "setVisibleFunctionTable:atBufferIndex:",
                             "setAccelerationStructure:atBufferIndex:"}) {
-        objc::register_method(g_cls_compute_enc, sel, reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, void*, uint64_t) {}));
+        objc::register_method(g_cls_compute_enc, sel, MLR_ENC_IMP(+[](objc::ObjcObject*, objc::SEL, void*, uint64_t) {}));
     }
 }
 #undef MLR_RT_PROP

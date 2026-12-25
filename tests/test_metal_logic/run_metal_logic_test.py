@@ -7,6 +7,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
@@ -24,6 +25,7 @@ TESTS = {
     "copy_wait": ["tests/test_metal_logic/copy_wait_test.cpp"],
     "cpu_copy": ["tests/test_metal_logic/cpu_copy_test.cpp"],
     "draw_trail": ["tests/test_metal_logic/draw_trail_test.cpp"],
+    "enc_state": ["tests/test_metal_logic/enc_state_test.cpp"],
     "lost_pipelines": ["tests/test_metal_logic/lost_pipelines_test.cpp"],
     "empty_fragment": ["tests/test_metal_logic/empty_fragment_test.cpp"],
     "event_order": ["tests/test_metal_logic/event_order_test.cpp"],
@@ -100,6 +102,32 @@ def run_one(name: str, kind: str) -> tuple[int, bytes]:
     return r.returncode, r.stdout
 
 
+# A method of the render or compute encoder takes the encoder's state, which is not the object the message goes to
+# (runtime/graphics/metal/metal_runtime_enc_state.hpp): it has to be registered through MLR_ENC_IMP, which reads the
+# state from the object. A bare cast to IMP compiles all the same and hands the method the object, so no compiler finds
+# it; this looks through the sources instead. Runs with every call of this script.
+def encoder_methods_rule() -> list[str]:
+    metal = ROOT / "runtime" / "graphics" / "metal"
+    bare = re.compile(r"reinterpret_cast<\s*(?:objc::)?IMP\s*>\(\s*\+\[\]\(\s*(?:const\s+)?"
+                      r"(?:MlrMTLRenderCommandEncoder|MlrMTLComputeCommandEncoder)\s*\*")
+    on_class = re.compile(r"register_method\(\s*(g_cls_render_enc|g_cls_compute_enc|g_cls_renc|g_cls_cenc|m4_cls)\s*,")
+    any_reg = re.compile(r"register_method\(")
+    bad = []
+    for p in sorted(metal.glob("metal_runtime*.inl")) + [metal / "metal_runtime.cpp"]:
+        text = p.read_text(encoding="utf-8")
+        for m in bare.finditer(text):
+            bad.append(f"{p.name}:{text.count(chr(10), 0, m.start()) + 1}: a function of an encoder's state is cast to IMP "
+                       "without MLR_ENC_IMP")
+        for m in on_class.finditer(text):
+            nxt = any_reg.search(text, m.end())
+            rest = text[m.end():nxt.start() if nxt else len(text)]
+            if "MLR_ENC_IMP(" in rest or rest.lstrip().startswith("name.c_str(), imp)"):  # the blit encoder's own methods
+                continue
+            bad.append(f"{p.name}:{text.count(chr(10), 0, m.start()) + 1}: a method of {m.group(1)} is registered without "
+                       "MLR_ENC_IMP")
+    return bad
+
+
 def main() -> int:
     only = sys.argv[1:]
     unknown = [n for n in only if n not in TESTS]
@@ -108,6 +136,9 @@ def main() -> int:
         return 2
     runs = [(name, kind) for name in TESTS if not only or name in only for kind in KINDS]
     failed = []
+    for problem in encoder_methods_rule():
+        print("encoder methods:", problem)
+        failed.append("encoder methods rule")
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         for (name, kind), (code, out) in zip(runs, pool.map(lambda r: run_one(*r), runs)):
             print(f"== {name} {kind}", flush=True)
@@ -115,7 +146,8 @@ def main() -> int:
             sys.stdout.buffer.flush()
             if code:
                 failed.append(f"{name} {kind} (exit code {code})")
-    print(f"{len(runs) - len(failed)} of {len(runs)} runs passed" + (f"; FAILED: {', '.join(failed)}" if failed else ""))
+    passed = len(runs) - len([f for f in failed if f != "encoder methods rule"])
+    print(f"{passed} of {len(runs)} runs passed" + (f"; FAILED: {', '.join(dict.fromkeys(failed))}" if failed else ""))
     return 1 if failed else 0
 
 
