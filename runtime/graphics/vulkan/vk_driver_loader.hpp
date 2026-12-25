@@ -7,6 +7,9 @@
 namespace machlator::gfx::vk {
 
 struct VkDriverConfig;
+namespace kgsl {
+struct AllocWatch;
+}
 
 // Builds a private Vulkan loader whose HAL is the custom driver from cfg (driver_dir/driver_lib):
 // bypasses the app's linker namespace restrictions, loads libmlr_vkhook.so into a private namespace
@@ -32,6 +35,10 @@ uint64_t custom_driver_heap_trim();
 // The same, but only when no free page was taken again since the call before (the compiles are over): called every ten
 // seconds or so with the memory line.
 uint64_t custom_driver_heap_settle();
+
+// Watches the calling thread's kernel memory allocations through a custom driver until it is called with null
+// (kgsl_range.hpp). False: this driver's kernel calls are not seen.
+bool custom_driver_watch_alloc(kgsl::AllocWatch* watch);
 
 // GPU faults the kernel got over and the custom driver was not told of (kgsl_state.hpp): the game goes on, what the GPU
 // had left to do in the submission that faulted is missing. Any thread, one call and one atomic load.

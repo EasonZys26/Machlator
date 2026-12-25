@@ -29,6 +29,8 @@ TESTS = {
     "lost_pipelines": ["tests/test_metal_logic/lost_pipelines_test.cpp"],
     "empty_fragment": ["tests/test_metal_logic/empty_fragment_test.cpp"],
     "fault_point": ["tests/test_metal_logic/fault_point_test.cpp"],
+    "placed_move": ["tests/test_metal_logic/placed_move_test.cpp"],
+    "kgsl_range": ["tests/test_metal_logic/kgsl_range_test.cpp"],
     "event_order": ["tests/test_metal_logic/event_order_test.cpp"],
     "flash_rule": ["tests/test_metal_logic/flash_rule_test.cpp"],
     "heap_faults": ["tests/test_metal_logic/heap_faults_test.cpp"],

@@ -9,6 +9,7 @@
 #include <android/dlext.h>
 #include <stdint.h>
 
+#include "kgsl_range.hpp"
 #include "kgsl_state.hpp"
 
 namespace machlator::gfx::vk {
@@ -67,6 +68,9 @@ typedef uint64_t (*MlrVkHookHeapTrimFn)(void);
 typedef int (*MlrVkHookKgslRefusalsFn)(machlator::gfx::vk::kgsl::Refusals* submits, machlator::gfx::vk::kgsl::Refusals* memory);
 // GPU faults the kernel got over and the driver was not told of (kgsl::Survived).
 typedef uint64_t (*MlrVkHookFaultsSurvivedFn)(void);
+// Watches the calling thread's kernel memory allocations until it is called with null (kgsl_range.hpp). 1 = done; 0 = the
+// hook does not see this driver's kernel calls, or too many threads watch theirs.
+typedef int (*MlrVkHookWatchAllocFn)(machlator::gfx::vk::kgsl::AllocWatch* watch);
 // Returns 0 on success, negative on ABI mismatch / bad parameters.
 typedef int (*MlrVkHookInitFn)(const machlator::gfx::vk::VkHookParams* params);
 // Returns the hook's accumulated status text; *hal_loaded = 1 when the custom HAL was loaded.

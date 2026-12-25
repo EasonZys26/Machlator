@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -117,7 +118,7 @@ struct MemoryPlaceRequest {
     bool need_map = false;            // host-visible memory was asked for: `mapped` must be set
     bool prefers_dedicated = false;   // VkMemoryDedicatedRequirements of an image (a hint)
     bool requires_dedicated = false;  // ... (placing it is not allowed)
-    bool sparse = false;              // made as a sparse buffer (MemoryPlacer::sparse said so): only the placer binds it
+    bool sparse = false;              // MemoryPlacer::sparse said so: for a heap that is backed in chunks
 };
 // Set by the caller around create_image (this thread only): the image is made with VK_IMAGE_COMPRESSION_DISABLED_EXT
 // where the device has VK_EXT_image_compression_control (VkContext::can_disable_image_compression). For an image bound
@@ -137,7 +138,8 @@ struct MemoryPlacer {
     void* ctx = nullptr;
     // Asked by create_buffer before the buffer exists: true = make it a sparse buffer (sparse binding, residency,
     // aliased), which `place` binds itself (VkContext::sparse_heaps). If `place` then refuses it, create_buffer makes
-    // the buffer again without the flags. Null: never.
+    // the buffer again without the flags. Null: never. With VkContext::heap_ranges it is an ordinary one all the same, bound
+    // where `place` says.
     bool (*sparse)(void* ctx) = nullptr;
 };
 
@@ -283,12 +285,49 @@ public:
     // MACHLATOR_SPARSE_HEAPS=1, read in init()): on when the driver offers sparse buffers with aliased residency on the
     // graphics queue and placed memory maps (VK_EXT_map_memory_placed); its features are enabled only then.
     bool sparse_heaps() const { return sparse_heaps_; }
+    // ... and how: each such heap lies at one range of GPU addresses, its resources are ordinary ones bound to that, and the
+    // kernel puts memory under it piece by piece (kgsl_range.hpp: Turnip through our loader). Without it every resource is a
+    // sparse one, bound by the GPU's queue. Off with MACHLATOR_HEAP_RANGES=0.
+    bool heap_ranges() const { return heap_ranges_; }
+    struct HeapRange {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        int fd = -1;
+        uint32_t id = 0;  // the kernel's
+        explicit operator bool() const { return memory != VK_NULL_HANDLE; }
+    };
+    bool allocate_range(VkDeviceSize size, uint32_t mem_type, HeapRange& out);
+    void free_range(HeapRange& r);  // what is still bound there is let go
+    // A piece of memory (allocate_block) with the kernel's number of it, for bind_piece.
+    bool allocate_piece(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, uint32_t& id);
+    bool bind_piece(const HeapRange& r, VkDeviceSize at, uint32_t id, VkDeviceSize size);
+    // A piece of a heap to be freed once the GPU is past what used it; `range`: taken out of it first (0: not in one).
+    struct HeapPiece {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        int fd = -1;
+        uint32_t range = 0, id = 0;
+        VkDeviceSize at = 0;
+    };
+    void free_piece(const HeapPiece& p);
+    // Pieces bound / taken out over the run, and the kernel's time for both. late: the kernel had nothing to take out (the
+    // heap went first and let go of them).
+    struct RangeStats {
+        uint64_t ranges, binds, unbinds, late, failed, ns;
+    };
+    RangeStats range_stats() const {
+        return {range_made_.load(std::memory_order_relaxed), range_binds_.load(std::memory_order_relaxed),
+                range_unbinds_.load(std::memory_order_relaxed), range_late_.load(std::memory_order_relaxed),
+                range_failed_.load(std::memory_order_relaxed),
+                range_ns_.load(std::memory_order_relaxed)};
+    }
     // With placed maps for a program that shares its memory (set_placed_maps_requested): a buffer may be put together from
     // pieces of several allocations (bind_sparse_buffers). Off with MACHLATOR_MEMORY_TWICE=0.
     bool sparse_pieces() const { return sparse_pieces_; }
     // Alignment of an address map_block_at() may map at (minPlacedMemoryMapAlignment).
     VkDeviceSize placed_map_alignment() const { return placed_map_align_; }
-    // Maps the whole of `mem` at `addr` (MAP_FIXED over what is there, e.g. an anonymous reservation of the caller).
+    // Maps the whole of `mem` at `addr` (MAP_FIXED over what is there, e.g. an anonymous reservation of the caller). By the
+    // driver, or where it offers that and does not do it, by moving its mapping (placed_move.hpp; tried out in init()).
     bool map_block_at(VkDeviceMemory mem, VkDeviceSize size, void* addr);
     // Undoes map_block_at: the range becomes inaccessible anonymous memory, still reserved (the caller unmaps it).
     void unmap_block_at(VkDeviceMemory mem, VkDeviceSize size);
@@ -787,6 +826,10 @@ private:
     bool has_dmabuf_export_ = false;
     bool has_memory_fd_ = false;  // VK_KHR_external_memory_fd is enabled
     bool sparse_heaps_ = false;              // see sparse_heaps()
+    bool heap_ranges_ = false;               // see heap_ranges()
+    bool heap_ranges_hold(bool bda);         // tried out on the GPU in init(), before the device is made
+    const char* try_heap_range(uint32_t mem_type, bool& stuck);  // null: right
+    std::atomic<uint64_t> range_made_{0}, range_binds_{0}, range_unbinds_{0}, range_late_{0}, range_failed_{0}, range_ns_{0};
     bool sparse_pieces_ = false;             // see sparse_pieces()
     bool placed_maps_requested_ = false;
     bool placed_maps_ = false;               // see placed_maps(); always on with sparse_heaps_
@@ -794,6 +837,20 @@ private:
     PFN_vkVoidFunction map_memory2_ = nullptr;    // vkMapMemory2KHR (own structures in vk_context.cpp: older headers)
     PFN_vkVoidFunction unmap_memory2_ = nullptr;  // vkUnmapMemory2KHR
     bool unmap_reserve_ = false;             // VK_MEMORY_UNMAP_RESERVE_BIT_EXT is offered
+    bool placed_quiet_ = false;              // init() tries placed maps out: a refusal is no error yet
+    // The driver's mappings are moved to their place (placed_move.hpp): where each of them is now. `stuck`: the driver may
+    // neither unmap nor free it any more (MoveResult::kHole).
+    struct MovedMap {
+        void* at = nullptr;
+        VkDeviceSize size = 0;
+        bool stuck = false;
+    };
+    bool placed_by_move_ = false;
+    std::mutex moved_mtx_;
+    std::unordered_map<VkDeviceMemory, MovedMap> moved_;
+    std::atomic<uint32_t> moved_stuck_{0};
+    bool move_block_to(VkDeviceMemory mem, VkDeviceSize size, void* addr);
+    bool placed_maps_hold();
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
     bool has_int_dot_ = false;

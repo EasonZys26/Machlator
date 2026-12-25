@@ -53,7 +53,7 @@ struct DeferredRelease {
     ImageOwner owner{};
     uint32_t slot = UINT32_MAX;
     uint32_t rbuf_slot = 0;  // read-only view slot of a released buffer (rbuf_slot_of), 0 = none
-    std::vector<std::pair<VkDeviceMemory, VkDeviceSize>> chunks;  // sparse heap memory (heapmem::give_back_chunks)
+    std::vector<vk::VkContext::HeapPiece> chunks;  // sparse heap memory (heapmem::give_back_chunks)
     std::vector<VkPipeline> pipelines;  // of a released render / compute PSO (its variants included)
 };
 std::mutex g_release_mtx;  // guards everything below
@@ -521,7 +521,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     bool images = false;
     for (DeferredRelease& d : ready) {
         for (VkPipeline p : d.pipelines) vkDestroyPipeline(dev, p, nullptr);
-        for (const auto& [mem, size] : d.chunks) g_vk->free_block(mem, size, false);
+        for (const auto& c : d.chunks) g_vk->free_piece(c);
         if (!d.pipelines.empty()) g_stat_pipelines_retired.fetch_add(d.pipelines.size(), std::memory_order_relaxed);
         if (d.slot != UINT32_MAX) {
             reset_bindless_slot(d.slot);

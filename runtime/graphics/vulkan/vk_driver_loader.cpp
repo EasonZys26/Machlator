@@ -63,6 +63,7 @@ MlrVkHookFaultsSurvivedFn g_hook_faults_survived = nullptr;
 MlrVkHookHeapStatsFn g_hook_heap_stats = nullptr;
 MlrVkHookHeapTrimFn g_hook_heap_trim = nullptr;
 MlrVkHookHeapTrimFn g_hook_heap_settle = nullptr;
+MlrVkHookWatchAllocFn g_hook_watch_alloc = nullptr;
 
 // Readable mapping check (/proc/self/maps) before decoding code bytes of libdl.
 bool address_readable(uintptr_t addr) {
@@ -260,6 +261,7 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
     g_hook_heap_stats = reinterpret_cast<MlrVkHookHeapStatsFn>(dlsym(hook, "mlr_vkhook_heap_stats"));
     g_hook_heap_trim = reinterpret_cast<MlrVkHookHeapTrimFn>(dlsym(hook, "mlr_vkhook_heap_trim"));
     g_hook_heap_settle = reinterpret_cast<MlrVkHookHeapTrimFn>(dlsym(hook, "mlr_vkhook_heap_settle"));
+    g_hook_watch_alloc = reinterpret_cast<MlrVkHookWatchAllocFn>(dlsym(hook, "mlr_vkhook_watch_alloc"));
     VkHookParams params{};
     params.abi_version = kVkHookAbiVersion;
     params.driver_dir = cfg.driver_dir.c_str();
@@ -315,6 +317,8 @@ bool custom_driver_heap_stats(DriverHeapStats* out) {
 }
 
 uint64_t custom_driver_faults_survived() { return g_hook_faults_survived ? g_hook_faults_survived() : 0; }
+
+bool custom_driver_watch_alloc(kgsl::AllocWatch* watch) { return g_hook_watch_alloc && g_hook_watch_alloc(watch) == 1; }
 
 uint64_t custom_driver_heap_trim() { return g_hook_heap_trim ? g_hook_heap_trim() : 0; }
 

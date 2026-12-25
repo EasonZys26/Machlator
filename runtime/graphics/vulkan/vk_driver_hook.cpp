@@ -82,6 +82,10 @@ struct KgslDrawctxtCreate {
     unsigned int drawctxt_id;
 };
 constexpr unsigned int kIoctlDrawctxtCreate = _IOWR(0x09, 0x13, KgslDrawctxtCreate);
+struct KgslDrawctxtDestroy {
+    unsigned int drawctxt_id;
+};
+constexpr unsigned int kIoctlDrawctxtDestroy = _IOW(0x09, 0x14, KgslDrawctxtDestroy);
 constexpr unsigned int kKgslContextFaultInfo = 0x40000000u;
 constexpr unsigned int kKgslContextInvalidateOnFault = 0x10000000u;
 
@@ -160,7 +164,17 @@ int reset_status(int fd, int request, KgslDeviceGetProperty* p) {
     return r;
 }
 
+// The runtime's look at what the calling thread allocates (mlr_vkhook_watch_alloc).
+kgsl::AllocWatches g_alloc_watches{};
+
 int driver_ioctl_inner(int fd, int request, void* arg) {
+    const bool by_id = static_cast<unsigned int>(request) == static_cast<unsigned int>(kgsl::kGpumemAllocId);
+    if ((by_id || static_cast<unsigned int>(request) == static_cast<unsigned int>(kgsl::kGpuobjAlloc)) && arg) {
+        if (kgsl::AllocWatch* w = kgsl::find_watch(g_alloc_watches, gettid())) {
+            return by_id ? kgsl::watched_alloc(kernel, *w, fd, kgsl::kGpumemAllocId, *static_cast<kgsl::GpumemAllocId*>(arg))
+                         : kgsl::watched_alloc(kernel, *w, fd, kgsl::kGpuobjAlloc, *static_cast<kgsl::GpuobjAlloc*>(arg));
+        }
+    }
     if (g_fault_go_on && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
         auto* p = static_cast<KgslDeviceGetProperty*>(arg);
         if (p->type == kgsl::kPropGpuResetStat && p->value && p->sizebytes == sizeof(uint32_t)) {
@@ -181,6 +195,15 @@ int driver_ioctl_inner(int fd, int request, void* arg) {
             }
         }
         return r;
+    }
+    if (static_cast<unsigned int>(request) == kIoctlDrawctxtDestroy && arg) {
+        // The kernel gives its number to the next one (VkContext tries things out on a device of its own first).
+        const unsigned int gone = static_cast<KgslDrawctxtDestroy*>(arg)->drawctxt_id;
+        for (VkHookKgslContext& k : g_kgsl_ctx) {
+            unsigned int id = gone;
+            if (gone != 0 && k.fd == fd) __atomic_compare_exchange_n(&k.id, &id, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        }
+        return g_real_ioctl(fd, request, arg);
     }
     if (static_cast<unsigned int>(request) != kIoctlDrawctxtCreate || !arg) return g_real_ioctl(fd, request, arg);
     auto* c = static_cast<KgslDrawctxtCreate*>(arg);
@@ -555,6 +578,12 @@ __attribute__((visibility("default"))) int mlr_vkhook_kgsl_refusals(kgsl::Refusa
     if (submits) *submits = kgsl::read_refusals(g_refused_submits);
     if (memory) *memory = kgsl::read_refusals(g_refused_memory);
     return 1;
+}
+
+__attribute__((visibility("default"))) int mlr_vkhook_watch_alloc(kgsl::AllocWatch* watch) {
+    if (!g_ioctl_seen) return 0;
+    kgsl::clear_watch(g_alloc_watches, gettid());
+    return !watch || kgsl::set_watch(g_alloc_watches, gettid(), watch) ? 1 : 0;
 }
 
 __attribute__((visibility("default"))) uint64_t mlr_vkhook_faults_survived(void) {

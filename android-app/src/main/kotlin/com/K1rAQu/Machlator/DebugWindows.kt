@@ -114,6 +114,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             // The profile asks for as much memory as here (cronos_profile.cpp).
             forCronos("MACHLATOR_HEAP_RESERVE", "1", str(R.string.switch_heap_reserve), cronosWithTurnip && GameSetup.DEVICE_RAM_MB >= 14 * 1024),
             RuntimeSwitch(RuntimeVars.SPARSE_HEAPS, "1", str(R.string.experimental_the_game_s_placement_heaps)),
+            RuntimeSwitch("MACHLATOR_HEAP_RANGES", "0", str(R.string.switch_heap_ranges), onByDefault = true),
             RuntimeSwitch("MACHLATOR_SPARSE_KEEP", "1", str(R.string.only_with_machlator_sparse_heaps_memory)),
             RuntimeSwitch("MACHLATOR_SPARSE_SYNC", "1", str(R.string.only_with_machlator_sparse_heaps_every)))
             // This game has a switch of its own for it (GameSettingsList).

@@ -657,6 +657,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 const std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
                 std::vector<uint64_t> wild;
                 for (uint64_t a : fault_addrs) {
+                    heapmem::describe_range_address(a);
                     if (!describe_fault_address(a) && a >= 0x100000) wild.push_back(a);
                 }
                 scan_buffers_for_fault_pointers(std::move(wild));
