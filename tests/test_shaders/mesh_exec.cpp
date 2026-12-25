@@ -13,7 +13,11 @@
 //     indirect=1                  the number of threadgroups from a buffer
 //     most=threads                as if the driver took no more in a mesh threadgroup (metal_runtime_mesh_passes.hpp); exit code 5:
 //                                 the function cannot be done in passes
-// Exit code 3: no software driver with VK_EXT_mesh_shader here.
+//     compute=1                   without VK_EXT_mesh_shader (metal_runtime_mesh_compute.hpp); exit code 6: it cannot be done so,
+//                                 7: something was written outside the arena
+//     arena=bytes                 its size
+//     room=bytes                  as if the driver had no more threadgroup memory: the payload is in the arena then
+// Exit code 3: no software driver here (with VK_EXT_mesh_shader, unless compute=1).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +30,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "graphics/metal/metal_runtime_mesh_compute.hpp"
 #include "graphics/metal/metal_runtime_mesh_passes.hpp"
 #include "graphics/metal/metal_runtime_mesh_stages.hpp"
 #include "graphics/metal/shader_facts.hpp"
@@ -66,6 +71,10 @@ static void write_file(const std::string& path, const void* data, size_t bytes) 
     }
 }
 
+static const uint32_t kSteps[] = {
+#include "graphics/metal/shaders/mesh_steps.spv.inc"
+};
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -80,7 +89,19 @@ int main(int argc, char** argv) {
     const ShaderFacts fs = read_shader_facts(fragment, ShaderStage::Fragment, true);
     const VaryingLink link = link_varyings(out.mask, out.tags, fs.frag_input_mask, fs.varying_tags);
     if (link.moved) move_varying_outputs(mesh, link);
-    const uint32_t marked = mark_per_primitive_inputs(fragment, moved_mask(out.per_primitive, link), out);
+    const bool compute = arg("compute") == "1";
+    MeshLayout keep;
+    if (compute) {
+        uint32_t id_location = 0;
+        while (id_location < 31 && ((fs.frag_input_mask | link.written) >> id_location & 1u)) ++id_location;
+        if (const char* why = mesh_layout(mesh, fs.frag_input_mask, reads_primitive_id(fragment), id_location, keep)) {
+            std::printf("not as compute: %s\n", why);
+            return 6;
+        }
+        keep.by_address = keep.vertex_units() > static_cast<uint32_t>(std::atoi(arg("attributes", "16").c_str()));  // the device's limit
+    }
+    const uint32_t marked = compute ? flatten_primitive_inputs(fragment, keep)
+                                    : mark_per_primitive_inputs(fragment, moved_mask(out.per_primitive, link), out);
     std::printf("%u vertices, %u primitives, Locations 0x%x (moved %d, per primitive 0x%x), %u inputs marked, threadgroup parameters 0x%x\n",
                 out.max_vertices, out.max_primitives, out.mask, link.moved, out.per_primitive, marked,
                 object.empty() ? 0u : read_mesh_outputs(object).threadgroup_params);
@@ -96,9 +117,29 @@ int main(int argc, char** argv) {
         msize[0] = p.threads;
         msize[1] = msize[2] = 1;
     }
+    std::vector<uint32_t> vertex;
+    uint32_t payload_units = 0;
+    if (compute) {
+        MeshAsCompute o, m;
+        if (!object.empty()) o = object_within(object, std::strtoull(arg("tgmem", "4").c_str(), nullptr, 0), std::strtoull(arg("room", "32768").c_str(), nullptr, 0) / 4);
+        m = mesh_as_compute(mesh, keep, !object.empty());
+        if (o.why_not || m.why_not) {
+            std::printf("not as compute: %s\n", o.why_not ? o.why_not : m.why_not);
+            return 6;
+        }
+        vertex = mesh_vertex_function(keep);
+        fill_varying_outputs(vertex, link);
+        payload_units = o.payload_units;
+        std::printf("as compute: %u bytes a vertex, %u a primitive%s%s\n", keep.vertex_units() * 16, keep.prim_bytes(), keep.pulls() ? ", read by address" : "",
+                    payload_units ? ", payload in the arena" : "");
+    }
     if (const std::string dir = arg("fitted"); !dir.empty()) {
         write_file(dir + "/mesh.spv", mesh.data(), mesh.size() * 4);
         write_file(dir + "/fragment.spv", fragment.data(), fragment.size() * 4);
+        if (compute) {
+            write_file(dir + "/vertex.spv", vertex.data(), vertex.size() * 4);
+            if (!object.empty()) write_file(dir + "/object.spv", object.data(), object.size() * 4);
+        }
     }
 
     void* const lib = dlopen("libvulkan.so.1", RTLD_NOW);
@@ -116,6 +157,7 @@ int main(int argc, char** argv) {
     F(vkAllocateCommandBuffers); F(vkBeginCommandBuffer); F(vkCmdPipelineBarrier); F(vkCmdBeginRendering); F(vkCmdEndRendering); F(vkCmdBindPipeline);
     F(vkCmdPushConstants); F(vkCmdDrawMeshTasksEXT); F(vkCmdDrawMeshTasksIndirectEXT); F(vkCmdCopyImageToBuffer); F(vkEndCommandBuffer);
     F(vkQueueSubmit); F(vkCreateFence); F(vkWaitForFences);
+    F(vkCreateComputePipelines); F(vkCmdDispatch); F(vkCmdDispatchIndirect); F(vkCmdBindIndexBuffer); F(vkCmdBindVertexBuffers); F(vkCmdDrawIndexedIndirect);
     uint32_t n = 1;
     VkPhysicalDevice pd = nullptr;
     vkEnumeratePhysicalDevices(inst, &n, &pd);
@@ -132,19 +174,19 @@ int main(int argc, char** argv) {
     vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, exts.data());
     bool has = false;
     for (const auto& e : exts) has = has || !std::strcmp(e.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME);
-    if (!has) return 3;
+    if (!has && !compute) return 3;
     VkPhysicalDeviceMeshShaderFeaturesEXT fm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
-    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &fm};
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, compute ? nullptr : &fm};
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
     vkGetPhysicalDeviceFeatures2(pd, &f2);
-    if (!fm.meshShader || !fm.taskShader) return 3;
+    if (!compute && (!fm.meshShader || !fm.taskShader)) return 3;
     fm.multiviewMeshShader = fm.primitiveFragmentShadingRateMeshShader = fm.meshShaderQueries = VK_FALSE;
     const float prio = 1.0f;
     const VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 1, &prio};
     const char* const names[] = {VK_EXT_MESH_SHADER_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
-    const VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qci, 0, nullptr, 2, names, nullptr};
+    const VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qci, 0, nullptr, compute ? 1u : 2u, compute ? names + 1 : names, nullptr};
     VkDevice dev;
     CHECK(vkCreateDevice(pd, &dci, nullptr, &dev));
     VkQueue queue;
@@ -159,9 +201,14 @@ int main(int argc, char** argv) {
 
     // One buffer: the memory image, the two argument tables, the draw's arguments, the runtime's null buffer (1 MiB at a multiple
     // of it: zeros for null pointers, and from 0xC0000 on where threads outside a cut grid store), the picture.
-    constexpr uint32_t kSize = 64, kPixels = kSize * kSize * 16;
+    constexpr uint32_t kSize = 64;
+    const uint32_t layers = static_cast<uint32_t>(std::atoi(arg("layers", "1").c_str())), viewports = static_cast<uint32_t>(std::atoi(arg("viewports", "1").c_str()));
+    const uint32_t kPixels = kSize * kSize * 16 * layers;
     const size_t table = (image.size() + 65535) & ~size_t{65535}, null_at = (table + 3 * 65536 + 0xFFFFF) & ~size_t{0xFFFFF},
-                 picture = null_at + 0x100000, total = (picture + kPixels + 65535) & ~size_t{65535};
+                 picture = null_at + 0x100000, arena_at = (picture + kPixels + 65535) & ~size_t{65535};
+    // The arena, what is behind its end (nothing may be written there; as much as a payload has may be read), the head of the draw.
+    const size_t arena_bytes = compute ? std::strtoull(arg("arena", "4194304").c_str(), nullptr, 0) : 0, head_at = arena_at + arena_bytes + kMeshArenaSpare,
+                 total = (head_at + 4096 + 65536 + 65535) & ~size_t{65535};
     auto* const host = static_cast<uint8_t*>(mmap(reinterpret_cast<void*>(0x1000000000), total, PROT_READ | PROT_WRITE,
                                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0));
     if (host == MAP_FAILED) return 4;
@@ -169,7 +216,8 @@ int main(int argc, char** argv) {
     const VkExternalMemoryBufferCreateInfo emb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, kind};
     const VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, nullptr, kind, host};
     const VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &emb, 0, total,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
     VkBuffer buf;
     CHECK(vkCreateBuffer(dev, &bci, nullptr, &buf));
     VkMemoryRequirements req;
@@ -193,7 +241,8 @@ int main(int argc, char** argv) {
     imci.imageType = VK_IMAGE_TYPE_2D;
     imci.format = format;
     imci.extent = {kSize, kSize, 1};
-    imci.mipLevels = imci.arrayLayers = 1;
+    imci.mipLevels = 1;
+    imci.arrayLayers = layers;
     imci.samples = VK_SAMPLE_COUNT_1_BIT;
     imci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImage img;
@@ -203,8 +252,8 @@ int main(int argc, char** argv) {
     VkDeviceMemory imem;
     CHECK(vkAllocateMemory(dev, &mi, nullptr, &imem));
     CHECK(vkBindImageMemory(dev, img, imem, 0));
-    const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D, format, {}, whole};
+    const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, img, VK_IMAGE_VIEW_TYPE_2D_ARRAY, format, {}, whole};
     VkImageView view;
     CHECK(vkCreateImageView(dev, &vci, nullptr, &view));
 
@@ -230,16 +279,41 @@ int main(int argc, char** argv) {
     uint32_t n_stages = 0;
     const std::vector<uint32_t>* code[3] = {&object, &mesh, &fragment};
     const VkShaderStageFlagBits bits[3] = {VK_SHADER_STAGE_TASK_BIT_EXT, VK_SHADER_STAGE_MESH_BIT_EXT, VK_SHADER_STAGE_FRAGMENT_BIT};
-    for (int s = 0; s < 3; ++s) {
+    // The two functions, then the steps.
+    VkPipeline as_compute[2] = {}, steps[4] = {};
+    const auto compute_pipeline = [&](const uint32_t* words, size_t bytes, const VkSpecializationInfo* info, VkPipeline* to) {
+        const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, bytes, words};
+        VkShaderModule sm;
+        if (const VkResult r = vkCreateShaderModule(dev, &smci, nullptr, &sm)) return r;
+        VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", info};
+        cp.layout = pl;
+        return vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, nullptr, to);
+    };
+    if (compute) {
+        for (int s = 0; s < 2; ++s) {
+            if (!code[s]->empty()) CHECK(compute_pipeline(code[s]->data(), code[s]->size() * 4, &spec[s], &as_compute[s]));
+        }
+        for (uint32_t s = 0; s < 4; ++s) {
+            const uint32_t v[2] = {s == 1 || s == 2 ? 256u : 64u, s};
+            const VkSpecializationInfo info{2, entries, 8, v};
+            CHECK(compute_pipeline(kSteps, sizeof(kSteps), &info, &steps[s]));
+        }
+        const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, vertex.size() * 4, vertex.data()};
+        VkShaderModule sm;
+        CHECK(vkCreateShaderModule(dev, &smci, nullptr, &sm));
+        stages[n_stages++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, sm, "main"};
+    }
+    for (int s = compute ? 2 : 0; s < 3; ++s) {
         if (code[s]->empty()) continue;
         const VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, code[s]->size() * 4, code[s]->data()};
         VkShaderModule sm;
         CHECK(vkCreateShaderModule(dev, &smci, nullptr, &sm));
         stages[n_stages++] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, bits[s], sm, "main", s < 2 ? &spec[s] : nullptr};
     }
-    const VkViewport vp{0, 0, kSize, kSize, 0, 1};
-    const VkRect2D area{{0, 0}, {kSize, kSize}};
-    const VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp, 1, &area};
+    const VkViewport vp[2] = {{0, 0, kSize, kSize, 0, 1}, {0, 0, kSize / 2, kSize / 2, 0, 1}};
+    const VkRect2D area{{0, 0}, {kSize, kSize}}, areas[2] = {area, area};
+    const VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, viewports, vp, viewports, areas};
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ss{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
@@ -260,6 +334,21 @@ int main(int argc, char** argv) {
     gp.pMultisampleState = &ss;
     gp.pColorBlendState = &cb;
     gp.layout = pl;
+    const VkVertexInputBindingDescription vb{0, keep.vertex_units() * 16, VK_VERTEX_INPUT_RATE_VERTEX};
+    std::vector<VkVertexInputAttributeDescription> va;
+    for (uint32_t k = 0; !keep.pulls() && k < keep.vertex_units(); ++k) {
+        const bool integer = k >= 1 && k - 1 < keep.vertex.size() && keep.vertex[k - 1].integer;
+        va.push_back({k, 0, integer ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT, k * 16});
+    }
+    const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, va.empty() ? 0u : 1u, &vb,
+                                                  static_cast<uint32_t>(va.size()), va.data()};
+    const VkPipelineInputAssemblyStateCreateInfo as{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0,
+                                                    keep.corners == 1 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : keep.corners == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                                                                                             : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    if (compute) {
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &as;
+    }
     VkPipeline pipe;
     CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &pipe));
 
@@ -276,6 +365,37 @@ int main(int argc, char** argv) {
     pc[0] = base + table + 65536;  // mesh table: vs_args_bda
     pc[3] = base + null_at;
     std::memcpy(host + table + 2 * 65536, groups, 12);
+    const bool indirect = arg("indirect") == "1";
+    auto& head = *reinterpret_cast<MeshDrawHead*>(host + head_at);
+    auto& arena = *reinterpret_cast<MeshArenaHead*>(host + arena_at);
+    if (compute) {  // as the runtime fills them (metal_runtime_mesh_fallback.inl)
+        std::memset(host + arena_at, 0xA5, total - arena_at);  // nothing may count on zeros
+        arena = MeshArenaHead{};
+        arena.used = 2;
+        arena.end = arena.last = static_cast<uint32_t>(arena_bytes / 16);  // and not holds(): to be filled to the end
+        head = MeshDrawHead{};
+        head.arena = base + arena_at;
+        head.corners = keep.corners;
+        head.flags = keep.head_flags() | (object.empty() ? 0 : kMeshHeadObject);
+        head.prim_bytes = keep.prim_bytes();
+        head.payload_units = payload_units;
+        const uint32_t all = groups[0] * groups[1] * groups[2];
+        if (indirect) {
+            head.app_args = base + table + 2 * 65536;
+        } else {
+            std::memcpy(head.grid, groups, 12);
+            head.groups = all;
+            const uint32_t at = arena.used;
+            arena.used += all * (object.empty() ? kMeshRecordUnits : kMeshObjectUnits + payload_units);
+            if (arena.used > arena.end) return 4;
+            if (object.empty()) {
+                head.meshes = all;
+                head.records_at = at;
+            } else {
+                head.objects_at = at;
+            }
+        }
+    }
 
     const VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     VkCommandPool pool;
@@ -285,6 +405,35 @@ int main(int argc, char** argv) {
     CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
     const VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(vkBeginCommandBuffer(cmd, &bi));
+    if (compute) {
+        uint64_t at_compute[32];
+        std::memcpy(at_compute, pc, sizeof(pc));
+        at_compute[kMeshHeadMember] = base + head_at;
+        vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL, 0, 256, at_compute);
+        const auto run = [&](VkPipeline p, const uint32_t* from) {  // the number of threadgroups: here, or in the head
+            const VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0,
+                                 1, &b, 0, nullptr, 0, nullptr);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+            const auto* const h = reinterpret_cast<const uint8_t*>(&head);
+            const auto* const w = reinterpret_cast<const uint8_t*>(from);
+            if (w >= h && w < h + sizeof(head)) vkCmdDispatchIndirect(cmd, buf, head_at + static_cast<size_t>(w - h));
+            else vkCmdDispatch(cmd, from[0], from[1], from[2]);
+        };
+        const uint32_t once[3] = {1, 1, 1};
+        if (indirect) run(steps[0], once);
+        if (!object.empty()) {
+            run(as_compute[0], indirect ? head.first_args : groups);
+            run(steps[1], once);
+        }
+        run(as_compute[1], object.empty() && !indirect ? groups : head.mesh_args);
+        run(steps[2], once);
+        run(steps[3], head.index_args);
+        const VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        pc[kMeshVertexHeadMember] = base + head_at;
+    }
     VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0, img, whole};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
@@ -295,13 +444,18 @@ int main(int argc, char** argv) {
     ra.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo rinfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
     rinfo.renderArea = area;
-    rinfo.layerCount = 1;
+    rinfo.layerCount = layers;
     rinfo.colorAttachmentCount = 1;
     rinfo.pColorAttachments = &ra;
     vkCmdBeginRendering(cmd, &rinfo);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL, 0, 256, pc);
-    if (arg("indirect") == "1") vkCmdDrawMeshTasksIndirectEXT(cmd, buf, table + 2 * 65536, 1, 12);
+    if (compute) {
+        const VkDeviceSize from = arena_at;
+        if (!va.empty()) vkCmdBindVertexBuffers(cmd, 0, 1, &buf, &from);
+        vkCmdBindIndexBuffer(cmd, buf, arena_at, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexedIndirect(cmd, buf, head_at + offsetof(MeshDrawHead, draw), 1, 20);
+    } else if (indirect) vkCmdDrawMeshTasksIndirectEXT(cmd, buf, table + 2 * 65536, 1, 12);
     else vkCmdDrawMeshTasksEXT(cmd, groups[0], groups[1], groups[2]);
     vkCmdEndRendering(cmd);
     ib.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -309,7 +463,7 @@ int main(int argc, char** argv) {
     ib.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
-    const VkBufferImageCopy copy{picture, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kSize, kSize, 1}};
+    const VkBufferImageCopy copy{picture, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers}, {0, 0, 0}, {kSize, kSize, 1}};
     vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &copy);
     const VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -323,6 +477,15 @@ int main(int argc, char** argv) {
     CHECK(vkQueueSubmit(queue, 1, &sub, fence));
     CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 10000000000ull));
     write_file(arg("pixels"), host + picture, kPixels);
+    if (compute) {
+        std::printf("arena: %u of %u bytes, %u mesh threadgroups, %u indices\n", arena.used * 16, arena.end * 16, head.meshes, head.draw[0]);
+        for (size_t i = arena_at + arena_bytes; i < total; ++i) {
+            if (host[i] == 0xA5 || (i >= head_at && i < head_at + sizeof(head))) continue;
+            std::printf("byte %zu behind the arena's end was written\n", i - arena_at - arena_bytes);
+            std::fflush(stdout);
+            _exit(7);
+        }
+    }
     if (!arg("outmem").empty()) write_file(arg("outmem"), host, image.size());
     std::fflush(stdout);
     _exit(0);

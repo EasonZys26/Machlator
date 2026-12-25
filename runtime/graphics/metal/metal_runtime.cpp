@@ -28,6 +28,8 @@
 #include "metal_runtime_heap_rules.hpp"
 #include "metal_runtime_icb_batches.hpp"
 #include "metal_runtime_memory_views.hpp"
+#include "metal_runtime_mesh_compute.hpp"
+#include "metal_runtime_mesh_fallback.hpp"
 #include "metal_runtime_mesh_passes.hpp"
 #include "metal_runtime_mesh_stages.hpp"
 #include "metal_runtime_only_drawn.hpp"
@@ -268,6 +270,9 @@ vk::VkContext* g_vk = nullptr;
 
 // An encoder that goes on with the render pass of the one before it (a test switch): metal_runtime_rec_pass_join.inl
 #include "metal_runtime_rec_pass_join.inl"
+
+// Mesh pipelines without VK_EXT_mesh_shader, as compute work in front of the pass: metal_runtime_mesh_fallback.inl
+#include "metal_runtime_mesh_fallback.inl"
 
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"

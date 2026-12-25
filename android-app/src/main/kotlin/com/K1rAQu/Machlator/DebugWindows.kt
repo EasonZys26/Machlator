@@ -97,6 +97,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_SHADERS_STEADY", "0", str(R.string.switch_shaders_steady), onByDefault = true),
             RuntimeSwitch("MACHLATOR_LIMIT_AT_PRESENT", "0", str(R.string.switch_limit_at_present), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MESH_SHADERS", "0", str(R.string.switch_mesh_shaders), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_MESH_FALLBACK", "0", str(R.string.switch_mesh_fallback), onByDefault = true),
             RuntimeSwitch("MACHLATOR_METAL4_SCALER", "0", str(R.string.switch_metal4_scaler), onByDefault = true),
             RuntimeSwitch("MACHLATOR_METAL4_DLSS", "0", str(R.string.switch_metal4_dlss), onByDefault = true)),
         str(R.string.memory) to listOf(

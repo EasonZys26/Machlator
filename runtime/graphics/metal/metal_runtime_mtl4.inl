@@ -246,8 +246,9 @@ void renc_mesh_indirect(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t args, MTL
 
 // Draws whose vertex (object, mesh) shader writes after or before other draws of the same pass. MTLStages has the numbers of
 // MTLRenderStages: vertex 1, object 8, mesh 16.
-void renc_order_draws(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t after, uint64_t, uint64_t) {
+void renc_order_draws(MlrMTLRenderCommandEncoder* enc, SEL, uint64_t after, uint64_t before, uint64_t) {
     if (!enc || !enc->rec || !enc->in_render_pass || enc->rec->cmd == VK_NULL_HANDLE) return;  // no draw before it
+    if (mesh_fallback::barrier(enc, after, before)) return;
     if (!(after & (1 | 8 | 16))) {
         missing("order", "a barrier inside a pass after another stage than the vertex stage: left out");
         return;

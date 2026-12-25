@@ -1171,6 +1171,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // [[render_target_array_index]] vertex outputs -> BuiltIn Layer from the vertex stage (layered render passes).
     en12.shaderOutputLayer = vk12.shaderOutputLayer;
     en12.shaderOutputViewportIndex = vk12.shaderOutputViewportIndex;
+    has_vertex_layer_ = vk12.shaderOutputLayer && vk12.shaderOutputViewportIndex;
     MLR_LOGI(kTag, "Layered rendering: shaderOutputLayer=%u shaderOutputViewportIndex=%u maxFramebufferLayers=%u",
              vk12.shaderOutputLayer, vk12.shaderOutputViewportIndex, props.limits.maxFramebufferLayers);
 

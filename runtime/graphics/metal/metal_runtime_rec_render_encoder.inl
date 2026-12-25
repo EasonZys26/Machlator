@@ -1642,6 +1642,8 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
     enc->overlapping = false;
     enc->overlap_blind = parallel;
     enc->overlap_area = drawn;
+    // Mesh draws as compute work: a place for it in front of a pass that will have some.
+    const bool mesh_place = mesh_fallback::active() && mesh_fallback::expected(enc, att_hash, sig, ext);
     // kept: the pass can be ended and gone on with, nothing it draws is thrown away in between.
     const bool kept = std::all_of(ads.begin(), ads.end(), pass_join::stores);
     const bool all_loaded = std::all_of(ads.begin(), ads.end(), pass_join::loads);
@@ -1650,7 +1652,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         // Every pass that needs it waits at its own beginning (deps[0]); an end that makes all later vertex shaders wait
         // would take that decision from them.
         deps[1].dstStageMask &= ~VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-        enc->overlapping = kept && !parallel && !probe && !enc->split && enc->shadow3d_n == 0 && !enc->vis_buf &&
+        enc->overlapping = kept && !parallel && !probe && !mesh_place && !enc->split && enc->shadow3d_n == 0 && !enc->vis_buf &&
                            cb->enc_since_rp == 0 && cb->overlap_chain.may_overlap() &&
                            pass_overlap::known_not_to_wait(att_hash);
     }
@@ -1724,8 +1726,9 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         }
         return rp;
     };
-    if (enc->overlapping) {
-        // The pass to go on with (pass_overlap::wait_locked): the same attachments with what they hold by then.
+    if (enc->overlapping || (mesh_fallback::active() && kept && !parallel)) {
+        // The pass to go on with (pass_overlap::wait_locked, mesh_fallback::place_locked): the same attachments with what they
+        // hold by then.
         const PassAttList<VkAttachmentDescription> asked = ads;
         for (VkAttachmentDescription& ad : ads) {
             const bool ds = vk_format_is_depth(ad.format);
@@ -1733,8 +1736,10 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
             if (ds && vk_format_has_stencil(ad.format)) ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             ad.initialLayout = ad.finalLayout;
         }
-        enc->overlap_again = render_pass_for(false);
-        enc->overlapping = enc->overlap_again != VK_NULL_HANDLE;
+        const VkRenderPass again = render_pass_for(false);
+        if (mesh_fallback::active()) enc->mesh_again = again;
+        if (enc->overlapping) enc->overlap_again = again;
+        enc->overlapping = enc->overlapping && again != VK_NULL_HANDLE;
         ads = asked;
     }
     const VkRenderPass rp = render_pass_for(enc->overlapping);
@@ -1819,6 +1824,7 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
     rpbi.renderArea = drawn;
     rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
     rpbi.pClearValues = clears.data();
+    if (mesh_place) mesh_fallback::open_locked(cb);
     if (!pass_join::go_on_locked(enc, att_hash, all_loaded)) {
         vis_pool_begin_locked(enc, cb);  // occlusion queries: reset outside the pass
         if (enc->probe_pass) frame_probe::dp_pass_begin(enc, cb, parallel, ext.width, ext.height);  // per-draw samples

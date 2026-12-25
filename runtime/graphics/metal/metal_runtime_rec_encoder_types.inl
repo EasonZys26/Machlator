@@ -284,6 +284,11 @@ struct MlrMTLRenderCommandEncoder {
     uint64_t m4_version[2]{};
     mtl4::KeptBuffer<MlrMTLBuffer> m4_indices{};  // until the encoder ends
     meshdesc::EncoderState* mesh = nullptr;  // arguments of the object and mesh stages; null: none were set
+    // mesh_fallback, zero without it: the pass's kind in MeshPassHistory, whether it had a mesh draw (sub-encoders set it on
+    // their root), and the pass to go on with once it has been ended for compute work (null: it cannot be ended).
+    uint64_t mesh_kind = 0;
+    std::atomic<bool> mesh_drew{false};
+    VkRenderPass mesh_again = VK_NULL_HANDLE;
     MlrMTLTexture* bg3_copy_src = nullptr;  // bg3fx: the pass's only draw was left out; copied into fg_color0 at its end
     // Phase 2 item 4 (docs/runtime-audit.md). Zero (calloc) = nothing pending / nothing known.
     // R10: g_pass_trace has an entry for this encoder (written by cb_render_encoder_impl or enc_set_pso; a sub-encoder

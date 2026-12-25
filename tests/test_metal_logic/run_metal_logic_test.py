@@ -53,6 +53,7 @@ TESTS = {
     "lazy_code": ["tests/test_metal_logic/lazy_code_test.cpp"],        # the loader's
     "memory_names": ["tests/test_metal_logic/memory_names_test.cpp"],  # the memory report's
     "memory_views": ["tests/test_metal_logic/memory_views_test.cpp"],
+    "mesh_fallback": ["tests/test_metal_logic/mesh_fallback_test.cpp"],
     "metal4_tables": ["tests/test_metal_logic/metal4_tables_test.cpp"],
     "msl_entries": ["tests/test_metal_logic/msl_entries_test.cpp"],
     "msl_known": ["tests/test_metal_logic/msl_known_test.cpp"],

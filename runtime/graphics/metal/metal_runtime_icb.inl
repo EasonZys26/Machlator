@@ -655,8 +655,9 @@ void execute(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf,
 // 16; MTLBarrierScope: Buffers 1, Textures 2, RenderTargets 4.
 void render_memory_barrier(MlrMTLRenderCommandEncoder* enc, uint64_t scope, uint64_t after, uint64_t before) {
     if (enc) ++enc->draw_seq;  // no draw behind it joins a run in front of it (draw_merge)
+    if (mesh_fallback::barrier(enc, after, before)) return;
     const VkPipelineStageFlags mesh = g_mesh_stages.load(std::memory_order_relaxed);
-    if (g_made.load(std::memory_order_relaxed) == 0 && mesh == 0) return;
+    if (g_made.load(std::memory_order_relaxed) == 0 && mesh == 0 && !mesh_fallback::active()) return;
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
     // The barrier after an encoding draw that has been put off: recorded with it, if ever.
     if (enc->icb_work && !enc->rec->vertex_writes && std::exchange(enc->icb_work->barrier_due, false)) return;

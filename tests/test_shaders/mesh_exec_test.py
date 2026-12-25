@@ -10,6 +10,12 @@ SIMD-group functions (their results only where the driver runs waves of 32 or mo
 threadgroups larger than the driver takes, whose work fewer threads do in passes (metal_runtime_mesh_passes.hpp): every case
 is drawn once more with half its threads where its form allows it, and the ones made for it with several numbers of threads.
 
+Every case is drawn without VK_EXT_mesh_shader too (metal_runtime_mesh_compute.hpp: compute shaders and a draw with indices).
+The picture must be the same to the bit, also with a full arena behind which nothing may be written, and with vertices read by
+address where the hardware can fetch them; with less memory than it takes, parts of it may be missing. Cases for what is only
+hard that way: vertices without anything for a primitive or without any varying, whole numbers, layers, viewports, numbers of
+primitives and culled ones, clip distances, and hundreds of threadgroups that draw over one another.
+
 Needs g++, libvulkan-dev and mesa-vulkan-drivers in WSL; without them the functions are only translated and validated.
 
     python tests/test_shaders/mesh_exec_test.py [part of a test's name]
@@ -21,6 +27,7 @@ import struct
 import subprocess
 import sys
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,6 +48,12 @@ declare void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7), i32, i32, <4 x fl
 declare void @air.set_vertex_data_mesh.f32(ptr addrspace(7), i32, i32, float)
 declare void @air.set_primitive_data_mesh.v4f32(ptr addrspace(7), i32, i32, <4 x float>)
 declare void @air.set_primitive_data_mesh.i32(ptr addrspace(7), i32, i32, i32)
+declare void @air.set_vertex_data_mesh.i32(ptr addrspace(7), i32, i32, i32)
+declare void @air.set_clip_distance_mesh(ptr addrspace(7), i32, i32, float)
+declare void @air.set_render_target_array_index_mesh(ptr addrspace(7), i32, i32)
+declare void @air.set_viewport_array_index_mesh(ptr addrspace(7), i32, i32)
+declare void @air.set_primitive_id_mesh(ptr addrspace(7), i32, i32)
+declare void @air.set_primitive_culled_mesh(ptr addrspace(7), i32, i1)
 declare void @air.set_primitive_count_mesh(ptr addrspace(7), i32)
 declare void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3), <3 x i32>)
 declare void @air.wg.barrier(i32, i32)
@@ -133,6 +146,29 @@ define <4 x float> @f(i32 %id, <4 x float> %c, <4 x float> %q) {
 FIELDS = [POSITION, data(False, 0, "colour")]
 PRIMS = [data(True, 0, "quad"), data(True, 1, "id", "uint")]
 
+
+def small_fragment(body, inputs):
+    """`inputs`: (type, metadata after the number); they are %p0 and on, the result is what `body` returns."""
+    return PRELUDE + f"\ndefine <4 x float> @f({', '.join(f'{t} %p{i}' for i, (t, _) in enumerate(inputs))}) {{\n{body}\n}}\n" + "\n".join(
+        ["!air.fragment = !{!0}", "!0 = !{ptr @f, !1, !3}", "!1 = !{!2}", '!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}',
+         "!3 = !{" + ", ".join(f"!{4 + i}" for i in range(len(inputs))) + "}", *(f"!{4 + i} = !{{i32 {i}, {m}}}" for i, (_, m) in enumerate(inputs))]) + "\n"
+
+
+COLOUR_IN = ("<4 x float>", '!"air.fragment_input", !"user(colour)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", '
+             '!"air.arg_name", !"colour"')
+NUMBER_IN = ("i32", '!"air.fragment_input", !"user(number)", !"air.flat", !"air.arg_type_name", !"uint", !"air.arg_name", !"number"')
+PRIMITIVE_ID_IN = ("i32", '!"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"')
+FRAGMENT_COLOUR = small_fragment("  ret <4 x float> %p0", [COLOUR_IN])
+FRAGMENT_NOTHING = small_fragment("  ret <4 x float> <float 1.0, float 2.0, float 3.0, float 4.0>", [])
+WITH_NUMBER = "  %n = uitofp i32 %p0 to float\n  %r = insertelement <4 x float> %p1, float %n, i64 3\n  ret <4 x float> %r"
+
+
+def without(text, call):
+    """`text` with its calls of air.set_`call` left out."""
+    left = "\n".join(line for line in text.split("\n") if f"@air.set_{call}" not in line)
+    assert left != text
+    return left
+
 # Vertex %t of the four of a quad on cell %cell of 4 x 4 cells of 16 pixels: corner (t & 1, t >> 1). Colour (cell + 1, t / 2).
 QUAD_VERTEX = r'''
   %tx = and i32 %t, 1
@@ -212,14 +248,23 @@ def quad(cells, second=True, colour=None):
     return want
 
 
+def plain(cells, second=True, w=lambda cell, primitive: 0, colour=None):
+    """The same quads for a fragment function that gives back the colour, and `w` in its last place."""
+    return {at: p and (p[0], p[1], 0, w(at % SIZE // 16 + at // SIZE // 16 * 4, p[3] - 10)) for at, p in quad(cells, second, colour).items()}
+
+
 class Case:
     def __init__(self, name, mesh, want, obj=None, fragment=FRAGMENT, args=(), mem=b"", want_mem=None, linked=None, threads=False,
-                 most=(), not_in_passes="", no_waiting=False):
+                 most=(), not_in_passes="", no_waiting=False, over_another=False, driver_fails=False, runtime=None, large=False):
         self.name, self.mesh, self.want, self.obj, self.fragment, self.args = name, mesh, want, obj, fragment, list(args)
         self.mem, self.want_mem, self.linked, self.threads = mem, want_mem, linked, threads
         self.most = most  # threads a threadgroup is cut down to; the function must take each of them
         self.not_in_passes = not_in_passes  # why it must not be
         self.no_waiting = no_waiting  # its translation has neither a barrier nor threadgroup memory
+        self.over_another = over_another  # threadgroups draw over others: without one, what is below it is seen
+        self.driver_fails = driver_fails  # Mesa's software driver does not compile it for the extension: only as compute shaders
+        self.runtime = runtime  # arguments of mesh_runtime.cpp, which draws it with the runtime's own part
+        self.large = large  # payload and threadgroup memory together are more than 32 KB
 
 
 def cases():
@@ -748,6 +793,201 @@ done:
     out.append(Case("SIMD-groups", mesh_module(simd, [T, ("i32", value("thread_index_in_simdgroup")), ("i32", value("simdgroup_index_in_threadgroup")),
                                                       ("ptr addrspace(1)", buffer(0))], FIELDS, PRIMS, 4, 2, "triangle"), quad([3]),
                     args=["msize=128,1,1", "mbuf=0"], mem=b"\xFF" * 4096, want_mem=struct.pack("<1024I", *words)))
+
+    # What a mesh function has besides colours: a quad for each threadgroup, two triangles.
+    def quads(name, prims=(), fields=FIELDS, change=lambda text: text, more="", cells=5, **k):
+        """`change`: of the text without what the primitives carry; `more`: calls for primitive %t, the threads 0 and 1."""
+        text = without(QUAD_OUT, "primitive_data").replace("  br label %merge\n", more + "  br label %merge\n")
+        body = GROUP_CELL + COUNT_FIRST.replace("COUNT", "2") + QUAD_VERTEX + change(text) + "  ret void"
+        out.append(Case(name, mesh_module(body, [T, TG], list(fields), list(prims), 4, 2, "triangle"),
+                        args=["msize=4,1,1", f"groups={cells},1,1", *k.pop("args", ())], **k))
+
+    quads("vertices only", want=plain(range(5)), fragment=FRAGMENT_COLOUR, runtime=["overflow=100"])
+    out.append(Case("nobody reads what the primitives carry", quad_mesh(2), plain(range(5)), fragment=FRAGMENT_COLOUR,
+                    args=["msize=4,1,1", "groups=5,1,1"]))
+    quads("position only", want={at: p and (1, 2, 3, 4) for at, p in quad(range(5)).items()}, fields=[POSITION], fragment=FRAGMENT_NOTHING,
+          change=lambda text: without(text, "vertex_data"))
+    # A whole number for each vertex, above what a float can hold: the first of a triangle gives it.
+    number = "  %cell4 = shl i32 %cell, 2\n  %own = add i32 %cell4, %t\n  %big = add i32 %own, 1073741825\n"
+    quads("whole numbers for the vertices", fields=[*FIELDS, data(False, 1, "number", "uint")],
+          want=plain(range(5), w=lambda cell, primitive: cell * 4 + primitive),
+          change=lambda text: number + "  call void @air.set_vertex_data_mesh.i32(ptr addrspace(7) %m, i32 1, i32 %t, i32 %big)\n" + text,
+          fragment=small_fragment("  %least = sub i32 %p0, 1073741825\n" + WITH_NUMBER.replace("i32 %p0", "i32 %least"), [NUMBER_IN, COLOUR_IN]))
+
+    def scalar(semantic, kind="uint"):
+        return f'!"air.{semantic}", !"air.arg_type_name", !"{kind}", !"air.arg_name", !"{semantic}"'
+
+    # Triangle 0 in layer 1, triangle 1 in layer 0 (of two), and the numbers their fragment function sees.
+    in_layers = {}
+    for at, p in plain(range(5), w=lambda cell, primitive: cell * 10 + primitive).items():
+        for layer in range(2):
+            in_layers[at + layer * SIZE * SIZE] = p and (p if p[3] % 10 == 1 - layer else (0, 0, 0, 0))
+    ids = "  %cell10 = mul i32 %cell, 10\n  %pid = add i32 %cell10, %t\n  call void @air.set_primitive_id_mesh(ptr addrspace(7) %m, i32 %t, i32 %pid)\n"
+    layer = "  %layer = sub i32 1, %t\n  call void @air.set_render_target_array_index_mesh(ptr addrspace(7) %m, i32 %t, i32 %layer)\n"
+    quads("layers and numbers of primitives", [scalar("render_target_array_index"), scalar("primitive_id")], more=ids + layer, want=in_layers,
+          fragment=small_fragment(WITH_NUMBER, [PRIMITIVE_ID_IN, COLOUR_IN]), args=["layers=2"])
+    quads("numbers of primitives", [scalar("primitive_id")], more=ids, want=plain(range(5), w=lambda cell, primitive: cell * 10 + primitive),
+          fragment=small_fragment(WITH_NUMBER, [PRIMITIVE_ID_IN, COLOUR_IN]))
+    # Viewport 1 is the upper left quarter of the picture: there the quads of the odd cells are 8 pixels wide.
+    in_quarter = {}
+    for cell in range(4):
+        side, x0 = (8, (cell & 3) * 8) if cell & 1 else (16, cell * 16)
+        for y in range(side):
+            for x in range(side):
+                in_quarter[y * SIZE + x0 + x] = None if x + y == side - 1 else (cell + 1, (y + 0.5) / side, 0, 0)
+    quads("viewports", [scalar("viewport_array_index")], cells=4, want=in_quarter, fragment=FRAGMENT_COLOUR, args=["viewports=2"],
+          more="  %odd = and i32 %cell, 1\n  call void @air.set_viewport_array_index_mesh(ptr addrspace(7) %m, i32 %t, i32 %odd)\n", over_another=True)
+    # The second triangle of every other quad is culled.
+    half = plain([0, 2, 4])
+    half.update(plain([1, 3], second=False))
+    quads("culled primitives", [scalar("primitive_culled", "bool")], want=half, fragment=FRAGMENT_COLOUR, driver_fails=True,
+          more="  %odd = and i32 %cell, %t\n  %cull = icmp ne i32 %odd, 0\n"
+               "  call void @air.set_primitive_culled_mesh(ptr addrspace(7) %m, i32 %t, i1 %cull)\n")
+    # The right half of every quad is clipped away by the second of two distances.
+    quads("clip distances", want={at: p and (p if at % 16 < 8 else (0, 0, 0, 0)) for at, p in plain(range(5)).items()}, fragment=FRAGMENT_COLOUR,
+          fields=[*FIELDS, '!"air.clip_distance", !"air.clip_distance_array_size", i32 2, !"air.arg_type_name", !"float", !"air.arg_name", !"clip"'],
+          change=lambda text: "  %ftx = uitofp i32 %tx to float\n  %cd = fsub float 5.000000e-01, %ftx\n"
+                              "  call void @air.set_clip_distance_mesh(ptr addrspace(7) %m, i32 0, i32 %t, float 1.000000e+00)\n"
+                              "  call void @air.set_clip_distance_mesh(ptr addrspace(7) %m, i32 1, i32 %t, float %cd)\n" + text)
+
+    # Many threadgroups that draw over one another, the last one is seen: 700 of a mesh function; and 300 of an object function
+    # that start 0 to 3 each (some of those with none say so, others say nothing). The payload has 201 words, of which an
+    # object threadgroup writes the first and one more, further behind from one to the next.
+    tagged = COUNT_FIRST.replace("COUNT", "2") + QUAD_VERTEX.replace("%cell1 = add i32 %cell, 1", "%cell1 = add i32 %tag, 1") + \
+        without(QUAD_OUT, "primitive_data") + "  ret void"
+
+    def last_of(tags):
+        """`tags`: (cell, number), in the order they are drawn in."""
+        colour = {cell: tag + 1 for cell, tag in tags}
+        return plain(sorted(colour), colour=colour)
+
+    many = "  %t = add i32 %p0, 0\n  %tag = add i32 %p1, 0\n  %low = mul i32 %tag, 7\n  %cell = and i32 %low, 15\n" + tagged
+    out.append(Case("many threadgroups", mesh_module(many, [T, TG], FIELDS, [], 4, 2, "triangle"), last_of((g * 7 & 15, g) for g in range(700)),
+                    fragment=FRAGMENT_COLOUR, args=["msize=4,1,1", "groups=700,1,1"], over_another=True))
+    starts = object_module(r'''
+  %x = extractelement <3 x i32> %p1, i64 0
+  %y = extractelement <3 x i32> %p1, i64 1
+  %z = extractelement <3 x i32> %p1, i64 2
+  %z10 = mul i32 %z, 10
+  %yz = add i32 %y, %z10
+  %yz10 = mul i32 %yz, 10
+  %own = add i32 %x, %yz10
+  %own7 = mul i32 %own, 7
+  %own7s = lshr i32 %own7, 1
+  %n = and i32 %own7s, 3
+  store i32 %own, ptr addrspace(6) %p0, align 4
+  %far = urem i32 %own, 200
+  %far1 = add i32 %far, 1
+  %far6 = zext i32 %far1 to i64
+  %fp = getelementptr inbounds i32, ptr addrspace(6) %p0, i64 %far6
+  %own3 = mul i32 %own, 3
+  store i32 %own3, ptr addrspace(6) %fp, align 4
+  %none = icmp eq i32 %n, 0
+  %odd = and i32 %own, 1
+  %even = icmp eq i32 %odd, 0
+  %silent = and i1 %none, %even
+  br i1 %silent, label %done, label %say
+say:
+  %v = insertelement <3 x i32> <i32 1, i32 1, i32 1>, i32 %n, i64 1
+  call void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3) %g, <3 x i32> %v)
+  br label %done
+done:
+  ret void''', [("ptr addrspace(6)", payload(804)), ("<3 x i32>", value("threadgroup_position_in_grid", "uint3"))])
+    started = r'''
+  %t = add i32 %p0, 0
+  %k = extractelement <3 x i32> %p1, i64 1
+  %g = load i32, ptr addrspace(6) %p2, align 4
+  %far = urem i32 %g, 200
+  %far1 = add i32 %far, 1
+  %far6 = zext i32 %far1 to i64
+  %fp = getelementptr inbounds i32, ptr addrspace(6) %p2, i64 %far6
+  %three = load i32, ptr addrspace(6) %fp, align 4
+  %g2 = udiv i32 %three, 3
+  %g4 = shl i32 %g2, 2
+  %tag = add i32 %g4, %k
+  %gk = add i32 %g, %k
+  %cell = and i32 %gk, 15
+''' + tagged
+    seen = last_of((g + k & 15, g * 4 + k) for g in range(300) for k in range(g * 7 // 2 & 3))
+    mesh = mesh_module(started, [T, ("<3 x i32>", value("threadgroup_position_in_grid", "uint3")), ("ptr addrspace(6)", payload(804))],
+                       FIELDS, [], 4, 2, "triangle")
+    for name, more in (("many object threadgroups", ()), ("many object threadgroups, from a buffer", ("indirect=1",))):
+        out.append(Case(name, mesh, seen, obj=starts, fragment=FRAGMENT_COLOUR, args=["osize=1,1,1", "msize=4,1,1", "groups=10,10,3", *more],
+                        over_another=True, runtime=[]))
+    # No mesh threadgroup at all, and no object threadgroup either.
+    nothing = object_module('''
+  store i32 5, ptr addrspace(6) %p0, align 4
+  call void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3) %g, <3 x i32> <i32 3, i32 0, i32 1>)
+  ret void''', [("ptr addrspace(6)", payload(804))])
+    out.append(Case("nothing started", mesh, {}, obj=nothing, fragment=FRAGMENT_COLOUR, args=["osize=1,1,1", "msize=4,1,1", "groups=2,1,1"]))
+    out.append(Case("no threadgroups in the buffer", mesh, {}, obj=starts, fragment=FRAGMENT_COLOUR,
+                    args=["osize=1,1,1", "msize=4,1,1", "groups=4,0,1", "indirect=1"]))
+    # A payload of 16 KB and 20 KB of threadgroup memory: together more than Turnip has for a compute shader. Each of 32 threads
+    # writes a word far from the others' into the payload, reads its neighbour's behind a barrier and adds to one that all share.
+    wide = object_module(r'''
+  %x = extractelement <3 x i32> %p1, i64 0
+  %own = add i32 %x, 1
+  %i = mul i32 %p2, 127
+  %at = zext i32 %i to i64
+  %pp = getelementptr inbounds i32, ptr addrspace(6) %p0, i64 %at
+  %k = mul i32 %p2, 5
+  %v = add i32 %k, %own
+  store i32 %v, ptr addrspace(6) %pp, align 4
+  %tail = add i32 %p2, 4990
+  %tail6 = zext i32 %tail to i64
+  %tp = getelementptr inbounds i32, ptr addrspace(3) %p3, i64 %tail6
+  store i32 %p2, ptr addrspace(3) %tp, align 4
+  call void @air.wg.barrier(i32 18, i32 1)
+  %nb = xor i32 %p2, 1
+  %ni = mul i32 %nb, 127
+  %nat = zext i32 %ni to i64
+  %np = getelementptr inbounds i32, ptr addrspace(6) %p0, i64 %nat
+  %nv = load i32, ptr addrspace(6) %np, align 4
+  %ntail = add i32 %nb, 4990
+  %ntail6 = zext i32 %ntail to i64
+  %ntp = getelementptr inbounds i32, ptr addrspace(3) %p3, i64 %ntail6
+  %nt = load i32, ptr addrspace(3) %ntp, align 4
+  %nk = mul i32 %nt, 5
+  %nw = add i32 %nk, %own
+  %same = icmp eq i32 %nv, %nw
+  %good = select i1 %same, i32 %nv, i32 -1
+  %oi = add i32 %p2, 4060
+  %oat = zext i32 %oi to i64
+  %op = getelementptr inbounds i32, ptr addrspace(6) %p0, i64 %oat
+  store i32 %good, ptr addrspace(6) %op, align 4
+  %one = icmp eq i32 %p2, 31
+  br i1 %one, label %say, label %done
+say:
+  call void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3) %g, <3 x i32> <i32 1, i32 3, i32 1>)
+  br label %done
+done:
+  ret void''', [("ptr addrspace(6)", payload(16384)), ("<3 x i32>", value("threadgroup_position_in_grid", "uint3")), T, ("ptr addrspace(3)", buffer(0, 3))])
+    # Mesh threadgroup k of object threadgroup g draws cell (g * 3 + k) & 15 with a number out of three words of the payload.
+    told = r'''
+  %t = add i32 %p0, 0
+  %k = extractelement <3 x i32> %p1, i64 1
+  %f = load i32, ptr addrspace(6) %p2, align 4
+  %g = add i32 %f, -1
+  %ki = mul i32 %k, 1270
+  %k6 = zext i32 %ki to i64
+  %kp = getelementptr inbounds i32, ptr addrspace(6) %p2, i64 %k6
+  %kv = load i32, ptr addrspace(6) %kp, align 4
+  %oi = add i32 %k, 4089
+  %o6 = zext i32 %oi to i64
+  %op = getelementptr inbounds i32, ptr addrspace(6) %p2, i64 %o6
+  %ov = load i32, ptr addrspace(6) %op, align 4
+  %two = mul i32 %ov, 1000
+  %tag = add i32 %two, %kv
+  %g3 = mul i32 %g, 3
+  %gk = add i32 %g3, %k
+  %cell = and i32 %gk, 15
+''' + tagged
+    seen = last_of((g * 3 + k & 15, ((29 + k ^ 1) * 5 + g + 1) * 1000 + k * 50 + g + 1) for g in range(40) for k in range(3))
+    mesh = mesh_module(told, [T, ("<3 x i32>", value("threadgroup_position_in_grid", "uint3")), ("ptr addrspace(6)", payload(16384))],
+                       FIELDS, [], 4, 2, "triangle")
+    for name, more in (("payload and threadgroup memory over the limit", ()), ("the same from a buffer", ("indirect=1",))):
+        out.append(Case(name, mesh, seen, obj=wide, fragment=FRAGMENT_COLOUR, args=["osize=32,1,1", "msize=4,1,1", "groups=40,1,1", "tgmem=5120", *more],
+                        over_another=True, large=True))
     return out
 
 
@@ -772,12 +1012,15 @@ def main() -> int:
     if not built or built.returncode:
         print("no WSL with a compiler and Vulkan here: translated and validated only", built.stderr[:400] if built else "")
         exe = ""
+    built = exe and wsl(f"g++ -std=c++20 -O1 -w -I '{posix(RUNTIME)}' -o {exe}_runtime '{posix(HERE / 'mesh_runtime.cpp')}' -lvulkan -pthread")
+    if built and built.returncode:
+        print("mesh_runtime.cpp is not built:", built.stderr[:2000])
+        return 1
     part = sys.argv[1] if len(sys.argv) > 1 else ""
-    bad = ran = 0
-    for number, c in enumerate(cases()):
-        if part not in c.name:
-            continue
-        d = work / f"{number:02d}"
+
+    def one(number, c):
+        """(what to print, failures, drawn)"""
+        d, lines, bad = work / f"{number:02d}", [], 0
         in_dir, out_dir, fitted = d / "in", d / "out", d / "fitted"
         for f in (in_dir, out_dir, fitted):
             f.mkdir(parents=True, exist_ok=True)
@@ -803,9 +1046,7 @@ def main() -> int:
         res = subprocess.run([checker, str(in_dir), str(out_dir)], capture_output=True, text=True, env=env)
         failed = [line for line in res.stdout.splitlines() if "\tok" not in line]
         if failed or not res.stdout:
-            print(f"{c.name}: not translated: {failed or res.stderr}")
-            bad += 1
-            continue
+            return [f"{c.name}: not translated: {failed or res.stderr}"], 1, 0
         files = {"mesh": out_dir / "0000_ms_k_ms_00.spv", "fragment": out_dir / "0000_fs_f_fs_00.spv", "fitted": fitted,
                  "pixels": d / "pixels.bin", "mem": d / "mem.bin", "outmem": d / "outmem.bin"}
         if c.obj:
@@ -813,51 +1054,60 @@ def main() -> int:
         (d / "mem.bin").write_bytes(c.mem)
         (d / "pixels.bin").unlink(missing_ok=True)
         draw = lambda *more: wsl(" ".join([icd, exe, *(f"'{k}={posix(v)}'" for k, v in files.items()), *c.args, *more])) if exe else None
-        r = draw()
-        for spv in [*out_dir.glob("*.spv"), *fitted.glob("*.spv")]:
-            chk = subprocess.run([str(val), "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
-            if chk.returncode:
-                print(f"{c.name}: invalid SPIR-V ({spv.parent.name}/{spv.name}): {(chk.stderr or chk.stdout).strip()}")
-                bad += 1
+
+        def invalid(folder):
+            found = []
+            for spv in folder.glob("*.spv"):
+                chk = subprocess.run([str(val), "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
+                if chk.returncode:
+                    found.append(f"{c.name}: invalid SPIR-V ({spv.parent.name}/{spv.name}): {(chk.stderr or chk.stdout).strip()}")
+            return found
+
+        r = draw(*["compute=1"] * c.driver_fails)
+        lines += invalid(out_dir) + invalid(fitted)
+        bad += len(lines)
         words = struct.unpack(f"<{(out_dir / '0000_ms_k_ms_00.spv').stat().st_size // 4}I", (out_dir / "0000_ms_k_ms_00.spv").read_bytes())
         ops, i = set(), 5
         while i < len(words):
             ops.add((words[i] & 0xFFFF, words[i + 3] if words[i] & 0xFFFF == 59 else 0))
             i += words[i] >> 16
         if c.no_waiting and ((224, 0) in ops or (59, 4) in ops):
-            print(f"{c.name}: its threads wait for one another, or have threadgroup memory")
+            lines.append(f"{c.name}: its threads wait for one another, or have threadgroup memory")
             bad += 1
         if r is None or r.returncode == 3:
-            print(f"{c.name}: translated and validated, not drawn: no software driver with mesh shaders")
-            continue
+            return lines + [f"{c.name}: translated and validated, not drawn: no software driver with mesh shaders"], bad, 0
         if r.returncode:
-            print(f"{c.name}: failed ({r.returncode}) {r.stderr.strip()}")
-            bad += 1
-            continue
-        ran += 1
+            return lines + [f"{c.name}: failed ({r.returncode}) {r.stderr.strip()}"], bad + 1, 0
         picture = (d / "pixels.bin").read_bytes()
-        got = struct.unpack(f"<{SIZE * SIZE * 4}f", picture)
+        pixels = len(picture) // 16  # of all layers
+        got = struct.unpack(f"<{pixels * 4}f", picture)
         wrong = []
-        for at in range(SIZE * SIZE):
+        for at in range(pixels):
             want = c.want.get(at, (0, 0, 0, 0))
             have = got[at * 4:at * 4 + 4]
             if want is not None and any(abs(w - h) > 0.01 for w, h in zip(want, have)):
                 wrong.append((at % SIZE, at // SIZE, tuple(round(h, 3) for h in have), want))
         text = f"{len(wrong)} pixels are wrong, first (x, y, have, want): {wrong[0]}" if wrong else ""
         waves = int(re.search(r"waves of (\d+)", r.stdout)[1])
-        if c.name == "SIMD-groups" and waves < 32:  # SIMD-groups are made of whole waves or parts of one, never of several
-            print(f"SIMD-groups: only the picture is checked here, the driver runs waves of {waves}")
-        elif c.want_mem is not None:
+
+        def wrong_memory():
+            if c.want_mem is None or (c.name == "SIMD-groups" and waves < 32):
+                return ""
             have = (d / "outmem.bin").read_bytes()
             words = [i // 4 for i in range(0, len(c.want_mem), 4) if have[i:i + 4] != c.want_mem[i:i + 4]]
-            if words:
-                i = words[0] * 4
-                text += (f" {len(words)} words of the buffer are wrong, first {words[0]}: {struct.unpack_from('<I', have, i)[0]:#x}, "
-                         f"not {struct.unpack_from('<I', c.want_mem, i)[0]:#x}")
+            if not words:
+                return ""
+            i = words[0] * 4
+            return (f" {len(words)} words of the buffer are wrong, first {words[0]}: {struct.unpack_from('<I', have, i)[0]:#x}, "
+                    f"not {struct.unpack_from('<I', c.want_mem, i)[0]:#x}")
+
+        if c.name == "SIMD-groups" and waves < 32:  # SIMD-groups are made of whole waves or parts of one, never of several
+            lines.append(f"SIMD-groups: only the picture is checked here, the driver runs waves of {waves}")
+        text += wrong_memory()
         # The same with fewer threads, each doing the work of several: the picture must not change by a bit.
         said = []
         threads = eval(next(a for a in c.args if a.startswith("msize="))[6:].replace(",", "*"))
-        for most in c.most or [(threads + 1) // 2] * (threads > 1):
+        for most in () if c.driver_fails else c.most or [(threads + 1) // 2] * (threads > 1):
             (d / "pixels.bin").unlink(missing_ok=True)
             p = draw(f"most={most}")
             if p.returncode == 5 and not c.most:
@@ -870,8 +1120,79 @@ def main() -> int:
                 text += f" with at most {most} threads: " + (p.stdout.splitlines()[0] if p.returncode == 5 else p.stderr or chk.stderr or "another picture").strip()
             else:
                 said.append(re.search(r"\d+ passes of \d+ threads", p.stdout)[0])
-        print(f"{c.name}: {'WRONG ' + text if text else 'right'} | {'; '.join(said)}")
-        bad += bool(text)
+
+        # Without the extension: as compute shaders. Once more in passes, then with less and less memory.
+        def as_compute(*more):
+            (d / "pixels.bin").unlink(missing_ok=True)
+            for old in fitted.iterdir():
+                old.unlink()
+            p = draw("compute=1", *more)
+            found = invalid(fitted)
+            if p.returncode or found:
+                said_last = (p.stdout.strip().splitlines() or [""])[-1] + " " + p.stderr
+                return p, f" as compute{' ' if more else ''}{' '.join(more)}: " + (found or [said_last.strip()])[0] + f" ({p.returncode})"
+            return p, ""
+
+        p, problem = as_compute()
+        if not problem:
+            if (d / "pixels.bin").read_bytes() != picture:
+                there = struct.unpack(f"<{pixels * 4}f", (d / "pixels.bin").read_bytes())
+                other = [i for i in range(pixels) if there[i * 4:i * 4 + 4] != got[i * 4:i * 4 + 4]]
+                i = other[0] if other else 0
+                problem = (f" as compute: {len(other)} pixels are others, first {(i % SIZE, i // SIZE)}: {there[i * 4:i * 4 + 4]}, "
+                           f"not {got[i * 4:i * 4 + 4]}") if other else ""  # -0.0 and 0.0
+            problem += wrong_memory() and " as compute:" + wrong_memory()
+            used = int(re.search(r"arena: (\d+) of", p.stdout)[1])
+            said.append(re.search(r"as compute: .*", p.stdout)[0] + f", {used} bytes in all")
+            if not problem and c.most:
+                q, problem = as_compute(f"most={c.most[0]}")
+                if not problem and (d / "pixels.bin").read_bytes() != picture:
+                    problem = " as compute in passes: another picture"
+            if not problem and "read by address" not in p.stdout:
+                q, problem = as_compute("attributes=0")
+                if not problem and ((d / "pixels.bin").read_bytes() != picture or "read by address" not in q.stdout):
+                    problem = " as compute, read by address: another picture"
+            if ("payload in the arena" in p.stdout) != c.large:
+                problem += " as compute: the payload is not where it belongs"
+            tries = [(used, [])]
+            if not problem and c.obj and not c.large:  # and with the payload in the arena
+                q, problem = as_compute("room=0")
+                if not problem and "payload in the arena" in q.stdout:
+                    if (d / "pixels.bin").read_bytes() != picture:
+                        problem = " as compute, payload in the arena: another picture"
+                    problem += wrong_memory() and " as compute, payload in the arena:" + wrong_memory()
+                    tries.append((int(re.search(r"arena: (\d+) of", q.stdout)[1]), ["room=0"]))
+                    said.append(f"payload in the arena: {tries[1][0]} bytes in all")
+            for used, less, how in [(n, m, h) for n, h in tries for m in (n, n * 3 // 4 // 16 * 16, n // 2 // 16 * 16)[:3 if n > 256 else 1]]:  # else only the CPU's tables
+                if problem:
+                    break
+                q, problem = as_compute(f"arena={less}", *how)
+                if q.returncode == 4 and (how or c.large):  # the payloads' places alone are more: the runtime takes a larger arena
+                    problem = ""
+                    continue
+                there = struct.unpack(f"<{pixels * 4}f", (d / "pixels.bin").read_bytes()) if not problem else got
+                # Whole parts may be missing, and nothing else may be there.
+                other = [i for i in range(pixels) if there[i * 4:i * 4 + 4] != got[i * 4:i * 4 + 4] and
+                         (less == used or (any(there[i * 4:i * 4 + 4]) and not c.over_another))]
+                if other:
+                    problem = f" as compute with {less} bytes{' '.join(how)}: {len(other)} pixels are others"
+        if not problem and c.runtime is not None:
+            (d / "pixels.bin").write_bytes(picture)
+            for more in [[], ["room=0"]][:2 if c.obj else 1]:
+                p = wsl(" ".join([icd, exe + "_runtime", *(f"'{k}={posix(v)}'" for k, v in files.items()), *c.args, *c.runtime, *more]))
+                said.append((p.stdout.strip().splitlines() or [p.stderr.strip()])[-1])
+                if p.returncode:
+                    problem += f" runtime part {more} ({p.returncode}): {said.pop()}"
+        text += problem
+        return lines + [f"{c.name}: {'WRONG ' + text if text else 'right'} | {'; '.join(said)}"], bad + bool(text), 1
+
+    todo = [(number, c) for number, c in enumerate(cases()) if part in c.name]
+    bad = ran = 0
+    with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+        for lines, failures, drawn in pool.map(lambda t: one(*t), todo):
+            print("\n".join(lines), flush=True)
+            bad += failures
+            ran += drawn
     print(f"mesh and object functions: {ran} drawn, " + (f"{bad} FAILED" if bad else "PASSED"))
     return 1 if bad else 0
 

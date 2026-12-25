@@ -576,6 +576,8 @@ public:
     PFN_vkCmdDrawMeshTasksEXT draw_mesh_tasks() const { return draw_mesh_tasks_; }
     PFN_vkCmdDrawMeshTasksIndirectEXT draw_mesh_tasks_indirect() const { return draw_mesh_tasks_indirect_; }
     const char* mesh_shaders_off_reason() const { return mesh_off_reason_; }
+    // shaderOutputLayer and shaderOutputViewportIndex: a vertex shader may say which layer and viewport a triangle goes to.
+    bool vertex_layer_enabled() const { return has_vertex_layer_; }
     // VK_EXT_rasterization_order_attachment_access (or the ARM one) with rasterizationOrderColorAttachmentAccess:
     // framebuffer fetch reads attachments in primitive order (metal runtime kFetchSet).
     bool raster_order_color_enabled() const { return has_raster_order_color_; }
@@ -782,6 +784,7 @@ private:
     bool has_depth_clamp_ = false;
     bool has_tessellation_ = false;
     bool has_mesh_shaders_ = false;
+    bool has_vertex_layer_ = false;
     const char* mesh_off_reason_ = nullptr;
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props_{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
     PFN_vkCmdDrawMeshTasksEXT draw_mesh_tasks_ = nullptr;

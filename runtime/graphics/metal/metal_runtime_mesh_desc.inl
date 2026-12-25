@@ -1,14 +1,16 @@
 // Part of metal_runtime.cpp: mesh pipelines. MTLMeshRenderPipelineDescriptor, the state made from it, the object and mesh
 // stages' arguments on the render encoder and drawMesh..., through VK_EXT_mesh_shader (Metal's object function is Vulkan's
-// task shader). Included there after the indirect command buffers: it is not a translation unit of its own. Metal 4's
-// encoder uses the same draw (metal_runtime_mtl4.inl); the functions are translated by air_lower_mesh.cpp.
+// task shader), or as compute work without it. Included there after the indirect command buffers: it is not a translation unit
+// of its own. Metal 4's encoder uses the same draw (metal_runtime_mtl4.inl); the functions are translated by air_lower_mesh.cpp.
 //
 //  - Metal names the size of a threadgroup at the draw, Vulkan in the pipeline. So a pipeline state has a list of variants:
 //    by the pass's formats, as every pipeline has, and by the sizes (Shape). The sizes the descriptor promises are built
 //    when the state is made, others at their first draw, by the same background threads as all pipelines.
 //  - The mesh function takes the vertex function's place in the push constants, the object function the compute function's.
-//  - Without the extension (or with MACHLATOR_MESH_SHADERS=0) the state is nil with an error, and one line in the log says
-//    what is missing. With "Shader debugging" on, the AIR of a pipeline that could not be made goes to the shader folder.
+//  - Without the extension (or with MACHLATOR_MESH_SHADERS=0) both functions run as compute shaders in front of the render
+//    pass, and the draw takes what they left in a buffer: metal_runtime_mesh_fallback.inl. With MACHLATOR_MESH_FALLBACK=0
+//    besides, the state is nil with an error. One line in the log says which of the three it is.
+//  - With "Shader debugging" on, the AIR of a pipeline that could not be made goes to the shader folder.
 //
 // First users: the games packed by nxnative (Metal 4; Ocarina of Time draws grass and leaves this way).
 namespace {
@@ -204,11 +206,13 @@ std::shared_ptr<Stage> stage_of(MlrMTLFunction* fn, objc::ObjcObject* linked) {
 struct Build {  // what a GfxBuild has more for a mesh pipeline
     std::shared_ptr<Stage> stage[2];  // object (null: none), mesh
     Shape shape;
+    std::shared_ptr<mesh_fallback::Made> made;  // null: the driver's mesh shaders
 };
 struct Variant {
     RtSignature sig;
     bool clamp = false;
     Shape shape;
+    std::shared_ptr<mesh_fallback::Made> made;  // the build's; to be read once the slot has its pipeline
     PsoPool::Slot slot{};
     Variant* next = nullptr;
 };
@@ -229,6 +233,35 @@ void dump_stages(const std::vector<MlrMTLFunction*>& fns) {
     for (MlrMTLFunction* f : fns) dump_function_locked(f, "mesh pipeline");
 }
 
+// What the device takes of the two stages: mesh shaders' limits, or those of the compute shaders in their place.
+struct StageLimits {
+    uint32_t size[3] = {};
+    uint32_t threads = 0;  // of a threadgroup
+    uint32_t memory = 0;   // of an object threadgroup, bytes
+    uint32_t groups[3] = {};
+    uint64_t groups_all = 0;
+};
+StageLimits limits_of(int stage) {
+    StageLimits l;
+    const auto three = [](uint32_t (&to)[3], const uint32_t (&from)[3]) { std::copy(std::begin(from), std::end(from), to); };
+    if (!g_vk->mesh_shaders_enabled()) {
+        const ComputeLimits& c = compute_limits();
+        three(l.size, c.max_size);
+        l.threads = c.max_invocations;
+        l.memory = mesh_fallback::limits().threadgroup_bytes;
+        three(l.groups, c.max_groups);
+        l.groups_all = kMeshMostGroups;
+        return l;
+    }
+    const VkPhysicalDeviceMeshShaderPropertiesEXT& p = g_vk->mesh_shader_props();
+    three(l.size, stage == kObject ? p.maxTaskWorkGroupSize : p.maxMeshWorkGroupSize);
+    l.threads = stage == kObject ? p.maxTaskWorkGroupInvocations : p.maxMeshWorkGroupInvocations;
+    l.memory = p.maxTaskSharedMemorySize;
+    three(l.groups, stage == kObject ? p.maxTaskWorkGroupCount : p.maxMeshWorkGroupCount);
+    l.groups_all = stage == kObject ? p.maxTaskWorkGroupTotalCount : p.maxMeshWorkGroupTotalCount;
+    return l;
+}
+
 // Does the device take threadgroups of these sizes? "" = yes.
 std::string beyond_size(const char* what, const uint32_t (&s)[3], const uint32_t (&most)[3], uint32_t all) {
     if (s[0] <= most[0] && s[1] <= most[1] && s[2] <= most[2] && uint64_t{s[0]} * s[1] * s[2] <= all) return {};
@@ -237,16 +270,17 @@ std::string beyond_size(const char* what, const uint32_t (&s)[3], const uint32_t
                   most[0], most[1], most[2], all);
     return b;
 }
-std::string object_beyond_limits(const Build& m) {
+// `more`: words of threadgroup memory it needs besides what the draw gave it.
+std::string object_beyond_limits(const Build& m, uint32_t more = 0) {
     if (!m.stage[kObject]) return {};
-    const VkPhysicalDeviceMeshShaderPropertiesEXT& p = g_vk->mesh_shader_props();
-    if (auto t = beyond_size("object", m.shape.object, p.maxTaskWorkGroupSize, p.maxTaskWorkGroupInvocations); !t.empty()) return t;
-    uint64_t words = 0;
+    const StageLimits l = limits_of(kObject);
+    if (auto t = beyond_size("object", m.shape.object, l.size, l.threads); !t.empty()) return t;
+    uint64_t words = more;
     for (uint32_t w : m.shape.memory_words) words += w;
-    if (words * 4 <= p.maxTaskSharedMemorySize) return {};
+    if (words * 4 <= l.memory) return {};
     char b[160];
     std::snprintf(b, sizeof(b), "%llu bytes of object threadgroup memory, the graphics driver has %u",
-                  static_cast<unsigned long long>(words * 4), p.maxTaskSharedMemorySize);
+                  static_cast<unsigned long long>(words * 4), l.memory);
     return b;
 }
 
@@ -278,7 +312,8 @@ VkPipeline compile(const GfxBuild& b) {
         note_failed(b, why);
         return VkPipeline(VK_NULL_HANDLE);
     };
-    if (!g_vk->mesh_shaders_enabled() || b.rp == VK_NULL_HANDLE || b.layout == VK_NULL_HANDLE) return fail("no device for it");
+    const bool as_compute = m.made != nullptr;
+    if (as_compute == g_vk->mesh_shaders_enabled() || b.rp == VK_NULL_HANDLE || b.layout == VK_NULL_HANDLE) return fail("no device for it");
     if (const std::string why = object_beyond_limits(m); !why.empty()) return fail(why);
 
     std::vector<uint32_t> words[2];
@@ -307,16 +342,48 @@ VkPipeline compile(const GfxBuild& b) {
         }
     }
 
+    // Which outputs a vertex keeps on the way through memory, and what the fragment function has to know of them.
+    MeshLayout keep;
+    std::vector<uint32_t> fs_words;
+    if (as_compute) {
+        const bool own = fs && !fs->is_fallback;
+        if (own) {
+            fs_words = fs->spirv;
+            if (fs_words.empty() && !fn_words_for_compile(fs, fs_words)) return fail("the fragment function's code is gone");
+        }
+        const uint32_t reads = !own ? 0u : fs->varyings_scanned ? fs->frag_input_mask : ~0u;
+        uint32_t id_location = 0;
+        while (id_location < 31 && ((reads | link.written) >> id_location & 1u)) ++id_location;
+        const char* why_not = mesh_layout(words[kMesh], reads, own && reads_primitive_id(fs_words), id_location, keep);
+        if (!why_not && (keep.layer || keep.viewport) && !g_vk->vertex_layer_enabled()) {
+            why_not = "a layer or a viewport for each primitive, which the graphics driver does not take from a vertex shader";
+        }
+        if (why_not) return fail(std::string("not as compute work: ") + why_not);
+        keep.by_address = keep.vertex_units() > mesh_fallback::limits().vertex_attributes;
+    }
+
     // A mesh threadgroup larger than the driver's: the same work by fewer threads, several times each (metal_runtime_mesh_passes.hpp).
     uint32_t mesh_size[3] = {m.shape.mesh[0], m.shape.mesh[1], m.shape.mesh[2]};
     MeshPasses passes;
-    const VkPhysicalDeviceMeshShaderPropertiesEXT& limits = g_vk->mesh_shader_props();
-    if (const std::string large = beyond_size("mesh", mesh_size, limits.maxMeshWorkGroupSize, limits.maxMeshWorkGroupInvocations);
-        !large.empty()) {
-        passes = fold_mesh_threads(words[kMesh], mesh_size, std::min(limits.maxMeshWorkGroupInvocations, limits.maxMeshWorkGroupSize[0]));
+    const StageLimits limits = limits_of(kMesh);
+    if (const std::string large = beyond_size("mesh", mesh_size, limits.size, limits.threads); !large.empty()) {
+        passes = fold_mesh_threads(words[kMesh], mesh_size, std::min(limits.threads, limits.size[0]));
         if (!passes.passes) return fail(large + "; not in passes: " + passes.why_not);
         mesh_size[0] = passes.threads;
         mesh_size[1] = mesh_size[2] = 1;
+    }
+    if (as_compute) {
+        MeshAsCompute object;
+        if (m.stage[kObject]) {
+            uint64_t own = 0;
+            for (const uint32_t w : m.shape.memory_words) own += w;
+            object = object_within(words[kObject], own, mesh_fallback::limits().threadgroup_bytes / 4);
+        }
+        const MeshAsCompute mesh = mesh_as_compute(words[kMesh], keep, m.stage[kObject] != nullptr);
+        if (object.why_not) return fail(std::string("the object function not as compute work: ") + object.why_not);
+        if (mesh.why_not) return fail(std::string("the mesh function not as compute work: ") + mesh.why_not);
+        if (const std::string large = object_beyond_limits(m, object.threadgroup_words); !large.empty()) return fail(large);
+        m.made->payload_units = object.payload_units;
     }
 
     std::vector<VkShaderModule> temp;
@@ -359,11 +426,31 @@ VkPipeline compile(const GfxBuild& b) {
             if ((facts[s].threadgroup_params >> i & 1u) && m.shape.memory_words[i]) put(kMeshThreadgroupSpecBase + i, m.shape.memory_words[i]);
         }
         c.info = {n, c.entry, n * 4, c.value};
+        if (as_compute) {
+            m.made->stage[s] = mesh_fallback::pipe_of(words[s], c.info, std::string(s == kObject ? "object" : "mesh") + " function as compute work: " +
+                                                      fn_text(m.stage[s]->fn.fn), m.stage[s]->fn.fn);
+            if (!m.made->stage[s]) {
+                m.made->stage[kObject] = m.made->stage[kMesh] = nullptr;
+                return fail(s == kObject ? "no compute pipeline of the object function" : "no compute pipeline of the mesh function");
+            }
+            continue;
+        }
         add(s == kObject ? VK_SHADER_STAGE_TASK_BIT_EXT : VK_SHADER_STAGE_MESH_BIT_EXT, module_of(words[s]), &c.info);
+    }
+    if (as_compute) {
+        std::vector<uint32_t> vertex = mesh_vertex_function(keep);
+        fill_varying_outputs(vertex, link);
+        add(VK_SHADER_STAGE_VERTEX_BIT, module_of(vertex), nullptr);
+        m.made->corners = keep.corners;
+        m.made->flags = keep.head_flags();
+        m.made->prim_bytes = keep.prim_bytes();
+        m.made->fetches = !keep.pulls();
     }
     if (fs) {
         VkShaderModule mod = VK_NULL_HANDLE;
-        if (facts[kMesh].any_per_primitive() && !fs->is_fallback) {
+        if (as_compute) {
+            if (!fs_words.empty() && flatten_primitive_inputs(fs_words, keep) != 0) mod = module_of(fs_words);
+        } else if (facts[kMesh].any_per_primitive() && !fs->is_fallback) {
             std::vector<uint32_t> w = fs->spirv;
             if ((!w.empty() || fn_words_for_compile(fs, w)) &&
                 mark_per_primitive_inputs(w, moved_mask(facts[kMesh].per_primitive, link), facts[kMesh]) != 0) {
@@ -390,6 +477,28 @@ VkPipeline compile(const GfxBuild& b) {
         // The mesh function says what it puts out: no vertex input, no topology, neither of them as dynamic state.
         gpci.pVertexInputState = nullptr;
         gpci.pInputAssemblyState = nullptr;
+        // As compute work it says so once and for all: vertices of 16-byte units, points, lines or triangles by their indices.
+        std::vector<VkVertexInputAttributeDescription> units;
+        const VkVertexInputBindingDescription fetched{0, keep.vertex_units() * 16, VK_VERTEX_INPUT_RATE_VERTEX};
+        VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        if (as_compute) {
+            for (uint32_t k = 0; !keep.pulls() && k < keep.vertex_units(); ++k) {
+                const bool integer = k >= 1 && k - 1 < keep.vertex.size() && keep.vertex[k - 1].integer;
+                units.push_back({k, 0, integer ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT, k * 16});
+            }
+            if (!units.empty()) {
+                input.vertexBindingDescriptionCount = 1;
+                input.pVertexBindingDescriptions = &fetched;
+                input.vertexAttributeDescriptionCount = static_cast<uint32_t>(units.size());
+                input.pVertexAttributeDescriptions = units.data();
+            }
+            assembly.topology = keep.corners == 1   ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                                : keep.corners == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                    : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            gpci.pVertexInputState = &input;
+            gpci.pInputAssemblyState = &assembly;
+        }
         VkDynamicState states[std::size(fx.dyn_states)];
         VkPipelineDynamicStateCreateInfo dyn = fx.dyn;
         dyn.dynamicStateCount = 0;
@@ -433,14 +542,20 @@ VkPipeline compile(const GfxBuild& b) {
     const uint64_t n = s_made.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16 || (n & (n - 1)) == 0) {
         const MeshOutputs& f = facts[kMesh];
-        char in_passes[64] = "";
+        char in_passes[64] = "", kept[160] = "";
         if (passes.passes) std::snprintf(in_passes, sizeof(in_passes), " in %u passes of %u threads", passes.passes, passes.threads);
+        if (as_compute) {
+            char payload[64] = "";
+            if (m.made->payload_units) std::snprintf(payload, sizeof(payload), ", %u bytes for each object threadgroup's payload", m.made->payload_units * 16);
+            std::snprintf(kept, sizeof(kept), ", as compute work: %u bytes a vertex, %u a primitive%s%s", keep.vertex_units() * 16,
+                          keep.prim_bytes(), keep.pulls() ? ", read by address" : "", payload);
+        }
         MLR_LOGI(kTag, "Mesh pipeline variant #%llu: object %s %ux%ux%u, mesh %s %ux%ux%u%s (at most %u vertices, %u primitives, "
-                 "Locations 0x%x), fragment %s%s, %.1f ms", static_cast<unsigned long long>(n),
+                 "Locations 0x%x), fragment %s%s%s, %.1f ms", static_cast<unsigned long long>(n),
                  m.stage[kObject] ? fn_text(m.stage[kObject]->fn.fn).c_str() : "none", m.shape.object[0], m.shape.object[1],
                  m.shape.object[2], fn_text(m.stage[kMesh]->fn.fn).c_str(), m.shape.mesh[0], m.shape.mesh[1], m.shape.mesh[2],
                  in_passes, f.max_vertices, f.max_primitives, f.mask, fs ? fn_text(fs).c_str() : "none",
-                 m.shape.threads ? ", cut to a grid of threads" : "", static_cast<double>(ns) * 1e-6);
+                 m.shape.threads ? ", cut to a grid of threads" : "", kept, static_cast<double>(ns) * 1e-6);
     }
     return out;
 }
@@ -459,7 +574,8 @@ Variant* add_variant(MlrMTLRenderPipelineState* pso, const RtSignature& sig, boo
         if (pso->sig.color[i] == VK_FORMAT_UNDEFINED) b.blend[i] = VkPipelineColorBlendAttachmentState{};
     }
     b.clamp = clamp;
-    b.mesh = std::make_shared<Build>(Build{{p->stage[kObject], p->stage[kMesh]}, shape});
+    const auto made = g_vk->mesh_shaders_enabled() ? nullptr : std::make_shared<mesh_fallback::Made>();
+    b.mesh = std::make_shared<Build>(Build{{p->stage[kObject], p->stage[kMesh]}, shape, made});
     std::lock_guard lock(g_pso_variant_mtx);
     if (Variant* v = find_variant(p, sig, clamp, shape)) return v;  // another thread was first
     p->stage[kMesh]->last = shape;
@@ -467,6 +583,7 @@ Variant* add_variant(MlrMTLRenderPipelineState* pso, const RtSignature& sig, boo
     v->sig = sig;
     v->clamp = clamp;
     v->shape = shape;
+    v->made = made;
     g_pso_pool.submit(v->slot, std::move(b), nullptr, background, rank);
     v->next = p->variants.load(std::memory_order_relaxed);
     p->variants.store(v, std::memory_order_release);
@@ -486,9 +603,8 @@ void pipeline_gone(MlrMTLRenderPipelineState* pso, std::vector<VkPipeline>& pipe
 }
 
 uint64_t most_threads(int stage) {  // Metal's own limit is 1024
-    if (!g_vk || !g_vk->mesh_shaders_enabled()) return 0;
-    const auto& p = g_vk->mesh_shader_props();
-    return std::min<uint64_t>(stage == kObject ? p.maxTaskWorkGroupInvocations : p.maxMeshWorkGroupInvocations, 1024);
+    if (!g_vk || (!g_vk->mesh_shaders_enabled() && !mesh_fallback::on())) return 0;
+    return std::min<uint64_t>(limits_of(stage).threads, 1024);
 }
 
 // The sizes the state will most likely be drawn with; false = nothing to go by.
@@ -550,13 +666,24 @@ void* new_pipeline_state(MlrMTLDevice* dev, objc::SEL sel, Desc* d, uint64_t opt
         if (error) *error = make_ns_error("MTLLibraryErrorDomain", 3 /* MTLLibraryErrorCompileFailure */, "Mesh pipeline: " + why);
         return nullptr;
     };
-    if (!g_vk || !g_vk->mesh_shaders_enabled()) {
-        const char* why = g_vk && g_vk->mesh_shaders_off_reason() ? g_vk->mesh_shaders_off_reason() : "no graphics device";
+    const bool driver = g_vk && g_vk->mesh_shaders_enabled();
+    if (!driver && !(mesh_fallback::on() && mesh_fallback::steps_ready())) {
+        const std::string why = !g_vk                 ? "no graphics device"
+                                : mesh_fallback::on() ? mesh_fallback::way().why + ", and the compute shaders in their place cannot be made"
+                                                      : mesh_fallback::way().why;
         if (log_first_time("mesh pipelines refused")) {
-            MLR_LOGW(kTag, "Mesh pipelines: refused, what the game draws with them is missing from the picture: %s%s", why,
+            MLR_LOGW(kTag, "Mesh pipelines: refused, what the game draws with them is missing from the picture: %s%s", why.c_str(),
                      g_debug_opts.dump_all_fallback_air ? "" : " (their functions are saved with \"Shader debugging\" on)");
         }
         return refuse(why, g_debug_opts.dump_all_fallback_air && often);
+    }
+    if (log_first_time("mesh pipelines drawn")) {
+        if (driver) {
+            MLR_LOGI(kTag, "Mesh pipelines: drawn by the graphics driver's mesh shaders (VK_EXT_mesh_shader)");
+        } else {
+            MLR_LOGI(kTag, "Mesh pipelines: drawn as compute work in front of the render pass, because of: %s "
+                     "(MACHLATOR_MESH_FALLBACK=0 leaves such draws out)", mesh_fallback::way().why.c_str());
+        }
     }
     if (!d) return refuse("no descriptor", often);
     if (!mesh) return refuse("no mesh function", often);
@@ -572,7 +699,7 @@ void* new_pipeline_state(MlrMTLDevice* dev, objc::SEL sel, Desc* d, uint64_t opt
     }
     const auto& limits = g_vk->mesh_shader_props();
     const MeshOutputs& facts = p->stage[kMesh]->get(false).facts;
-    if (facts.max_vertices > limits.maxMeshOutputVertices || facts.max_primitives > limits.maxMeshOutputPrimitives) {
+    if (driver && (facts.max_vertices > limits.maxMeshOutputVertices || facts.max_primitives > limits.maxMeshOutputPrimitives)) {
         return refuse("up to " + std::to_string(facts.max_vertices) + " vertices and " + std::to_string(facts.max_primitives) +
                           " primitives a threadgroup, the graphics driver has " + std::to_string(limits.maxMeshOutputVertices) +
                           " and " + std::to_string(limits.maxMeshOutputPrimitives), often);
@@ -580,8 +707,12 @@ void* new_pipeline_state(MlrMTLDevice* dev, objc::SEL sel, Desc* d, uint64_t opt
     for (int i = 0; i < 2; ++i) p->max_threads[i] = d->max_threads[i] ? d->max_threads[i] : p->stage[i] ? most_threads(i) : 0;
     p->tag = (object ? trace_fn_tag(object) + "+" : std::string()) + trace_fn_tag(mesh);
 
-    // Barriers and render passes from here on know the two stages (g_mesh_stages).
-    g_mesh_stages.store(VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, std::memory_order_relaxed);
+    // Barriers and render passes from here on know the two stages (g_mesh_stages), or render passes keep places for them.
+    if (driver) {
+        g_mesh_stages.store(VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, std::memory_order_relaxed);
+    } else {
+        mesh_fallback::g_active.store(true, std::memory_order_relaxed);
+    }
     d->mesh_part = true;  // formats, blending, the fragment function: as for every render pipeline, but no build
     auto* pso = static_cast<MlrMTLRenderPipelineState*>(dev_new_render_pso(dev, sel, d, nullptr));
     if (!pso) return refuse("no pipeline state", often);
@@ -708,7 +839,9 @@ struct Grid {
 };
 
 // Null: the draw is left out, because its pipeline is still being built (counted) or could not be made (logged by compile).
-VkPipeline pipeline_for(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, const Shape& shape) {
+// `made`: what else there is to it as compute work.
+VkPipeline pipeline_for(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, const Shape& shape,
+                        std::shared_ptr<mesh_fallback::Made>& made) {
     if (pso->fetch && (!enc->active_sig.fetch || enc->fetch_set == VK_NULL_HANDLE)) return VK_NULL_HANDLE;  // resolve_pso_pipeline
     const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 && pso->rasterization_enabled &&
                        g_depth_clamp_allowed.load(std::memory_order_relaxed);
@@ -721,6 +854,7 @@ VkPipeline pipeline_for(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineSta
     const VkPipeline p = gfx_slot_pipeline(v->slot, enc, why);
     enc->draws_wait = waits;
     if (p == VK_NULL_HANDLE && t_gfx_pending.missing) leave_out_draw(enc, pso);
+    if (p != VK_NULL_HANDLE) made = v->made;
     return p;
 }
 
@@ -770,9 +904,9 @@ void draw(MlrMTLRenderCommandEncoder* enc, const char* what, const Grid& grid, c
         }
     }
     if (!grid.args) {
-        const auto& l = g_vk->mesh_shader_props();
-        const auto& most = has_object ? l.maxTaskWorkGroupCount : l.maxMeshWorkGroupCount;
-        const uint64_t all = has_object ? l.maxTaskWorkGroupTotalCount : l.maxMeshWorkGroupTotalCount;
+        const StageLimits l = limits_of(first);
+        const auto& most = l.groups;
+        const uint64_t all = l.groups_all;
         if (groups[0] > most[0] || groups[1] > most[1] || groups[2] > most[2] || groups[0] * groups[1] > all ||
             groups[0] * groups[1] * groups[2] > all) {
             return drop("more threadgroups than the graphics driver takes: " + std::to_string(groups[0]) + "x" +
@@ -780,7 +914,9 @@ void draw(MlrMTLRenderCommandEncoder* enc, const char* what, const Grid& grid, c
         }
     }
     record_postponed(enc);  // the draws put off so far come first
-    const VkPipeline pipe = pipeline_for(enc, pso, shape);
+    if (mesh_fallback::active()) mesh_fallback::root_of(enc)->mesh_drew.store(true, std::memory_order_relaxed);
+    std::shared_ptr<mesh_fallback::Made> made;
+    const VkPipeline pipe = pipeline_for(enc, pso, shape, made);
     if (pipe == VK_NULL_HANDLE) return;
 
     const bool ready = ensure_bindless_infra();
@@ -805,10 +941,23 @@ void draw(MlrMTLRenderCommandEncoder* enc, const char* what, const Grid& grid, c
     const uint64_t count = grid.args ? 0 : groups[0] * groups[1] * groups[2];
     {
         RecGuard rg(enc->rec);
+        mesh_fallback::Drawn from;
+        if (made) {
+            std::string why = "no memory for descriptors";
+            if (!ready || !mesh_fallback::place_locked(enc, why) ||
+                !mesh_fallback::add_draw(enc, made, pc, groups, grid.args ? grid.args->vk_buf.device_address + grid.args_at : 0, from, why)) {
+                vis_draw_left_out(enc);
+                return drop(why);
+            }
+            static_assert(offsetof(PushConstantsData, vs_args_bda) == kMeshVertexHeadMember * 8);
+            pc.vs_args_bda = from.head;
+        }
         if (ready) bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         apply_raster_state_locked(enc, pipe);
         if (enc->dp_pass) frame_probe::dp_draw_begin(enc, what, count);
-        if (grid.args) {
+        if (made) {
+            mesh_fallback::draw_locked(enc, *made, from);
+        } else if (grid.args) {
             g_vk->draw_mesh_tasks_indirect()(enc->rec->cmd, grid.args->vk_buf.buffer, grid.args_at, 1, 12);
         } else {
             g_vk->draw_mesh_tasks()(enc->rec->cmd, static_cast<uint32_t>(groups[0]), static_cast<uint32_t>(groups[1]),
@@ -876,7 +1025,7 @@ void offer_methods() {
         ask("objectThreadExecutionWidth", +[](MlrMTLRenderPipelineState* s, SEL) -> uint64_t { return s && s->mesh && s->mesh->stage[kObject] ? 32 : 0; });
         ask("meshThreadExecutionWidth", +[](MlrMTLRenderPipelineState* s, SEL) -> uint64_t { return s && s->mesh ? 32 : 0; });
         ask("maxTotalThreadgroupsPerMeshGrid", +[](MlrMTLRenderPipelineState* s, SEL) -> uint64_t {
-            return s && s->mesh ? std::min<uint64_t>(g_vk->mesh_shader_props().maxMeshWorkGroupTotalCount, 1u << 20) : 0;
+            return s && s->mesh ? std::min<uint64_t>(limits_of(kMesh).groups_all, 1u << 20) : 0;
         });
     });
 }
@@ -899,9 +1048,10 @@ void pair_property(objc::ObjcClass* c, const char* getter, const char* setter) {
     objc::register_method(c, setter, reinterpret_cast<objc::IMP>(+[](Desc* d, objc::SEL, V v) { if (d) (d->*Field)[S] = v; }));
 }
 
-void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass*) {
+void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     using objc::IMP;
     using objc::SEL;
+    mesh_fallback::g_cls_keeper = objc::register_class("MlrMeshWork", nsobj, sizeof(mesh_fallback::Keeper));
     static objc::ObjcClass* const s_cls = objc::register_class("MlrMTLMeshRenderPipelineDescriptor", g_cls_pso_desc, sizeof(Desc));
     const auto on = [](const char* sel, auto fn) { objc::register_method(s_cls, sel, reinterpret_cast<IMP>(fn)); };
     on("init", &desc_init);

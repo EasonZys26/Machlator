@@ -1238,6 +1238,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
         auto end_pass = [&]() {
             vis_end_active_locked(enc);  // inside the pass that began it
             pass_join::end_or_leave_open_locked(enc);
+            if (mesh_fallback::active()) mesh_fallback::pass_ended_locked(enc);
             const bool left_more = enc->shadow3d_n != 0 || enc->resolve_n != 0 || enc->cpu_fill_n != 0 || enc->vis_buf;
             shadow3d::store(enc->cmd_buf->cmd, enc->shadow3d, enc->shadow3d_n);
             enc->shadow3d_n = 0;
@@ -1829,9 +1830,9 @@ void log_video_sized_upload(const char* how, const MlrMTLTexture* t, uint64_t w,
 // Ends the current primary VkCommandBuffer on `cb` (must be outside a render pass, caller holds
 // g_vk_cmd_mtx) and starts a fresh one. False: no new one could be had, nothing changed.
 // `alone`: what follows goes into another vkQueueSubmit. Else (a wait for an MTLEvent, mtl_events) only where the wait asks
-// for it, and work of other command buffers may come in between.
+// for it, and work of other command buffers may come in between. `unit`: what the GPU profile calls that.
 // Runs under RecGuard(cb) (shared mode): the fresh buffer comes from cb's own pool.
-bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
+bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone, const char* unit) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     if (!cb || cb->cmd == VK_NULL_HANDLE || !g_vk || g_vk->device() == VK_NULL_HANDLE || cb->pool == VK_NULL_HANDLE) {
         return false;
     }
@@ -1873,7 +1874,7 @@ bool start_next_chunk_locked(MlrMTLCommandBuffer* cb, bool alone) MLR_REQUIRES_S
     vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
                          0, nullptr, 0, nullptr);
     count_barrier(kBarCbStart);
-    if (!alone) breadcrumb(cb, cb->cmd, kEventWaitUnit);  // the time up to here belongs to whatever ran in between
+    if (!alone) breadcrumb(cb, cb->cmd, unit);  // the time up to here belongs to whatever ran in between
     return true;
 }
 // So that cb_commit can submit heavy compute dispatches as separate queue submissions without tripping Adreno's per-IB 2s

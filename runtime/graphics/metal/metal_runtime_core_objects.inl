@@ -486,7 +486,11 @@ struct Build;
 struct Pipeline;
 struct EncoderState;
 }  // namespace meshdesc
-// The object and mesh shader stages for barriers and render passes; 0 until the program makes its first mesh pipeline.
+namespace mesh_fallback {  // metal_runtime_mesh_fallback.inl
+struct State;
+}
+// The object and mesh shader stages for barriers and render passes; 0 until the program makes its first mesh pipeline, and
+// always without VK_EXT_mesh_shader.
 std::atomic<VkPipelineStageFlags> g_mesh_stages{0};
 
 struct FullCompileTicket;  // metal_runtime_pso_gpl.inl
@@ -873,6 +877,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // when it completed (vis_check_on_complete: how many say 0). Owned; filled under the recording lock, read by the
     // completion thread after commit.
     std::vector<std::pair<MlrMTLBuffer*, uint64_t>>* vis_check = nullptr;
+    mesh_fallback::State* mesh_work = nullptr;  // its mesh draws as compute work (metal_runtime_mesh_fallback.inl); null: none
 };
 // A finished command buffer may stay in memory for the rest of the run (metal_runtime_cmd_parts.hpp), 696 bytes of it on
 // arm64: a table that only the recording needs belongs in RecordingParts or in a block of its own, not in the object.
