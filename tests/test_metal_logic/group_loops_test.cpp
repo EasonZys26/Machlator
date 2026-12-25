@@ -2,6 +2,8 @@
 // Kernels are made at random, changed, and then run thread by thread under Mali's rule: all threads of a group have to stand
 // at the same barrier, and none may have returned. What they compute has to be what the kernel means, which is worked out
 // apart from any SPIR-V. With "<folder> <n>" it writes n of them, before and after, for spirv-val.
+// Then runtime/graphics/metal/metal_runtime_group_join.hpp in the same way: groups with more threads than the device takes.
+#include "graphics/metal/metal_runtime_group_join.hpp"
 #include "graphics/metal/metal_runtime_group_loops.hpp"
 
 #include <cstdio>
@@ -42,6 +44,7 @@ struct Sum {  // c + v * var[a] + t * thread + (value >= 0 ? w * values[value] :
 struct Test {  // sum % of < below, and round < only_before
     Sum sum;
     uint32_t of = 2, below = 1, only_before = ~0u;
+    bool all = false;       // the sum is c + 3 * round: the same for all threads
 };
 enum class Do { kSet, kLet, kLetEither, kLetSlot, kWrite, kRead, kChoose, kTurns, kLeave, kBarrier, kAsk };
 enum class Way { kInChoice, kPlain };  // how a thread leaves: from the side of a choice, or by a branch without one
@@ -52,7 +55,7 @@ struct Step {
     Test test;
     std::vector<Step> yes, no;
     uint32_t far = 0;       // kRead: how far the neighbour is
-    bool has_no = false, by_slot = false, goes_round = false;
+    bool has_no = false, by_slot = false, goes_round = false, phi = false;
     Way way = Way::kPlain;
 };
 enum class End { kChoice, kPlain, kAlways };  // the end of a round
@@ -60,12 +63,14 @@ struct Kernel {
     std::vector<Step> before, body, after;
     End end = End::kChoice;
     Test stays;             // the end of a round: come round again
-    uint32_t values = 0, threads = 32;
-    bool size_by_constants = true, same_for_all = false;
+    uint32_t values = 0, threads = 32, rows = 1;
+    bool size_by_constants = true;
+    bool carries = false;   // the loop carries a value in a phi: thread, then 3 * it + thread each round; var 0 gets it added
+    uint32_t number_from = 29;  // the built-in the thread's number is from: LocalInvocationIndex, 27 its id, 28 the global one
 };
 
 struct Thread {
-    uint32_t index = 0, round = 0;
+    uint32_t index = 0, round = 0, carried = 0;
     uint32_t vars[kVars] = {};
     std::vector<uint32_t> values;
 };
@@ -73,7 +78,9 @@ struct Thread {
 uint32_t eval(const Sum& s, const Thread& t) {
     return s.c + s.v * t.vars[s.a] + s.t * t.index + (s.value >= 0 ? s.w * t.values[static_cast<size_t>(s.value)] : 0);
 }
-bool eval(const Test& c, const Thread& t) { return eval(c.sum, t) % c.of < c.below && t.round < c.only_before; }
+bool eval(const Test& c, const Thread& t) {
+    return (c.all ? c.sum.c + 3 * t.round : eval(c.sum, t)) % c.of < c.below && t.round < c.only_before;
+}
 
 enum class Left { kNo, kRound, kLoop };
 Left mean(const Step& s, Thread& t, std::vector<uint32_t>& slots, uint32_t threads) {
@@ -105,7 +112,7 @@ std::vector<uint32_t> mean(const Kernel& k) {
     std::vector<uint32_t> slots(kSlots, 0), out;
     std::vector<Thread> threads(k.threads);
     for (uint32_t i = 0; i < k.threads; ++i) {
-        threads[i].index = i;
+        threads[i].index = threads[i].carried = i;
         threads[i].values.assign(k.values, 0);
     }
     const auto line = [&](const std::vector<Step>& steps, std::vector<Left>& left) {
@@ -135,9 +142,11 @@ std::vector<uint32_t> mean(const Kernel& k) {
             if (left[t.index] == Left::kNo && k.end != End::kAlways && !eval(k.stays, t)) left[t.index] = Left::kLoop;
             if (left[t.index] == Left::kLoop) continue;
             ++t.round;
+            t.carried = 3 * t.carried + t.index;
             any = true;
         }
     }
+    for (Thread& t : threads) t.vars[0] += k.carries ? t.carried : 0;
     line(k.after, none);
     for (const Thread& t : threads) out.insert(out.end(), t.vars, t.vars + kVars);
     return out;
@@ -149,7 +158,7 @@ struct Writer {
     std::vector<uint32_t> decls, code, vars;
     uint32_t bound = 1;
     uint32_t v = 0, fn_type = 0, u = 0, b = 0, v3 = 0, v4 = 0, p_in3 = 0, p_in = 0, p_fn = 0, p_wg = 0, p_wga = 0, p_sb = 0, p_out = 0;
-    uint32_t group_id = 0, number = 0, count = 0, lane = 0, slots = 0, buffer = 0, main = 0, sizes[3] = {}, size = 0;
+    uint32_t group_id = 0, number = 0, count = 0, lane = 0, slots = 0, buffer = 0, main = 0, sizes[3] = {}, size = 0, place = 0, global = 0;
     uint32_t var[kVars] = {}, round = 0, turn = 0;
     std::map<uint32_t, uint32_t> numbers;
     std::vector<uint32_t> values, own_slots;  // ids of values; of pointers to the thread's slot
@@ -188,7 +197,8 @@ struct Writer {
         return r;
     }
     uint32_t test(const Test& t) {
-        const uint32_t r = val(176, b, {val(137, u, {sum(t.sum), num(t.of)}), num(t.below)});
+        const uint32_t of = t.all ? val(128, u, {val(132, u, {val(61, u, {round}), num(3)}), num(t.sum.c)}) : sum(t.sum);
+        const uint32_t r = val(176, b, {val(137, u, {of, num(t.of)}), num(t.below)});
         if (t.only_before == ~0u) return r;
         return val(167, b, {r, val(176, b, {val(61, u, {round}), num(t.only_before)})});
     }
@@ -248,19 +258,23 @@ struct Writer {
         case Do::kTurns: {
             const uint32_t head = id(), body = id(), work = id(), again = id(), end = id();
             const uint32_t n = val(199, u, {index, num(3)});
-            op(62, {turn, num(0)});
+            const uint32_t before = block, up = id();
+            uint32_t j = 0;
+            if (!s.phi) op(62, {turn, num(0)});
             op(249, {head});
             label(head);
+            if (s.phi) j = val(245, u, {num(0), before, up, again});
             op(246, {end, again, 0});
             op(249, {body});
             label(body);
-            const uint32_t j = val(61, u, {turn});
+            if (!s.phi) j = val(61, u, {turn});
             op(250, {val(176, b, {j, n}), work, end});
             label(work);
             op(62, {var[s.dst], sum(s.sum)});
-            op(62, {turn, val(128, u, {j, num(1)})});
+            if (!s.phi) op(62, {turn, val(128, u, {j, num(1)})});
             op(249, {again});
             label(again);
+            if (s.phi) op(128, {u, up, j, num(1)});
             op(249, {head});
             label(end);
             break;
@@ -304,6 +318,7 @@ struct Writer {
         p_sb = id(), p_out = id(), group_id = id(), number = id(), count = id(), lane = id(), slots = id(), buffer = id(), main = id();
         for (uint32_t& s : sizes) s = id();
         size = id();
+        place = id(), global = id();
         const uint32_t many = id();
         put(decls, 19, {v});
         put(decls, 33, {fn_type, v});
@@ -322,13 +337,15 @@ struct Writer {
         put(decls, 30, {st, run});
         put(decls, 32, {p_sb, 12, st});
         put(decls, 32, {p_out, 12, u});
-        const uint32_t dims[3] = {k.threads, 1, 1};
+        const uint32_t dims[3] = {k.threads / k.rows, k.rows, 1};
         for (int i = 0; i < 3; ++i) put(decls, k.size_by_constants ? 50 : 43, {u, sizes[i], dims[i]});
         if (k.size_by_constants) put(decls, 51, {v3, size, sizes[0], sizes[1], sizes[2]});
         put(decls, 59, {p_in3, group_id, 1});
         put(decls, 59, {p_in, number, 1});
         put(decls, 59, {p_in3, count, 1});
         put(decls, 59, {p_in, lane, 1});
+        put(decls, 59, {p_in3, place, 1});
+        put(decls, 59, {p_in3, global, 1});
         put(decls, 59, {p_wga, slots, 4});
         put(decls, 59, {p_sb, buffer, 12});
         values.assign(k.values, 0);
@@ -346,7 +363,13 @@ struct Writer {
         // A group outside of the dispatch goes at once, as in every translated kernel.
         const uint32_t out_of = id(), in = id();
         const uint32_t g = val(81, u, {val(61, v3, {group_id}), 0}), n = val(81, u, {val(61, v3, {count}), 0});
-        index = val(61, u, {number});
+        if (k.number_from == 29) {
+            index = val(61, u, {number});
+        } else {  // its place in the row, and in the column
+            const uint32_t at = val(61, v3, {k.number_from == 27 ? place : global});
+            const uint32_t x = val(137, u, {val(81, u, {at, 0}), num(dims[0])}), y = val(137, u, {val(81, u, {at, 1}), num(k.rows)});
+            index = val(128, u, {val(132, u, {y, num(dims[0])}), x});
+        }
         const uint32_t outside = val(174, b, {g, n});
         op(247, {in, 0});
         op(250, {outside, out_of, in});
@@ -356,10 +379,12 @@ struct Writer {
         for (uint32_t x : var) op(62, {x, num(0)});
         op(62, {round, num(0)});
         steps(k.before);
-        const uint32_t head = id(), body = id();
+        const uint32_t head = id(), body = id(), carried_on = id(), before_loop = block;
+        uint32_t carried = 0;
         loop_merge = id(), loop_again = id();
         op(249, {head});
         label(head);
+        if (k.carries) carried = val(245, u, {index, before_loop, carried_on, loop_again});
         op(246, {loop_merge, loop_again, 0});
         op(249, {body});
         label(body);
@@ -382,9 +407,11 @@ struct Writer {
             else op(249, {loop_again});
         }
         label(loop_again);
+        if (k.carries) op(128, {u, carried_on, val(132, u, {carried, num(3)}), index});
         op(249, {head});
         label(loop_merge);
         slot = 0;
+        if (k.carries) op(62, {var[0], val(128, u, {val(61, u, {var[0]}), carried})});
         steps(k.after);
         for (uint32_t i = 0; i < kVars; ++i) {
             const uint32_t at = val(128, u, {val(132, u, {index, num(kVars)}), num(i)});
@@ -397,8 +424,8 @@ struct Writer {
         put(w, 17, {61});
         put(w, 17, {64});
         put(w, 14, {0, 1});
-        put(w, 15, {5, main, 0x6e69616du, 0, group_id, number, count, lane, slots, buffer});
-        put(w, 16, {main, 17, k.threads, 1, 1});
+        put(w, 15, {5, main, 0x6e69616du, 0, group_id, number, count, lane, place, global, slots, buffer});
+        put(w, 16, {main, 17, dims[0], dims[1], 1});
         if (k.size_by_constants) {
             for (uint32_t i = 0; i < 3; ++i) put(w, 71, {sizes[i], 1, i});
             put(w, 71, {size, 11, 25});
@@ -407,6 +434,9 @@ struct Writer {
         put(w, 71, {number, 11, 29});
         put(w, 71, {count, 11, 24});
         put(w, 71, {lane, 11, 41});
+        put(w, 71, {place, 11, 27});
+        put(w, 71, {global, 11, 28});
+        put(w, 71, {index, 0});  // something said of a value
         put(w, 71, {run, 6, 4});
         put(w, 71, {st, 2});
         put(w, 72, {st, 0, 35, 0});
@@ -430,7 +460,8 @@ struct Run {
     std::vector<uint32_t> out;
     uint32_t barriers = 0;
 };
-Run run(const std::vector<uint32_t>& w, uint32_t threads, Rng& rnd) {
+// `threads` run, in rows of the length the module says; `of_kernel`: the threads the kernel counts, when they are more.
+Run run(const std::vector<uint32_t>& w, uint32_t threads, Rng& rnd, uint32_t of_kernel = 0) {
     using V = std::vector<uint32_t>;  // a value; a pointer: the variable and the place in it
     struct Pointer {
         uint32_t what = 0, at = 0;
@@ -444,7 +475,8 @@ Run run(const std::vector<uint32_t>& w, uint32_t threads, Rng& rnd) {
         bool done = false;
     };
     Run r;
-    r.out.assign(threads * kVars, 0xdeadu);
+    r.out.assign((of_kernel ? of_kernel : threads) * kVars, 0xdeadu);
+    uint32_t row = threads;
     std::unordered_map<uint32_t, V> constants, shared;
     std::unordered_map<uint32_t, uint32_t> what_is, place;  // built-ins; storage classes of variables
     std::unordered_map<uint32_t, size_t> labels;
@@ -456,6 +488,7 @@ Run run(const std::vector<uint32_t>& w, uint32_t threads, Rng& rnd) {
             return r;
         }
         if (op == 71 && w[i + 2] == 11) what_is[w[i + 1]] = w[i + 3];
+        if (op == 16) row = w[i + 3];
         if (op == 43 || op == 50) constants[w[i + 2]] = {w[i + 3]};
         if (op == 41) constants[w[i + 2]] = {1};
         if (op == 42) constants[w[i + 2]] = {0};
@@ -525,8 +558,10 @@ Run run(const std::vector<uint32_t>& w, uint32_t threads, Rng& rnd) {
             case 61: {
                 const auto b = what_is.find(w[i + 3]);
                 if (b == what_is.end()) set(*cell(w[i + 3]));
-                else if (b->second == 26) t.v[w[i + 2]] = {0, 0, 0};
-                else if (b->second == 24) t.v[w[i + 2]] = {1, 1, 1};
+                else if (b->second == 26) t.v[w[i + 2]] = {2, 1, 0};
+                else if (b->second == 24) t.v[w[i + 2]] = {3, 2, 1};
+                else if (b->second == 27) t.v[w[i + 2]] = {who % row, who / row, 0};
+                else if (b->second == 28) t.v[w[i + 2]] = {2 * row + who % row, threads / row + who / row, 0};
                 else if (b->second == 29) set(who);
                 else r.wrong = "a number of a subgroup";
                 break;
@@ -540,6 +575,12 @@ Run run(const std::vector<uint32_t>& w, uint32_t threads, Rng& rnd) {
                 break;
             }
             case 81: set(val(w[i + 3]).at(w[i + 4])); break;
+            case 82: {  // a value put into a vector
+                V x = val(w[i + 4]);
+                x.at(w[i + 5]) = a(3);
+                t.v[w[i + 2]] = x;
+                break;
+            }
             case 83: { const V x = val(w[i + 3]); t.v[w[i + 2]] = x; break; }
             case 128: set(a(3) + a(4)); break;
             case 130: set(a(3) - a(4)); break;
@@ -874,6 +915,109 @@ void the_stream() {
     check(h.held == 1 && h.ballots == 0 && count_op(w, 339) == 1, "without a number of lanes the question stays");
 }
 
+// Groups of `parts` times the threads the device takes. All threads leave the loop together.
+Kernel random_large(Rng& rnd, uint32_t parts) {
+    Kernel k = random_kernel(rnd, false);
+    if (k.end == End::kAlways) {
+        k.body.erase(k.body.begin());
+        k.end = End::kChoice;
+    }
+    constexpr uint32_t sizes[] = {8, 16, 32, 20};
+    k.threads = parts * sizes[rnd(4)];
+    k.rows = rnd(3) ? 1 : 4;
+    k.number_from = 27 + rnd(3);
+    k.carries = rnd(2);
+    const auto same_for_all = [&rnd](Test& t) {
+        t.all = true;
+        t.sum = {rnd(100), 0, 0, 0, 0, -1};
+    };
+    same_for_all(k.stays);
+    for (Step& s : k.body) {
+        if (s.what == Do::kLeave) same_for_all(s.test);
+        if (s.what == Do::kTurns) s.phi = rnd(2);
+        // A choice they all take, with a barrier on one side.
+        if (s.what == Do::kChoose && rnd(3) == 0) {
+            same_for_all(s.test);
+            Step barrier;
+            barrier.what = Do::kBarrier;
+            s.yes.insert(s.yes.begin() + 1, barrier);
+        }
+    }
+    Step barrier;  // a thread that has come round waits before it writes: others may still read
+    barrier.what = Do::kBarrier;
+    k.body.insert(k.body.begin(), barrier);
+    return k;
+}
+
+void joined(uint32_t rounds, const char* folder) {
+    uint32_t regions = 0, barriers = 0, rows = 0;
+    for (uint32_t n = 0; n < rounds && g_failed < 20; ++n) {
+        Rng rnd{n * 6971u + 5u};
+        const uint32_t parts = 2 + n % 3;
+        const Kernel k = random_large(rnd, parts);
+        const std::vector<uint32_t> before = Writer{}.kernel(k);
+        std::vector<uint32_t> w = before;
+        const Joined j = join_threads(w, k.threads / k.rows, k.rows, 1, k.threads / k.rows % parts ? 1 : parts);
+        if (k.threads / k.rows % parts) {
+            check(j.why_not && w == before, "a row that cannot be divided", n);
+            continue;
+        }
+        if (!check(!j.why_not, j.why_not ? j.why_not : "", n)) continue;
+        if (folder) {
+            std::ofstream(std::string(folder) + "/" + std::to_string(n) + "_joined.spv", std::ios::binary)
+                .write(reinterpret_cast<const char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));
+        }
+        check(valid_words(w) && count_op(w, 224) == count_op(before, 224), "whole, and with the same barriers", n);
+        check(count_op(w, 71) == count_op(before, 71) - (k.size_by_constants ? 1 : 0) + parts - 1, "what was said of a value is said of all", n);
+        regions += j.regions, barriers += j.barriers, rows += k.rows > 1;
+        const std::vector<uint32_t> meant = mean(k);
+        const Run was = run(before, k.threads, rnd);
+        check(was.wrong.empty() && was.out == meant, was.wrong.c_str(), n);
+        for (int again = 0; again < 2; ++again) {
+            const Run now = run(w, k.threads / parts, rnd, k.threads);
+            if (!check(now.wrong.empty(), now.wrong.c_str(), n)) break;
+            if (!check(now.out == meant && now.barriers == was.barriers, "each of the threads joined has what the kernel means", n)) break;
+        }
+    }
+    std::printf("%u large groups: %u regions, %u barriers, %u of several rows\n", rounds, regions, barriers, rows);
+    check(regions > rounds && barriers > rounds && rows > rounds / 8, "they have what there is to do");
+}
+
+void not_joined() {
+    const auto stays = [](const Kernel& k, const char* what, const char* why) {
+        const std::vector<uint32_t> before = Writer{}.kernel(k);
+        std::vector<uint32_t> w = before;
+        const Joined j = join_threads(w, k.threads, 1, 1, 2);
+        if (!j.why_not || std::strcmp(j.why_not, why)) std::printf("  %s\n", j.why_not ? j.why_not : "-");
+        check(j.why_not && !std::strcmp(j.why_not, why) && w == before, what);
+    };
+    Kernel late = stream(64, 100);
+    stays(late, "a question to a SIMD-group", "it uses SIMD-group operations");
+    late.body.erase(late.body.begin());
+    late.values = 0;
+    for (Step& s : late.body) s.sum.value = -1;
+    stays(late, "threads that leave one after another", "its threads may come to different barriers");
+    Rng rnd{77};
+    Kernel some = random_large(rnd, 2);
+    some.rows = 1;
+    Step choice, barrier;
+    barrier.what = Do::kBarrier;
+    choice.what = Do::kChoose;
+    choice.test.sum.t = 1;
+    choice.yes = {barrier};
+    some.after.push_back(choice);
+    stays(some, "a barrier only some come to", "its threads may come to different barriers");
+    some.after.pop_back();
+    const std::vector<uint32_t> whole = Writer{}.kernel(some);
+    std::vector<uint32_t> w = whole;
+    check(join_threads(w, some.threads, 1, 1, 5).why_not && join_threads(w, some.threads + 1, 1, 1, 2).why_not && w == whole, "nonsense in, nothing done");
+    for (size_t n = 0; n < whole.size(); n += 1 + n / 40) {
+        std::vector<uint32_t> cut(whole.begin(), whole.begin() + static_cast<ptrdiff_t>(n));
+        const std::vector<uint32_t> was = cut;
+        check(join_threads(cut, some.threads, 1, 1, 2).why_not && cut == was, "a cut module is not joined", static_cast<uint32_t>(n));
+    }
+}
+
 // What is left as it is.
 void left_alone() {
     const auto same = [](const Kernel& k, const char* what, const char* why) {
@@ -936,13 +1080,27 @@ void left_alone() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 7 && !std::strcmp(argv[1], "join")) {  // join <in.spv> <out.spv> <x> <y> <parts>: a game's kernel, by hand
+        std::ifstream in(argv[2], std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<uint32_t> w(bytes.size() / 4);
+        std::memcpy(w.data(), bytes.data(), w.size() * 4);
+        const auto n = [&](int i) { return static_cast<uint32_t>(std::atoi(argv[i])); };
+        const Joined j = join_threads(w, n(4), n(5), 1, n(6));
+        std::printf("%s, %u barriers, %u regions, %zu words\n", j.why_not ? j.why_not : "joined", j.barriers, j.regions, w.size());
+        if (!j.why_not) std::ofstream(argv[3], std::ios::binary).write(reinterpret_cast<const char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));
+        return j.why_not ? 1 : 0;
+    }
     if (argc == 3) {
+        joined(static_cast<uint32_t>(std::atoi(argv[2])), argv[1]);
         random_kernels(static_cast<uint32_t>(std::atoi(argv[2])), argv[1]);
         return g_failed ? 1 : 0;
     }
     the_stream();
     left_alone();
     random_kernels(800, nullptr);
+    joined(900, nullptr);
+    not_joined();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

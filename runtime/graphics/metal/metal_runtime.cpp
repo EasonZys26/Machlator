@@ -22,6 +22,7 @@
 #include "metal_runtime_gpu_pauses.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_flash_rule.hpp"
+#include "metal_runtime_group_join.hpp"
 #include "metal_runtime_group_loops.hpp"
 #include "metal_runtime_group_rules.hpp"
 #include "metal_runtime_group_size.hpp"

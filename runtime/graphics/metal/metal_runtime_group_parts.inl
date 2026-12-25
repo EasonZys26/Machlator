@@ -4,13 +4,14 @@
 //
 //   * Mali only: a kernel of which some threads could miss a barrier is compiled from a changed copy of its SPIR-V. The
 //     translated kernel on the disk stays as it is, so nothing changes for another GPU.
-//   * Any GPU: a group with more threads than the device allows is dispatched in parts, one pipeline each.
+//   * Any GPU: a group with more threads than the device allows is dispatched in parts, one pipeline each. When its threads
+//     wait for each other, there is one pipeline, in which each thread does the work of several (metal_runtime_group_join.hpp).
 //   * Mali only: when the GPU is lost, the kernels with barriers of the command buffer it was in are named and written to
 //     the dump folder: one of them is the cause of a fault 0x55, and no such chip is at hand to try it on.
 
 struct GroupParts {
     uint32_t x = 0, y = 0, z = 0;
-    std::vector<VkPipeline> pipes;     // empty: it cannot be done
+    std::vector<VkPipeline> pipes;     // empty: it cannot be done; one: its threads are joined
     const GroupParts* next = nullptr;  // another size of the same state
 };
 
@@ -100,11 +101,14 @@ VkPipeline first(MlrMTLComputePipelineState* pso, uint32_t x, uint32_t y, uint32
     const char* why_not = parts < 2 ? "its size cannot be divided" : pso->has_stage_in || fn->rt_linked || fn->threadgroup_args ? "a kernel of this sort is not split"
                           : !words_of(fn, words) ? "its SPIR-V cannot be read" : nullptr;
     const int64_t t0 = steady_now_ns();
-    for (uint32_t part = 0; part < parts && !why_not; ++part) {
+    bool joined = false;
+    for (uint32_t part = 0; part < parts && !why_not && !joined; ++part) {
         std::vector<uint32_t> own = words;
         if (const auto s = group_rules::split_group(own, x, y, z, parts, part); s != group_rules::Split::kDone) {
-            why_not = group_rules::split_text(s);
-            break;
+            joined = s == group_rules::Split::kWaits || s == group_rules::Split::kSharesMemory;
+            why_not = joined ? group_rules::join_threads(own, x, y, z, parts).why_not : group_rules::split_text(s);
+            if (why_not) break;
+            if (on_mali()) group_rules::even_barriers(own);  // as in apply_rule(): a whole group that returns at once
         }
         const uint32_t spec_data[3] = {x, y, z};
         const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
@@ -121,7 +125,7 @@ VkPipeline first(MlrMTLComputePipelineState* pso, uint32_t x, uint32_t y, uint32
         VkPipeline pipe = VK_NULL_HANDLE;
         if (cpci.stage.module == VK_NULL_HANDLE ||
             vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe) != VK_SUCCESS) {
-            why_not = "the driver does not build its parts";
+            why_not = "the driver does not build it";
         } else {
             made->pipes.push_back(pipe);
         }
@@ -130,10 +134,14 @@ VkPipeline first(MlrMTLComputePipelineState* pso, uint32_t x, uint32_t y, uint32
     if (why_not) {
         for (VkPipeline p : made->pipes) vkDestroyPipeline(g_vk->device(), p, nullptr);  // never recorded
         made->pipes.clear();
-        MLR_LOGE(kTag, "A thread group of %ux%ux%u is more than the device allows (%ux%ux%u, %u threads) and %s (%s) cannot go in "
-                 "parts: %s. Its dispatches are left out", x, y, z, max_size[0], max_size[1], max_size[2], max_threads,
+        MLR_LOGE(kTag, "A thread group of %ux%ux%u is more than the device allows (%ux%ux%u, %u threads) and %s (%s) cannot be made "
+                 "to fit: %s. Its dispatches are left out", x, y, z, max_size[0], max_size[1], max_size[2], max_threads,
                  fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(), why_not);
         dump_shader_by_tag(trace_fn_tag(fn), "its thread group is too large for this GPU");
+    } else if (joined) {
+        MLR_LOGI(kTag, "A thread group of %ux%ux%u is more than the device allows (%u threads): in %s (%s) each of %ux%ux%u threads "
+                 "does the work of %u (built in %.0f ms)", x, y, z, max_threads, fn_name_or(fn, "cs"), trace_fn_tag(fn).c_str(),
+                 x / parts, y, z, parts, static_cast<double>(steady_now_ns() - t0) * 1e-6);
     } else {
         MLR_LOGI(kTag, "A thread group of %ux%ux%u is more than the device allows (%u threads): %s goes in %u parts of %ux%ux%u "
                  "(built in %.0f ms)", x, y, z, max_threads, fn_name_or(fn, "cs"), parts, x / parts, y, z,
