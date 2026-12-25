@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs exec/source_exec.metal, compiled from source by the MSL compiler, and compares what it writes with the values
 computed here: addresses in argument buffers, byte pointers, 64-bit and small integers, struct templates, parameter packs,
-operands that must not be evaluated, the choice among overloads and templates, bytes of threadgroup words. Then exec/multisample.metal
+operands that must not be evaluated, the choice among overloads and templates, bytes of threadgroup words, packed vectors
+in structs. Then exec/multisample.metal
 (multisample_exec.py): a target with four samples a pixel.
 
 The module comes from msl_bench (run_msl_bench.py builds it). It is executed on Mesa's software driver inside WSL (gcc,
@@ -78,7 +79,10 @@ def main() -> int:
             w[0], w[1] & 0xFFFF | 0xBCDE << 16, w[2] & 0xFFFF00FF | 0x5A << 8, w[3] & 0xFFFFFF00 | 0xFF, 0x5A * 65536 + 0xBCDE,
             w[0] * w[1], w[0] * w[1] >> 32, (w[2] - (1 << 32)) * w[0] >> 32, 8, 5082, 3,
             1, 2, 21, 3, 7, 4, 11, b[101] + 1000, sum(1 << k for k in range(3) if b[k] >= b[1]) + 16, 2,
-            2221, 12241, 0xFD, 0x12340100, 0x00010001, 0x77, 0x77 + 256 + 1024 + 2048, 23, w[1]]
+            2221, 12241, 0xFD, 0x12340100, 0x00010001, 0x77, 0x77 + 256 + 1024 + 2048, 23, w[1],
+            # a = 1; b = (2, 4, 4), then b.zx = (2, 4); c = b.yz / 2; d, e in halves and bytes
+            bits(1.0), bits(4.0), bits(4.0), bits(2.0), bits(2.0), bits(1.0), 0x40003C00, 0x02014000, 0x00000409,
+            24 + 400 + 120000, 20 + 2, 9 * 16 + 2]
     exe = f"/tmp/machlator_spv_exec_source_{zlib.crc32(str(ROOT).encode()):08x}"  # one per tree: they run side by side
     r = wsl(f"cc -O1 -DRESULT_WORDS=96 -o {exe} '{posix(ROOT)}/tests/test_shaders/spv_exec.c' -lvulkan")
     if r.returncode:

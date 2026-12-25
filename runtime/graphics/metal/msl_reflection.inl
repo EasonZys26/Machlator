@@ -11,7 +11,7 @@ std::vector<AirParamMeta::StructMember> Compiler::reflected_members(int st) {
     const std::vector<StructInfo::Member> members = structs_[static_cast<size_t>(ty(st).sid)].members;
     const uint32_t sa = air_t(st);
     for (size_t i = 0; i < members.size(); ++i) {
-        const bool arr = ty(members[i].type).k == MType::Array && !is_mat(members[i].type);
+        const bool arr = ty(members[i].type).k == MType::Array && !is_mat(members[i].type) && !is_packed(members[i].type);
         const int et = arr ? ty(members[i].type).elem : members[i].type;
         const MType e = ty(et);
         AirParamMeta::StructMember sm;

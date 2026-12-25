@@ -27,9 +27,9 @@
 #include <sys/system_properties.h>
 #include <android/choreographer.h>
 #include <android/looper.h>
+#endif
 #include <linux/membarrier.h>
 #include <sys/syscall.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1138,7 +1138,9 @@ int compat_task_threads(uint32_t, void** list, uint32_t* count) {
     std::memcpy(mem, tids.data(), bytes);
     *list = mem;
     *count = static_cast<uint32_t>(tids.size());
-    MLR_LOGI(kTag, "task_threads -> %u thread(s) (%zu bytes)", *count, bytes);
+    // Once: Assassin's Creed Shadows watches its threads this way every second.
+    static std::atomic<bool> s_told{false};
+    if (!s_told.exchange(true)) MLR_LOGI(kTag, "task_threads -> %u thread(s), logged once", *count);
     return kKernSuccess;
 }
 
@@ -1149,21 +1151,22 @@ int compat_task_threads(uint32_t, void** list, uint32_t* count) {
 // the other entries only need to report success (the caller ignores their register values).
 int compat_thread_get_register_pointer_values(uint32_t thread, uintptr_t* sp, size_t* count, uintptr_t* values) {
     if (!sp || !count || !values) return kKernInvalidArgument;
+    const size_t room = *count;
     *sp = 0;
     *count = 0;
     if (thread == static_cast<uint32_t>(::syscall(SYS_gettid))) {
-#ifdef __ANDROID__
-        static std::once_flag s_register;
-        std::call_once(s_register, [] {
-            ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);
-        });
-        if (::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0) {
+        static const bool s_expedited = ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
+        if ((!s_expedited || ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0) &&
+            ::syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0, 0) != 0) {
+            static std::atomic<bool> s_told{false};
+            if (!s_told.exchange(true)) MLR_LOGW(kTag, "membarrier is refused here: a .NET game's garbage collector may misbehave");
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
-#endif
         *sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-        values[0] = *sp;
-        *count = 1;
+        if (room != 0) {
+            values[0] = *sp;
+            *count = 1;
+        }
     }
     return kKernSuccess;
 }
@@ -1683,7 +1686,8 @@ void call_block(void* blk, A... args) {
 struct RlObserver : objc::ObjcObject {
     uint64_t activities = 0;
     bool repeats = true;
-    bool valid = true;
+    std::atomic<bool> valid{true};
+    std::atomic<bool> firing{false};  // its block runs: not entered again when the block turns the loop, as CoreFoundation does
     long order = 0;
     void* block = nullptr;
     ~RlObserver() {
@@ -1703,6 +1707,7 @@ void perform_activity(RunLoopObj* rl, uint64_t activity, const std::string& mode
     std::vector<Entry> todo;
     {
         std::lock_guard lock(rl->mtx);
+        if (rl->observers.empty()) return;
         for (auto& [o, m] : rl->observers) {
             if (!o->valid || !(o->activities & activity) || !mode_matches(m, mode)) continue;
             objc::retain_object(o);
@@ -1712,7 +1717,11 @@ void perform_activity(RunLoopObj* rl, uint64_t activity, const std::string& mode
     std::stable_sort(todo.begin(), todo.end(), [](const Entry& a, const Entry& b) { return a.order < b.order; });
     for (Entry& e : todo) {
         RlObserver* o = e.o;
-        if (o->valid) {
+        if (o->valid && !o->firing.exchange(true)) {
+            struct Done {
+                std::atomic<bool>& firing;
+                ~Done() { firing = false; }
+            } done{o->firing};
             if (!o->repeats) o->valid = false;
             call_block(o->block, static_cast<void*>(o), static_cast<unsigned long>(activity));
         }
@@ -1728,6 +1737,13 @@ void* compat_cf_runloop_observer_create_with_handler(void*, uint64_t activities,
     o->valid = true;
     o->order = order;
     o->block = darwin_Block_copy(block);
+    if (activities & ~(kActivityBeforeWaiting | kActivityAfterWaiting)) {
+        static std::atomic<bool> s_told{false};
+        if (!s_told.exchange(true)) {
+            MLR_LOGW(kTag, "CFRunLoopObserver for activities 0x%llx: only \"before waiting\" and \"after waiting\" are told here",
+                     static_cast<unsigned long long>(activities));
+        }
+    }
     return o;
 }
 void compat_cf_runloop_add_observer(void* rl_raw, void* obs_raw, void* mode_obj) {
@@ -1783,6 +1799,7 @@ void main_loop_extra_tick() {
         std::lock_guard lock(g_main_rl->mtx);
         if (!g_main_rl->mode_stack.empty()) mode = g_main_rl->mode_stack.back();
     }
+    perform_activity(g_main_rl, kActivityAfterWaiting, mode);
     const int n = perform_signaled(g_main_rl, mode, false);
     if (n > 0) g_main_handled.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
     // Like CoreFoundation, tell observers the loop is about to sleep: Godot advances the game from this callback.

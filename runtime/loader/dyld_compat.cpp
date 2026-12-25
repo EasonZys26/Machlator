@@ -34,8 +34,10 @@ bool is_crash_reporter(const std::string& name) {
     });
     if (is_framework) return true;
     // A library: lib<Name>.dylib or lib<Name>.<variant>.dylib, in any letter case (libSentry, libsentry.macos.release).
+    // Not Backtrace: libbacktrace is a common helper that only reads the stack.
     if (base.size() <= 6 || base.compare(base.size() - 6, 6, ".dylib") != 0) return false;
     return std::any_of(std::begin(kNames), std::end(kNames), [&](const char* n) {
+        if (std::strcmp(n, "Backtrace") == 0) return false;
         const std::string prefix = std::string("lib") + n;
         if (strncasecmp(base.c_str(), prefix.c_str(), prefix.size()) != 0) return false;
         const char next = base.size() > prefix.size() ? base[prefix.size()] : '\0';

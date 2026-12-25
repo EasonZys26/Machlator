@@ -367,8 +367,8 @@ void set_dlsym_hook(const std::string& image_basename, DlsymHookFn fn);
 void set_dlsym_fallback(DlsymOverrideFn fn);
 
 // CoreCLR (Godot Mono games) opens macOS's /usr/lib/libicucore.dylib for globalization. Android's system ICU is split
-// across libicuuc.so and libicui18n.so (the same pair .NET itself opens on Android); this looks a symbol up in both and
-// returns null when neither has it. Registered with set_dlsym_fallback.
+// across libicuuc.so and libicui18n.so (the same pair .NET itself opens on Android); this looks a name of ICU's C API up
+// in both and returns null when neither has it. Registered with set_dlsym_fallback.
 void* icu_host_dlsym(const char* symbol);
 
 // File I/O journal (darwin_errno_fs.cpp): failed and short reads of the game's files, and the files it opened last.

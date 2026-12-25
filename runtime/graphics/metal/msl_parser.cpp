@@ -45,14 +45,12 @@ bool is_builtin_type_name(std::string_view n) {
                 if (std::string(b) == "half" || std::string(b) == "float") s.insert(std::string(b) + m);
             }
         }
-        for (const char* p : {"packed_float2", "packed_float3", "packed_float4", "packed_half2", "packed_half3",
-                              "packed_half4", "packed_int2", "packed_int3", "packed_int4", "packed_uint2",
-                              "packed_uint3", "packed_uint4"}) {
-            s.insert(p);
+        for (const char* b : {"float", "half", "int", "uint", "short", "ushort", "char", "uchar"}) {
+            for (const char* n : {"2", "3", "4"}) s.insert(std::string("packed_") + b + n);
         }
         s.insert("vec");  // metal::vec<T, N>
         // By hash, a quarter full at most: asked about nearly every word of a source.
-        std::array<std::string, 512> table;
+        std::array<std::string, 1024> table;
         for (const std::string& x : s) {
             size_t i = Names::hash(x) % table.size();
             while (!table[i].empty()) i = (i + 1) % table.size();
@@ -595,10 +593,10 @@ public:
                     else if (t == ">" && depth == 0) { close = j; break; }
                     else if (t == ";" || t == "{" || t == "}") break;
                 }
-                // `constant array<T, N>& name` (SPIRV-Cross passes resource arrays to helpers by reference) is a
-                // buffer / pointer parameter: lower it like `constant T name[N]`, the form C arrays already take.
+                // `constant array<T, N>& name` (SPIRV-Cross hands resource arrays to helpers by reference) is
+                // `constant T name[N]`, the form C arrays already take.
                 size_t name_at = close + 1;
-                if (punct(name_at, "&") || punct(name_at, "*")) ++name_at;
+                if (punct(name_at, "&")) ++name_at;
                 if (comma && close && name_at < in.size() && in[name_at].kind == Token::Ident) {
                     for (size_t k = a + 2; k < comma; ++k) out.push_back(in[k]);
                     out.push_back(in[name_at]);
@@ -680,7 +678,7 @@ public:
                             // `typename E = typename enable_if<is_integral<T>::value>::type`: SPIRV-Cross's
                             // constrained helper templates. The defaulted parameter only constrains overload
                             // resolution and is never named at the call site, so it is not a parameter to deduce.
-                            const std::string tn = ident();
+                            const std::string tn = is("=") ? std::string() : ident();  // `typename = enable_if_t<...>`
                             if (accept("=")) {
                                 skip_template_default();
                             } else {
@@ -1007,13 +1005,21 @@ private:
     // Tokens of a template parameter's default (`= typename enable_if<...>::type`, `= 4`) up to the next
     // top-level `,` or the closing `>` of the template's parameter list.
     void skip_template_default() {
-        int depth = 0;
+        int angles = 0, parens = 0;  // inside ( ) and [ ] a `<` or `>` compares: `enable_if_t<(N > 2)>`
         while (!at_end()) {
-            if (is(">>")) split_shift_right();
-            if (is("<") || is("(") || is("[")) { ++depth; next(); continue; }
-            if (is(")" ) || is("]")) { if (depth > 0) --depth; next(); continue; }
-            if (is(">")) { if (depth == 0) return; --depth; next(); continue; }
-            if (is(",") && depth == 0) return;
+            if (parens == 0 && is(">>")) split_shift_right();
+            if (is("(") || is("[")) {
+                ++parens;
+            } else if (is(")") || is("]")) {
+                if (parens == 0) return;
+                --parens;
+            } else if (parens == 0 && is("<")) {
+                ++angles;
+            } else if (parens == 0 && is(">")) {
+                if (angles-- == 0) return;
+            } else if (parens == 0 && angles == 0 && is(",")) {
+                return;
+            }
             next();
         }
     }

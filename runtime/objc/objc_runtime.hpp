@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <new>
@@ -95,8 +96,8 @@ struct ObjcClass {
     // True only between objc_allocateClassPair and objc_registerClassPair: the window in which class_addIvar is allowed.
     bool dynamic_unregistered = false;
     // Ivars added to a dynamic class before it is registered (class_addIvar). They follow the superclass's instance
-    // size, in the order added, and are never changed once the class is in use.
-    std::vector<ObjcIvar> ivars;
+    // size, in the order added, and are never changed once the class is in use. A deque: Ivar is a pointer to one.
+    std::deque<ObjcIvar> ivars;
 };
 
 // Method cache statistics of objc_msgSend (slow-path lookups = cache misses, entries = cached (isa, SEL) pairs).

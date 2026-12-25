@@ -264,8 +264,7 @@ kernel void cs_main_ns(
     EXPECT_EQ(spirv("cs_main_ns", src), "");
 }
 
-// Civilization VI 1.4.6's text / menu vertex shaders read `device packed_float4 *`; a packed vector in a struct is
-// refused (its offset would differ).
+// Civilization VI 1.4.6's text / menu vertex shaders read `device packed_float4 *`.
 TEST(MslCompile, PackedVectorPointers) {
     const std::string src = std::string(kPrelude) + R"(
 kernel void cs_main_packed(
@@ -303,12 +302,134 @@ kernel void cs_main_ptrs(
     air::AirModule m3;
     ASSERT_EQ(compile_air(ptrs, m3), "");
     EXPECT_EQ(spirv("cs_main_ptrs", ptrs), "");
-    const std::string bad = std::string(kPrelude) + R"(
-struct S { float a; packed_float4 b; };
-kernel void cs_main_bad(device S* s [[ buffer(0) ]], uint tid [[ thread_position_in_grid ]]) { s[tid].a = 1.0; }
+}
+
+// A packed vector in a struct has its scalar's alignment and no padding: { float, packed_float3, packed_float2, packed_half3,
+// packed_uchar4 } lies at 0, 4, 16, 24, 30 and takes 36 bytes; as plain vectors it would be 0, 16, 32, 40, 48.
+TEST(MslCompile, PackedVectorsInAStruct) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Packed { float a; packed_float3 b; packed_float2 c; packed_half3 d; packed_uchar4 e; };
+struct Outer { packed_float3 rows[3]; Packed one; packed_float3 last; };
+kernel void cs_packed_layout(device Outer* o [[ buffer(0) ]], constant Packed& p [[ buffer(1) ]],
+                             device packed_float3* tight [[ buffer(2) ]], uint tid [[ thread_position_in_grid ]])
+{
+    o[tid].last = p.b * 2.0;
+    tight[tid] = float3(p.d) + p.b;
+}
 )";
-    air::AirModule m2;
-    EXPECT_NE(compile_air(bad, m2).find("packed_float4"), std::string::npos);
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    std::vector<air::AirParamMeta> params;
+    std::string err;
+    MetallibFunction fn;
+    make_msl_function(src, MslOptions{}, {"cs_packed_layout", ShaderStage::Compute}, fn);
+    ASSERT_TRUE(msl_function_params(fn, params, err)) << err;
+    ASSERT_EQ(params.size(), 3u);
+    ASSERT_EQ(params[1].struct_members.size(), 5u);
+    const uint32_t offsets[] = {0, 4, 16, 24, 30}, sizes[] = {4, 12, 8, 6, 4};
+    const char* types[] = {"float", "packed_float3", "packed_float2", "packed_half3", "packed_uchar4"};
+    for (size_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(params[1].struct_members[i].offset, offsets[i]) << i;
+        EXPECT_EQ(params[1].struct_members[i].size, sizes[i]) << i;
+        EXPECT_EQ(params[1].struct_members[i].type, types[i]) << i;
+        EXPECT_EQ(params[1].struct_members[i].count, 0u) << i;
+    }
+    EXPECT_EQ(params[1].arg_size, 36u);
+    ASSERT_EQ(params[0].struct_members.size(), 3u);
+    EXPECT_EQ(params[0].struct_members[0].count, 3u);
+    EXPECT_EQ(params[0].struct_members[1].offset, 36u);
+    EXPECT_EQ(params[0].struct_members[2].offset, 72u);
+    EXPECT_EQ(params[0].arg_size, 84u);
+    EXPECT_EQ(params[2].arg_size, 12u);
+    EXPECT_EQ(params[2].arg_align, 4u);
+    EXPECT_EQ(spirv("cs_packed_layout", src), "");
+}
+
+// Everything a plain vector takes: arithmetic, comparisons, swizzles on both sides, single lanes, initializers, helpers by
+// value and by reference, pointers to members, choices.
+TEST(MslCompile, PackedVectorsAreValues) {
+    const std::string src = std::string(kPrelude) + R"(
+struct P { packed_float3 pos; packed_float2 uv; packed_int3 id; packed_float3 list[2]; };
+constant P kP = { { 1.0, 2.0, 3.0 }, float2(0.5), { 1, 2, 3 }, { { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 } } };
+template<typename T> struct Box { T v; T twice() const { return v + v; } };
+static float3 lift(packed_float3 v, float by) { return v + float3(0.0, by, 0.0); }
+static void push(thread packed_float3& v) { v.y += 1.0; v += float3(1.0); }
+static float sum(constant packed_float3* v, int n) { float s = 0.0; for (int i = 0; i < n; ++i) s += v[i].x + v[i].z; return s; }
+static float2 first(constant packed_float2& v) { return v; }
+template<typename T> static T same(T v) { return v; }
+kernel void cs_packed_values(device P* out [[ buffer(0) ]], constant P& in [[ buffer(1) ]], constant packed_float3* tight [[ buffer(2) ]],
+                             device Box<packed_float3>* box [[ buffer(3) ]], uint tid [[ thread_position_in_grid ]])
+{
+    P p = { in.pos, in.uv };
+    P q = in;
+    p.pos = lift(in.pos, 2.0);
+    p.pos.x = in.pos.z;
+    p.pos.zy = in.uv * float2(2.0, 3.0);
+    p.pos[2] -= 1.0;
+    push(p.pos);
+    packed_float3 local = packed_float3(1.0, in.uv);
+    push(local);
+    local *= 2.0;
+    p.list[tid & 1u] = local;
+    p.id = int3(in.pos) + in.id;
+    p.id.x++;
+    q.pos = all(in.pos == p.pos) ? in.pos : p.pos;
+    q.pos = tid > 3u ? q.pos : same(in.pos);
+    constant packed_float2* uv = &in.uv;
+    q.uv = *uv + first(in.uv) + kP.uv + uv[0].yx;
+    device packed_float3* to = &out[tid].pos;
+    *to = p.pos;
+    to->z = 4.0;
+    out[tid] = q;
+    out[tid].list[1].yz = p.pos.xx;
+    out[tid].pos += float3(sum(tight, 4), sum(in.list, 2), kP.list[tid & 1u].y);
+    box[tid].v = box[tid].twice() + dot(in.pos, tight[tid]) + length(p.pos);
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(spirv("cs_packed_values", src), "");
+}
+
+// In threadgroup memory: an array of packed_float3 and pointers into it.
+TEST(MslCompile, PackedVectorsInThreadgroupMemory) {
+    const std::string src = std::string(kPrelude) + R"(
+struct T { float w; packed_float3 v; };
+kernel void cs_packed_shared(device packed_float3* out [[ buffer(0) ]], uint tid [[ thread_position_in_threadgroup ]])
+{
+    threadgroup packed_float3 g[16];
+    threadgroup T t[16];
+    g[tid & 15u] = float3(float(tid));
+    t[tid & 15u].v = g[tid & 15u] + 1.0;
+    t[tid & 15u].v.x = 5.0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup packed_float3& r = g[(tid + 1u) & 15u];
+    out[tid] = r + t[(tid + 2u) & 15u].v;
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(spirv("cs_packed_shared", src), "");
+}
+
+// SPIRV-Cross: helpers with a constraint as a defaulted template parameter, resource arrays by reference.
+TEST(MslCompile, ConstrainedTemplatesAndArrayReferences) {
+    const std::string src = std::string(kPrelude) + R"(
+template<typename T, typename E = typename enable_if<is_integral<T>::value>::type>
+inline T bits_of(T v) { return v & T(7); }
+template<typename T, typename = enable_if_t<(sizeof(T) > 2)>>
+inline T grow(T v) { return v + v; }
+struct L { float4 color; };
+static float4 pick(constant array<L, 4>& lights, uint i) { return lights[i & 3u].color; }
+kernel void cs_constrained(device float4* out [[ buffer(0) ]], constant array<L, 4>& lights [[ buffer(1) ]],
+                           uint tid [[ thread_position_in_grid ]])
+{
+    out[tid] = pick(lights, bits_of(tid)) + grow(1.5);
+}
+)";
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    EXPECT_EQ(spirv("cs_constrained", src), "");
 }
 
 // Civilization VI 1.4.6's texture-buffer emulation: a struct template holding one texture, with methods.

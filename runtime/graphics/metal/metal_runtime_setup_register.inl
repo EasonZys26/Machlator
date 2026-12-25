@@ -79,12 +79,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
     // -device: every Metal object made by a device answers it with that device (MTLCommandBuffer, MTLCommandEncoder,
-    // MTLFunction, MTLPipelineState, ... all declare it). Godot's Metal driver reads encoder.device in
-    // MDUniformSet::bind_uniforms_argument_buffers and creates its argument buffers with it: without -device that
-    // answered nil, so every argument buffer stayed nil and every descriptor set the game's shaders read was all
-    // zeros (Slay the Spire 2, Godot 4.5.1, log 2026-12-25 180948: MlrMTLArgumentEncoder encoders writing nothing,
-    // canvas draws with no bound buffers). Classes that answer -device by another scheme (mtl4, argument encoders,
-    // ICBs, heaps, ...) register their own.
+    // MTLFunction, MTLPipelineState, ... all declare it). Godot's Metal driver creates its argument buffers with
+    // encoder.device: with nil there, everything its shaders read was zero (Slay the Spire 2, Godot 4.5.1). It does not
+    // look at the object, so an encoder's needs no MLR_ENC_IMP. The classes not named below register their own.
     const auto register_device_selector = [](objc::ObjcClass* c) {
         objc::register_method(c, "device",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* { return g_default_device; }));
@@ -3619,11 +3616,11 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             upload_run_close_locked(be->cmd_buf);
         }));
 
-    g_cls_render_enc = objc::register_class("MlrMTLRenderCommandEncoder", nsobj, sizeof(MlrMTLRenderCommandEncoder));
+    g_cls_render_enc = objc::register_class("MlrMTLRenderCommandEncoder", nsobj, sizeof(MlrEncoderObject));
     register_device_selector(g_cls_render_enc);
-    objc::register_method(g_cls_render_enc, "setRenderPipelineState:", reinterpret_cast<objc::IMP>(&enc_set_pso));
-    objc::register_method(g_cls_render_enc, "setViewport:", reinterpret_cast<objc::IMP>(&enc_set_viewport));
-    objc::register_method(g_cls_render_enc, "setScissorRect:", reinterpret_cast<objc::IMP>(&enc_set_scissor));
+    objc::register_method(g_cls_render_enc, "setRenderPipelineState:", MLR_ENC_IMP(&enc_set_pso));
+    objc::register_method(g_cls_render_enc, "setViewport:", MLR_ENC_IMP(&enc_set_viewport));
+    objc::register_method(g_cls_render_enc, "setScissorRect:", MLR_ENC_IMP(&enc_set_scissor));
     // The array forms: the first entry is used ([[viewport_array_index]] is not translated).
     objc::register_method(g_cls_render_enc, "setViewports:count:", MLR_ENC_IMP(+[](MlrMTLRenderCommandEncoder* e, objc::SEL s, const MTLViewport* v, uint64_t n) {
         static std::atomic<bool> s_warned{false};
@@ -4064,12 +4061,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_render_enc, "setLabel:", MLR_ENC_IMP(&objc::unkept_arg_method));
     objc::register_method(g_cls_render_enc, "endEncoding", MLR_ENC_IMP(&enc_end_encoding));
 
-    g_cls_compute_enc = objc::register_class("MlrMTLComputeCommandEncoder", nsobj, sizeof(MlrMTLComputeCommandEncoder));
+    g_cls_compute_enc = objc::register_class("MlrMTLComputeCommandEncoder", nsobj, sizeof(MlrEncoderObject));
     register_device_selector(g_cls_compute_enc);
-    objc::register_method(g_cls_compute_enc, "setComputePipelineState:", reinterpret_cast<objc::IMP>(&cenc_set_pso));
-    objc::register_method(g_cls_compute_enc, "useHeaps:count:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
-    objc::register_method(g_cls_compute_enc, "useResource:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {}));
-    objc::register_method(g_cls_compute_enc, "useResources:count:usage:", reinterpret_cast<objc::IMP>(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
+    objc::register_method(g_cls_compute_enc, "setComputePipelineState:", MLR_ENC_IMP(&cenc_set_pso));
+    objc::register_method(g_cls_compute_enc, "useHeaps:count:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t) {}));
+    objc::register_method(g_cls_compute_enc, "useResource:usage:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, void*, uint64_t) {}));
+    objc::register_method(g_cls_compute_enc, "useResources:count:usage:", MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder*, objc::SEL, const void*, uint64_t, uint64_t) {}));
     objc::register_method(g_cls_compute_enc, "setBuffer:offset:atIndex:",
         MLR_ENC_IMP(+[](MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
             if (!enc || idx >= 32) return;

@@ -1022,6 +1022,7 @@ struct HostIcu {
     std::once_flag once;
     void* uc = nullptr;
     void* i18n = nullptr;
+    void* icu = nullptr;  // the NDK's libicu.so (Android 12 on): a part of both, under the plain names
     std::string uc_suffix;
     std::string i18n_suffix;
 };
@@ -1057,9 +1058,10 @@ void open_host_icu(HostIcu& h) {
     h.i18n = open_first_icu(kI18n, sizeof(kI18n) / sizeof(kI18n[0]));
     h.uc_suffix = detect_icu_suffix(h.uc);
     h.i18n_suffix = detect_icu_suffix(h.i18n);
+    if (!h.uc || !h.i18n) h.icu = ::dlopen("libicu.so", RTLD_LAZY | RTLD_LOCAL);
     if (!h.uc || !h.i18n) {
-        MLR_LOGW(kTag, "host ICU: libicuuc.so %s, libicui18n.so %s: globalization of CoreCLR games cannot load ICU",
-                 h.uc ? "opened" : "refused", h.i18n ? "opened" : "refused");
+        MLR_LOGW(kTag, "host ICU: libicuuc.so %s, libicui18n.so %s, libicu.so %s: a .NET game may miss parts of its globalization",
+                 h.uc ? "opened" : "refused", h.i18n ? "opened" : "refused", h.icu ? "opened" : "refused");
     } else {
         MLR_LOGI(kTag, "host ICU: libicuuc.so (symbols%s), libicui18n.so (symbols%s) opened for /usr/lib/libicucore.dylib",
                  h.uc_suffix.empty() ? "" : h.uc_suffix.c_str(),
@@ -1082,19 +1084,26 @@ void icu_chars_to_uchars_shim(const char* cs, uint16_t* us, int32_t length) {
     if (!cs || !us || length <= 0) return;
     for (int32_t i = 0; i < length; ++i) us[i] = static_cast<uint16_t>(static_cast<uint8_t>(cs[i]));
 }
-// Same for the inverse conversion of invariant characters, which other .NET globalization code may look up.
+// The inverse conversion of invariant characters.
 void icu_uchars_to_chars_shim(const uint16_t* us, char* cs, int32_t length) {
     if (!us || !cs || length <= 0) return;
     for (int32_t i = 0; i < length; ++i) cs[i] = static_cast<char>(us[i] & 0xff);
 }
+// ICU's C functions are u_strlen, ucol_open, unorm2_normalize, ...: `u`, letters and digits, an underscore.
+bool is_icu_name(const char* s) {
+    if (*s++ != 'u') return false;
+    while ((*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9')) ++s;
+    return *s == '_';
+}
 }  // namespace
 
 void* icu_host_dlsym(const char* symbol) {
-    if (!symbol || !*symbol) return nullptr;
+    if (!symbol || !is_icu_name(symbol)) return nullptr;  // any name a game's dlsym did not find comes here
     HostIcu& h = host_icu();
     std::call_once(h.once, [&h] { open_host_icu(h); });
     if (void* p = icu_lookup_in(h.uc, h.uc_suffix, symbol)) return p;
     if (void* p = icu_lookup_in(h.i18n, h.i18n_suffix, symbol)) return p;
+    if (void* p = icu_lookup_in(h.icu, {}, symbol)) return p;
     if (std::strcmp(symbol, "u_charsToUChars") == 0) return reinterpret_cast<void*>(&icu_chars_to_uchars_shim);
     if (std::strcmp(symbol, "u_UCharsToChars") == 0) return reinterpret_cast<void*>(&icu_uchars_to_chars_shim);
     return nullptr;

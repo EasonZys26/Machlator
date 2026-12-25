@@ -346,7 +346,7 @@ struct MType {
     TexKind tex = TexKind::T2D;
     uint32_t as = 0;   // BufRef / BufPtr: 1 device, 2 constant, 3 threadgroup, 6 object_data
     bool mat = false;  // Array: a matrix floatCxR, n columns of type elem (floatR), column-major as in Metal
-    bool packed = false;  // Vector: packed_<T>N: the scalar's alignment and a tightly packed store size (12 for float3)
+    bool packed = false;  // Array: a packed_<T>N in memory, n scalars with their alignment (packed_float3: 12 bytes)
 };
 
 struct TemplateArgs {
@@ -514,15 +514,27 @@ private:
         t.s = s;
         return intern(t);
     }
-    int t_vec(SK s, uint32_t n, bool packed = false) {
+    int t_vec(SK s, uint32_t n) {
         if (n == 1) return t_scalar(s);
         MType t;
         t.k = MType::Vector;
         t.s = s;
         t.n = n;
-        t.packed = packed;
         return intern(t);
     }
+    // A packed vector as it lies in a struct or a buffer: an array of scalars, so that offsets, strides and the loads and
+    // stores of its lanes are those of an array. As a value it is the plain vector (read, convert).
+    int t_packed(int vec) {
+        MType t;
+        t.k = MType::Array;
+        t.s = sk(vec);
+        t.elem = t_scalar(sk(vec));
+        t.n = width(vec);
+        t.packed = true;
+        return intern(t);
+    }
+    bool is_packed(int t) const { return t >= 0 && ty(t).packed; }
+    int plain_of(int t) { return is_packed(t) ? t_vec(sk(t), ty(t).n) : t; }
     int t_array(int elem, uint32_t n) {
         MType t;
         t.k = MType::Array;
@@ -615,6 +627,7 @@ private:
             case MType::Vector: return std::string(sk_name(x.s)) + std::to_string(x.n);
             case MType::Array:
                 if (x.mat) return std::string(sk_name(ty(x.elem).s)) + std::to_string(x.n) + "x" + std::to_string(ty(x.elem).n);
+                if (x.packed) return std::string("packed_") + sk_name(x.s) + std::to_string(x.n);
                 return type_str(x.elem) + "[" + std::to_string(x.n) + "]";
             case MType::Struct: return structs_[static_cast<size_t>(x.sid)].name;
             case MType::Texture: return "texture";
@@ -673,7 +686,12 @@ private:
         return false;
     }
 
-    int resolve_type(const TypeRef& r) {
+    // Where the type stands decides what a packed vector is. A value of its own: the plain vector. In a struct: packed. What
+    // a pointer or reference points to, or an element of threadgroup memory: packed when it is 3 wide; the others have the
+    // plain vector's size there, and Civilization VI 1.4.6 reads whole buffers of packed_float4.
+    enum class Place { Value, Pointee, Member };
+    int resolve_type(const TypeRef& r, Place place = Place::Value) {
+        if (r.is_ref || r.is_ptr) place = Place::Pointee;
         int base = -1;
         if (auto ta = type_alias_.find(r.name); ta != type_alias_.end() && r.targs.empty()) {
             base = ta->second;  // template type parameter of the function being inlined
@@ -699,11 +717,8 @@ private:
             if (n < 1 || n > 4) fail(r.loc, "vec<..., " + r.targs[1] + ">: the lane count must be 1..4");
             base = n == 1 ? el : t_vec(sk(el), static_cast<uint32_t>(n));
         } else if (numeric_type_from_name(r.name, base)) {
-        } else if (r.name.rfind("packed_", 0) == 0 && numeric_type_from_name(r.name.substr(7), base) &&
-                   width(base) >= 2 && width(base) <= 4) {
-            // packed_float3 / packed_int3 / packed_half2 ...: the scalar's alignment and no tail padding, so a
-            // packed_float3 field is 12 bytes at offset 4 rather than 16 at offset 16 (see air_layout.cpp).
-            base = t_vec(sk(base), width(base), true);
+        } else if (r.name.rfind("packed_", 0) == 0 && numeric_type_from_name(r.name.substr(7), base) && width(base) > 1) {
+            base = t_packed(base);
         } else if (r.name == "atomic_uint" || r.name == "atomic_int") {
             // Same storage as uint / int; Metal allows only the atomic_*_explicit functions on them (call_builtin).
             base = t_scalar(r.name == "atomic_uint" ? SK::UInt : SK::Int);
@@ -767,6 +782,7 @@ private:
         } else {
             fail(r.loc, "type '" + r.name + "' is not supported");
         }
+        if (is_packed(base) && (place == Place::Value || (place == Place::Pointee && ty(base).n != 3))) base = plain_of(base);
         if (r.is_ref || r.is_ptr) {
             if (r.addrspace != "constant" && r.addrspace != "device" && r.addrspace != "threadgroup" && r.addrspace != "object_data") {
                 fail(r.loc, "references / pointers are supported in the constant, device, threadgroup and object_data "
@@ -815,11 +831,10 @@ private:
     uint32_t a_half() {
         return air_intern({AirType::Half}, [](AirType& t) { t.bits = 16; });
     }
-    uint32_t a_vec(uint32_t elem, uint32_t n, bool packed = false) {
-        return air_intern({AirType::Vector, n, elem, packed ? 1u : 0u}, [&](AirType& t) {
+    uint32_t a_vec(uint32_t elem, uint32_t n) {
+        return air_intern({AirType::Vector, n, elem}, [&](AirType& t) {
             t.count = n;
             t.elems = {elem};
-            t.packed = packed;
         });
     }
     uint32_t a_arr(uint32_t elem, uint32_t n) {
@@ -860,7 +875,7 @@ private:
         switch (x.k) {
             case MType::Void: return a_void();
             case MType::Scalar: return a_scalar(x.s);
-            case MType::Vector: return a_vec(a_scalar(x.s), x.n, x.packed);
+            case MType::Vector: return a_vec(a_scalar(x.s), x.n);
             case MType::Array: return a_arr(air_t(x.elem), x.n);
             case MType::Struct: {
                 StructInfo& si = structs_[static_cast<size_t>(x.sid)];
@@ -1391,6 +1406,64 @@ private:
     }
 
     // ---- conversions ----
+    // A packed vector in memory form (an array of scalars) as the plain vector, and back.
+    RVal unpacked(const RVal& x) {
+        if (!is_packed(x.t)) return x;
+        const int vt = plain_of(x.t);
+        const uint32_t n = width(vt);
+        if (is_const(x.v)) {
+            const AirValue& c = m_.values[x.v];
+            if (c.is_null) return {c_null(air_t(vt)), vt};
+            const std::vector<uint32_t> lanes = c.elems;
+            if (lanes.size() == n) return {make_vec_const(vt, lanes), vt};
+        }
+        const uint32_t va = air_t(vt), ea = a_scalar(sk(vt));
+        uint32_t v = c_undef(va);
+        for (uint32_t k = 0; k < n; ++k) v = i_insert(v, i_extractval(x.v, k, ea), k, va);
+        return {v, vt};
+    }
+    RVal as_packed(const RVal& x, int to) {
+        const uint32_t at = air_t(to);
+        const uint32_t n = ty(to).n;
+        if (is_const(x.v)) {
+            if (m_.values[x.v].is_null) return {c_null(at), to};
+            const std::vector<uint32_t> lanes = const_comps(x.v, x.t);
+            if (lanes.size() == n) {
+                Key key{kVec, at};
+                key.insert(key.end(), lanes.begin(), lanes.end());
+                return {keyed_const(key, at, [&](AirValue& v) { v.elems = lanes; }), to};
+            }
+        }
+        const uint32_t ea = a_scalar(sk(x.t));
+        uint32_t agg = c_undef(at);
+        for (uint32_t k = 0; k < n; ++k) agg = i_insertval(agg, i_extract(x.v, c_i32(k), ea), k, at);
+        return {agg, to};
+    }
+    // The lanes of the packed vector at `ptr`, each loaded by itself, as a plain vector (a scalar for one lane).
+    RVal load_lanes(uint32_t ptr, int t, const std::vector<uint8_t>& lanes, bool bytes) {
+        const int st = t_scalar(sk(t));
+        const uint32_t at = air_t(t);
+        std::map<uint8_t, uint32_t> loaded;  // `.xxy` loads two
+        for (uint8_t k : lanes) {
+            if (!loaded.count(k)) loaded[k] = load_agg(i_gep(ptr, at, {c_i32(0), c_i32(k)}), st, bytes);
+        }
+        if (lanes.size() == 1) return {loaded[lanes[0]], st};
+        const int vt = t_vec(sk(t), static_cast<uint32_t>(lanes.size()));
+        const uint32_t va = air_t(vt);
+        uint32_t v = c_undef(va);
+        for (size_t i = 0; i < lanes.size(); ++i) v = i_insert(v, loaded[lanes[i]], static_cast<uint32_t>(i), va);
+        return {v, vt};
+    }
+    // Whether the pointer `p` may stand where one to `want` is asked for. One to a 2- or 4-wide packed vector in a struct
+    // becomes a view of its scalars; a cast to packed_<T>3* is such a view already.
+    bool points_to(LV& p, int want) {
+        if (p.part_t < 0 && p.view_t < 0 && is_packed(p.t) && plain_of(p.t) == want) {
+            p.view_t = want;
+            p.t = t_scalar(sk(want));
+        }
+        const int elem = p.part_t >= 0 ? p.part_t : p.view_t >= 0 ? p.view_t : p.t;
+        return elem == want || (p.part_t < 0 && p.view_t >= 0 && is_packed(want) && plain_of(want) == p.view_t);
+    }
     RVal splat(RVal s, uint32_t n) {
         const int vt = t_vec(sk(s.t), n);
         if (is_const(s.v)) return {make_vec_const(vt, std::vector<uint32_t>(n, s.v)), vt};
@@ -1401,19 +1474,8 @@ private:
 
     RVal convert(RVal x, int to, SrcLoc l) {
         if (x.t == to) return x;
-        // packed vector <-> plain vector: the same lanes in registers, a different AIR type only for the memory
-        // layout (alignment / stride) of struct fields, so the value is rebuilt with the target type.
-        if (is_num(x.t) && is_num(to) && sk(x.t) == sk(to) && width(x.t) == width(to) &&
-            ty(x.t).packed != ty(to).packed) {
-            if (is_const(x.v)) return {make_vec_const(to, const_comps(x.v, x.t)), to};
-            const uint32_t at = air_t(to);
-            uint32_t agg = c_undef(at);
-            const uint32_t st = a_scalar(sk(to));
-            for (uint32_t k = 0; k < width(to); ++k) {
-                agg = i_insertval(agg, i_extract(x.v, c_i32(k), st), k, at);
-            }
-            return {agg, to};
-        }
+        if (is_packed(x.t)) return convert(unpacked(x), to, l);
+        if (is_packed(to)) return as_packed(convert(x, plain_of(to), l), to);
         if (is_ptr_t(to) && is_num(x.t) && width(x.t) == 1 && is_int_sk(sk(x.t)) && is_const(x.v) && cnum(x.v, sk(x.t)).i == 0) {
             return {c_null(air_t(to)), to};  // nullptr
         }
@@ -1561,8 +1623,14 @@ private:
 
     RVal read(const LV& x, SrcLoc l) {
         switch (x.k) {
-            case LV::RV: return {x.v, x.t};
+            case LV::RV: return unpacked({x.v, x.t});
             case LV::Mem: {
+                if (x.swz.empty() && is_packed(x.t)) {
+                    std::vector<uint8_t> all;
+                    for (uint8_t k = 0; k < ty(x.t).n; ++k) all.push_back(k);
+                    return load_lanes(x.v, x.t, all, x.as != 0 && x.as != 3);
+                }
+                if (!x.swz.empty() && is_packed(x.base_t)) return load_lanes(x.v, x.base_t, x.swz, x.as != 0 && x.as != 3);
                 if (x.swz.empty() && x.as != 0) return {load_agg(x.v, x.t, x.as != 3), x.t};
                 if (x.swz.empty()) return {i_load(x.v, x.t), x.t};
                 const RVal base = {x.as != 0 ? load_agg(x.v, x.base_t, x.as != 3) : i_load(x.v, x.base_t), x.base_t};
@@ -1643,13 +1711,24 @@ private:
         val = convert(val, x.t, l);
         const bool bytes = x.as == 1 || x.as == 6;
         if (x.swz.empty()) {
-            if (bytes) store_agg(x.v, x.t, val.v, true);
+            if (bytes || (is_packed(x.t) && x.as != 0)) store_agg(x.v, x.t, val.v, bytes);
             else i_store(x.v, val.v);
             return;
         }
         std::set<uint8_t> seen;
         for (uint8_t k : x.swz) {
             if (!seen.insert(k).second) fail(l, "swizzle with a repeated component is not assignable");
+        }
+        if (is_packed(x.base_t)) {  // only the lanes named: nothing else is written
+            const int st = t_scalar(sk(x.base_t));
+            const uint32_t at = air_t(x.base_t);
+            for (size_t k = 0; k < x.swz.size(); ++k) {
+                const uint32_t one = x.swz.size() == 1 ? val.v
+                                     : is_const(val.v) ? const_comps(val.v, val.t)[k]
+                                                       : i_extract(val.v, c_i32(static_cast<uint32_t>(k)), a_scalar(sk(st)));
+                store_agg(i_gep(x.v, at, {c_i32(0), c_i32(x.swz[k])}), st, one, bytes);
+            }
+            return;
         }
         const uint32_t n = width(x.base_t);
         bool full = x.swz.size() == n;
@@ -1729,9 +1808,9 @@ private:
             }
             fail(l, "no member '" + name + "' in " + si.name);
         }
-        if ((b.k == LV::Mem || b.k == LV::RV) && is_num(b.t)) {
+        if ((b.k == LV::Mem || b.k == LV::RV) && (is_num(b.t) || is_packed(b.t))) {
             std::vector<uint8_t> lanes;
-            const uint32_t n = width(b.t);
+            const uint32_t n = width(plain_of(b.t));
             for (char c : name) {
                 int k = -1;
                 switch (c) {
@@ -2000,7 +2079,7 @@ private:
     bool lazy_arg(const LV& a) const {
         return a.k == LV::Tex || a.k == LV::Smp || a.k == LV::BufPtr || a.k == LV::StageIn || a.k == LV::PatchCP ||
                a.k == LV::VrrMap || a.k == LV::Opt || a.k == LV::Handle ||
-               (a.k == LV::Mem && a.swz.empty() && !is_num(a.t) && (a.as != 0 || (ty(a.t).k == MType::Array && !is_mat(a.t))));
+               (a.k == LV::Mem && a.swz.empty() && !is_num(a.t) && !is_packed(a.t) && (a.as != 0 || (ty(a.t).k == MType::Array && !is_mat(a.t))));
     }
     // The type of a helper's parameter; of a `thread T&` one, T.
     int param_type(const Param& p);
@@ -2193,7 +2272,7 @@ int Compiler::member_type(const StructMember& mb) {
         // is never dereferenced).
         t = t_vec(SK::UInt, 2);
     } else {
-        t = resolve_type(mb.type);
+        t = resolve_type(mb.type, Place::Member);
     }
     const MType mt = ty(t);
     if (mt.k == MType::Void || mt.k == MType::BufRef || (mt.k == MType::BufPtr && mt.as == 3)) {
@@ -2269,7 +2348,7 @@ int Compiler::instantiate_struct(const StructDecl& d, const TypeRef& r) {
             name += std::to_string(v);
             continue;
         }
-        const int t = resolve_type(template_type(r.targs[i], r.loc));
+        const int t = resolve_type(template_type(r.targs[i], r.loc), Place::Member);
         types[d.tmpl[i].first] = t;
         name += type_str(t) + (is_num(t) || ty(t).k == MType::Struct ? "" : "#" + std::to_string(t));
     }
@@ -2345,6 +2424,7 @@ static bool elided_braces(const Expr& list, bool one_array_member) {
 
 // The value of a constant initializer of any type.
 uint32_t Compiler::const_aggregate(int t, const Expr& e) {
+    if (is_packed(t)) return convert({const_aggregate(plain_of(t), e), plain_of(t)}, t, e.loc).v;
     if (e.kind == Expr::Cast && e.kids[0]->kind == Expr::InitList && !e.cast_type().is_ptr && resolve_type(e.cast_type()) == t) {
         return const_aggregate(t, *e.kids[0]);
     }
@@ -2465,8 +2545,8 @@ LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLo
         }
     }
     if (r.as != want_as) fail(l, "pointer to another address space");
-    const int elem = r.part_t >= 0 ? r.part_t : r.view_t >= 0 ? r.view_t : r.t;
-    if (want_elem >= 0 && elem != want_elem) {
+    if (want_elem >= 0 && !points_to(r, want_elem)) {
+        const int elem = r.part_t >= 0 ? r.part_t : r.view_t >= 0 ? r.view_t : r.t;
         fail(l, "pointer to " + type_str(elem) + " assigned to a pointer to " + type_str(want_elem) + " (cast it)");
     }
     return r;
@@ -2531,7 +2611,7 @@ void Compiler::decl(const Stmt& s, bool global) {
     }
     const bool wrapper_decl = std::any_of(prog_.wrappers.begin(), prog_.wrappers.end(),
                                           [&](const TextureWrapperDecl& w) { return w.name == s.type.name; });
-    int base = wrapper_decl ? -1 : resolve_type(s.type);
+    int base = wrapper_decl ? -1 : resolve_type(s.type, s.type.addrspace == "threadgroup" ? Place::Pointee : Place::Value);
     if (wrapper_decl && global) fail(s.loc, "file-scope variables of type " + s.type.name + " are not supported");
     if (!global && s.type.is_ref && !wrapper_decl) {
         // A local reference (HLSLcc's hull kernel: `threadgroup Mtl_HullIn &input = inputGroup[i];`): a name for
@@ -2543,7 +2623,7 @@ void Compiler::decl(const Stmt& s, bool global) {
                 fail(d.loc, "reference '" + d.name + "' needs an initializer");
             }
             const LV x = eval(*d.init);
-            if (x.k != LV::Mem || !x.swz.empty() || x.t != rt.elem || x.as != rt.as) {
+            if (x.k != LV::Mem || !x.swz.empty() || (x.t != rt.elem && plain_of(x.t) != rt.elem) || x.as != rt.as) {
                 fail(d.loc, "reference '" + d.name + "' must be bound to a " + type_str(rt.elem) +
                                 " in its address space");
             }
@@ -2668,7 +2748,7 @@ void Compiler::decl(const Stmt& s, bool global) {
             continue;
         }
         if (!d.attrs.empty()) fail(d.attrs[0].loc, "attributes on a variable declaration are not supported");
-        if (!is_num(base) && ty(base).k != MType::Struct && !is_mat(base) && !(is_simd_mat(base) && !global)) {
+        if (!is_num(base) && !is_packed(base) && ty(base).k != MType::Struct && !is_mat(base) && !(is_simd_mat(base) && !global)) {
             fail(d.loc, "variables of type " + type_str(base) + " are not supported");
         }
         int t = base;
@@ -2863,6 +2943,18 @@ bool Compiler::function_constant_present(const Attr& a, const char* of) {
 }
 
 void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
+    if (is_packed(t)) {
+        std::vector<RVal> args;
+        if (init.kind == Expr::InitList) {
+            for (const auto& k : init.kids) args.push_back(rv(*k));
+        }
+        LV dst;
+        dst.k = LV::Mem;
+        dst.t = t;
+        dst.v = ptr;
+        write(dst, init.kind == Expr::InitList ? construct(plain_of(t), args, init.loc) : rv(init), init.loc);
+        return;
+    }
     if (init.kind != Expr::InitList) {
         LV dst;
         dst.k = LV::Mem;
@@ -4303,7 +4395,7 @@ int Compiler::param_type(const Param& p) {
     one.is_ref = false;
     const int n = const_int(*p.array_size, "array size");
     if (n <= 0) fail(p.loc, "array size must be positive");
-    const int arr = t_array(resolve_type(one), static_cast<uint32_t>(n));
+    const int arr = t_array(resolve_type(one, is_thread_ref(p.type) ? Place::Value : Place::Pointee), static_cast<uint32_t>(n));
     if (is_thread_ref(p.type)) return arr;
     MType r = ty(resolve_type(p.type));
     r.elem = arr;
@@ -4337,7 +4429,7 @@ bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& a
         const TypeRef pt = referenced_type(f.params[i].type);
         if (pt.is_ptr) {  // `constant P* p` takes what the pointer points to (nxnative's dm_pool_mark)
             int to = args[i].t;
-            if (to >= 0 && (is_ptr_t(to) || ty(to).k == MType::Array)) to = ty(to).elem;
+            if (to >= 0 && (is_ptr_t(to) || (ty(to).k == MType::Array && !is_packed(to)))) to = ty(to).elem;
             if (pt.targs.empty() && is_tp(pt.name) && to >= 0 && !bind(types, pt.name, to)) return false;
             continue;
         }
@@ -4535,10 +4627,12 @@ LV Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vec
             lvs[i].swz.empty()) {
             // A reference to the caller's variable (or buffer element): reads and writes go to its memory.
             const LV& a = lvs[i];
-            if (a.t != pt) fail(al, "cannot bind " + type_str(a.t) + " to '" + p.name + "' (" + type_str(pt) + "&)");
+            if (a.t != pt && plain_of(a.t) != pt) {
+                fail(al, "cannot bind " + type_str(a.t) + " to '" + p.name + "' (" + type_str(pt) + "&)");
+            }
             Sym s;
             s.k = a.as == 0 ? Sym::Var : Sym::Buffer;
-            s.t = pt;
+            s.t = a.t;
             s.v = a.v;
             s.as = a.as;
             s.root = a.root;
@@ -4556,10 +4650,10 @@ LV Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::vec
             Sym s;
             bool ok = false;
             if (pm.k == MType::BufRef) {
-                ok = a.k == LV::Mem && a.swz.empty() && a.t == pm.elem && a.as == pm.as;
+                ok = a.k == LV::Mem && a.swz.empty() && (a.t == pm.elem || plain_of(a.t) == pm.elem) && a.as == pm.as;
                 s.k = Sym::Buffer;
             } else if (pm.k == MType::BufPtr) {
-                ok = a.k == LV::BufPtr && (a.part_t >= 0 ? a.part_t : a.view_t >= 0 ? a.view_t : a.t) == pm.elem && a.as == pm.as;
+                ok = a.k == LV::BufPtr && points_to(a, pm.elem) && a.as == pm.as;
                 s.k = Sym::BufPtr;
             } else if (pm.k == MType::Texture) {
                 ok = a.k == LV::Tex && a.t == pt;
@@ -5056,11 +5150,10 @@ LV Compiler::eval_place(const Expr& e) {
             if (callee.kind != Expr::Ident) fail(e.loc, "call of an expression that is not a function name");
             const std::string& n = callee.name;
             int ct = -1;
-            if (auto ta = type_alias_.find(n); ta != type_alias_.end() && is_num(ta->second)) ct = ta->second;
+            if (auto ta = type_alias_.find(n); ta != type_alias_.end() && is_num(plain_of(ta->second))) ct = plain_of(ta->second);
             if (n == "vec" && !callee.cast_type().name.empty()) ct = resolve_type(callee.cast_type());  // vec<T, N>(...)
-            if (ct < 0 && n.rfind("packed_", 0) == 0 && numeric_type_from_name(n.substr(7), ct) &&
-                width(ct) >= 2 && width(ct) <= 4) {
-                ct = t_vec(sk(ct), width(ct), true);  // packed_float3(...)
+            if (ct < 0 && n.rfind("packed_", 0) == 0 && numeric_type_from_name(n.substr(7), ct) && width(ct) == 1) {
+                ct = -1;  // packed_float3(...) gives the plain vector; there is no packed scalar
             }
             if (ct >= 0 || numeric_type_from_name(n, ct) || matrix_type_from_name(n, ct)) {
                 std::vector<RVal> args;
@@ -5333,7 +5426,7 @@ LV Compiler::eval_place(const Expr& e) {
                 write(x, v, e.loc);
                 return lv_of(convert(v, x.t, e.loc));
             }
-            if (x.k == LV::Mem && (ty(x.t).k == MType::Struct || ty(x.t).k == MType::Array)) {
+            if (x.k == LV::Mem && !is_packed(x.t) && (ty(x.t).k == MType::Struct || ty(x.t).k == MType::Array)) {
                 if (v.t != x.t) fail(e.loc, "cannot assign " + type_str(v.t) + " to " + type_str(x.t));
                 if (x.as == 2) fail(e.loc, "assignment to constant memory");
                 if (x.as != 0) {
@@ -5346,7 +5439,7 @@ LV Compiler::eval_place(const Expr& e) {
                 return lv_of(v);
             }
             write(x, v, e.loc);
-            return lv_of(convert(v, x.t, e.loc));
+            return lv_of(convert(v, plain_of(x.t), e.loc));
         }
         case Expr::Comma:
             (void)eval(*e.kids[0]);

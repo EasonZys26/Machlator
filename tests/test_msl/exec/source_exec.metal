@@ -51,6 +51,11 @@ static uint what(int v) { return 2u; }
 static uint what(uint v) { return 3u; }
 struct Flags { bool p; bool q; ushort r; bool3 s; uchar t; };
 
+// Packed vectors in a struct: at bytes 0, 4, 16, 24 and 30 of 36.
+struct Tight { float a; packed_float3 b; packed_float2 c; packed_half3 d; packed_uchar4 e; };
+static float3 lifted(packed_float3 v) { v.y += 1.0f; return v; }
+static void push(thread packed_float3& v) { v.zx += float2(10.0f, 20.0f); }
+
 kernel void k(constant Set0& set0 [[buffer(0)]], constant uint& zero [[buffer(1)]], device uint* o [[buffer(3)]],
               uint id [[thread_position_in_grid]]) {
     constant uint* w = &(*set0.words).w[0];
@@ -209,4 +214,21 @@ kernel void k(constant Set0& set0 [[buffer(0)]], constant uint& zero [[buffer(1)
     o[72] = uint(turned[0].y) * 10u + uint(turned[1].x);
     constant uint* later = yes ? w + simd_sum(1u) - simd_sum(1u) + 1 : nullptr;
     o[73] = later[0];
+
+    // Packed vectors: written whole, by a swizzle and by a lane; the bytes beside them stay.
+    for (uint i = 74u; i < 83u; ++i) o[i] = 0u;
+    device Tight* tight = (device Tight*)&o[74];
+    tight[zero].a = 1.0f;
+    tight[zero].b = lifted(float3(2.0f, 3.0f, 4.0f));
+    tight[zero].b.zx = tight[zero].b.xy;
+    tight[zero].c = tight[zero].b.yz * 0.5f;
+    tight[zero].d = half3(1.0h, 2.0h, float(two));
+    tight[zero].e = uchar4(1, 2, 3, 4);
+    tight[zero].e[two] = 9;
+    Tight held = tight[zero];
+    push(held.b);
+    device const packed_float3* tri = (device const packed_float3*)&o[74];
+    o[83] = uint(dot(held.b, float3(1.0f, 100.0f, 10000.0f)));
+    o[84] = uint(tri[1].x * 10.0f + tri[1].y);
+    o[85] = held.e.z * 16u + uint(held.d.z);
 }
