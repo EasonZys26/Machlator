@@ -541,7 +541,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     bool acquire_pending = cb->acquire_sem != VK_NULL_HANDLE && !cb->acquire_waited;
     if (acquire_pending) submit_taken_parts_locked();  // they do not wait for the swapchain image
     trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
-    gpu_timing_note_submit(cb->submit_seq);
+    gpu_timing_note_submit(cb->submit_seq, cb->timed_for_faults);
     // The semaphores the main submission signals, taken before the queue lock (R6: from the free list when it has one).
     // Those a failed chunk submission leaves unused were never signalled and go back to the list below.
     VkSemaphore new_done = VK_NULL_HANDLE;

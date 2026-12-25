@@ -3540,6 +3540,9 @@ std::vector<uint64_t> VkContext::log_device_fault() {
                  static_cast<unsigned long long>(vendors[i].vendorFaultCode),
                  static_cast<unsigned long long>(vendors[i].vendorFaultData));
     }
+#ifdef __ANDROID__
+    if (out.empty() && counts.vendorInfoCount == 0) out = log_kgsl_faults();  // Qualcomm's driver told nothing (2026-12-25)
+#endif
     return out;
 }
 

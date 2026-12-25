@@ -800,6 +800,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     std::atomic<int64_t> complete_ns{0};
     // GPU timing: this command buffer records per-unit timestamps (sampled frames only, see "GPU timing").
     bool profiled = false;
+    bool timed_for_faults = false;  // it does so only because GPU faults were seen lately (watch_for_faults)
     // Measurement M3 (docs/optimization-audit-4.md, "GPU gaps" log line): when the game created this command buffer
     // and called commit, from which thread, the recording-lock waits of all threads by then, and whether it presents.
     int64_t created_ns = 0;

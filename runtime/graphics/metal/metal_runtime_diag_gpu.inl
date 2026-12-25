@@ -377,7 +377,16 @@ VkQueryPool g_ts_pool = VK_NULL_HANDLE;
 double g_ts_period_ns = 1.0;
 uint64_t g_ts_mask = ~0ULL;
 std::mutex g_ts_mtx;
-std::unordered_map<uint64_t, std::vector<uint32_t>> g_ts_pending;  // submit_seq -> breadcrumb seqs
+struct TimedSubmit {
+    std::vector<uint32_t> seqs;  // its breadcrumbs
+    bool only_faults = false;    // MlrMTLCommandBuffer::timed_for_faults: not for the profile
+};
+std::unordered_map<uint64_t, TimedSubmit> g_ts_pending;  // by submit_seq
+// GPU faults the kernel got over (look_for_survived_faults): how many, when the last one was seen, how many were named.
+std::atomic<uint64_t> g_faults_seen{0};
+std::atomic<int64_t> g_fault_seen_ns{0};
+std::atomic<uint64_t> g_fault_seen_at{0};  // the command buffer that was done then
+std::atomic<uint32_t> g_faults_named{0};
 struct SlowUnit {
     double max_ms = 0.0;
     double sum_ms = 0.0;
@@ -878,19 +887,41 @@ void init_gpu_timestamps(VkDevice dev) {
 // The first unit of a chunk that began with the wait for an MTLEvent (start_next_chunk_locked): work of other command buffers.
 constexpr const char* kEventWaitUnit = "wait for an event";
 
+// Completion thread: unit `at` of command buffer `submit_seq` is the first whose end the GPU did not write. If a fault was seen
+// just now, that is where it was; each fault is named once. Without breadcrumbs, which make the GPU wait after every unit.
+void name_fault_point(uint64_t submit_seq, const std::vector<uint32_t>& seqs, size_t at) {
+    static uint64_t s_named = 0;
+    const uint64_t fault = g_faults_seen.load(std::memory_order_relaxed);
+    if (fault == s_named || !may_name(submit_seq, g_fault_seen_at.load(std::memory_order_relaxed), at)) return;
+    if (g_faults_named.load(std::memory_order_relaxed) >= kFaultsNamedMost) return;
+    s_named = fault;
+    g_faults_named.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lock(g_trace_mtx);
+    MLR_LOGE("MLR_MTL", "GPU fault %llu, by the times the GPU wrote: command buffer #%llu ended %zu of its %zu units%s",
+             static_cast<unsigned long long>(fault), static_cast<unsigned long long>(submit_seq), at, seqs.size(),
+             at == 0 ? " (the fault was in work in front of it)" : "");
+    for (size_t k = at > 2 ? at - 2 : 0; k < std::min(seqs.size(), at + 3); ++k) {
+        MLR_LOGE("MLR_MTL", "  %s %zu: %s", k < at ? "ended    " : k == at ? "STOPPED  " : "not ended", k + 1,
+                 g_bc_desc[seqs[k] % kBcSlots].substr(0, 700).c_str());
+    }
+}
+
 // Completion thread, after the command buffer's fence signalled.
 void gpu_timing_collect(uint64_t submit_seq) {
     if (g_ts_pool == VK_NULL_HANDLE || !g_vk) return;
     std::vector<uint32_t> seqs;
+    bool only_faults = false;
     {
         std::lock_guard lock(g_ts_mtx);
         auto it = g_ts_pending.find(submit_seq);
         if (it == g_ts_pending.end()) return;
-        seqs = std::move(it->second);
+        seqs = std::move(it->second.seqs);
+        only_faults = it->second.only_faults;
         g_ts_pending.erase(it);
     }
     if (seqs.size() < 2) return;
     std::vector<uint64_t> ts(seqs.size(), 0);
+    std::vector<uint8_t> written(seqs.size(), 0);
     for (size_t i = 0; i < seqs.size();) {
         const uint32_t first_slot = seqs[i] % kBcSlots;
         size_t run = 1;
@@ -902,17 +933,26 @@ void gpu_timing_collect(uint64_t submit_seq) {
             heap_raw.resize(run * 2, 0);
             raw = heap_raw.data();
         }
-        if (vkGetQueryPoolResults(g_vk->device(), g_ts_pool, first_slot, static_cast<uint32_t>(run),
-                                  run * 2 * sizeof(uint64_t), raw, 2 * sizeof(uint64_t),
-                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != VK_SUCCESS) {
-            return;  // slot reused or not written: skip this command buffer
-        }
+        std::fill(raw, raw + run * 2, 0);
+        const VkResult res = vkGetQueryPoolResults(g_vk->device(), g_ts_pool, first_slot, static_cast<uint32_t>(run),
+                                                   run * 2 * sizeof(uint64_t), raw, 2 * sizeof(uint64_t),
+                                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (res != VK_SUCCESS && res != VK_NOT_READY) return;
         for (size_t k = 0; k < run; ++k) {
-            if (raw[k * 2 + 1] == 0) return;
+            written[i + k] = raw[k * 2 + 1] != 0;
             ts[i + k] = raw[k * 2] & g_ts_mask;
         }
         i += run;
     }
+    static FaultPoints s_points;
+    const auto slack = static_cast<uint64_t>(1e6 / g_ts_period_ns);  // 1 ms
+    if (const size_t at = s_points.look(ts.data(), written.data(), ts.size(), slack); at != ts.size()) {
+        name_fault_point(submit_seq, seqs, at);  // or a slot was reused: no times to take either way
+        const uint64_t seen_at = g_fault_seen_at.load(std::memory_order_relaxed);
+        if (at == 0 && seen_at != 0 && submit_seq > seen_at + 1 && submit_seq - seen_at < 256) s_points.begin_anew();
+        return;
+    }
+    if (only_faults) return;
     auto span_ms = [](uint64_t a, uint64_t b) {
         return b >= a ? static_cast<double>(b - a) * g_ts_period_ns * 1e-6 : 0.0;
     };
@@ -1100,7 +1140,7 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
 
 // cb_commit, right after trace_submit(): the just-submitted command buffer's breadcrumbs become its
 // timestamp list, read back by gpu_timing_collect() on completion.
-void gpu_timing_note_submit(uint64_t submit_seq) {
+void gpu_timing_note_submit(uint64_t submit_seq, bool only_faults) {
     if (g_ts_pool == VK_NULL_HANDLE) return;
     std::vector<uint32_t> seqs;
     {
@@ -1110,7 +1150,7 @@ void gpu_timing_note_submit(uint64_t submit_seq) {
     }
     if (seqs.size() < 2) return;
     std::lock_guard lock(g_ts_mtx);
-    g_ts_pending[submit_seq] = std::move(seqs);
+    g_ts_pending[submit_seq] = {std::move(seqs), only_faults};
 }
 
 // GPU address of the indirect arguments of a dispatchIndirect breadcrumb (0 = none), guarded by g_trace_mtx.
@@ -1724,14 +1764,19 @@ std::vector<std::string> lost_pipelines() {
 // Completion thread, after command buffer `seq`: has the GPU faulted, the kernel got over it and the driver not been told?
 // The work of the first three such faults is named (with GPU breadcrumbs), later ones get a short line. Android only: the
 // Linux host has no hook under its driver.
-std::atomic<int64_t> g_fault_seen_ns{0};  // when the last one was seen (split_heavy_compute_update)
 #if defined(__ANDROID__)
 void look_for_survived_faults(uint64_t seq) {
     static uint64_t s_seen = 0;
     const uint64_t n = vk::custom_driver_faults_survived();
     if (n == s_seen) return;
     s_seen = n;
+    g_faults_seen.store(n, std::memory_order_relaxed);
     g_fault_seen_ns.store(mono_now_ns(), std::memory_order_relaxed);
+    g_fault_seen_at.store(seq, std::memory_order_relaxed);
+    if (n <= 64) {
+        const std::string place = vk::kernel_fault_place();
+        if (!place.empty()) MLR_LOGE("MLR_MTL", "GPU fault %llu, by the kernel: %s", static_cast<unsigned long long>(n), place.c_str());
+    }
     if (n > 3 && (n & (n - 1)) != 0) {
         if (n <= 64) {
             MLR_LOGE("MLR_MTL", "GPU fault %llu of this run, seen when command buffer #%llu was done",

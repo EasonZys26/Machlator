@@ -36,6 +36,9 @@ uint64_t custom_driver_heap_settle();
 // GPU faults the kernel got over and the custom driver was not told of (kgsl_state.hpp): the game goes on, what the GPU
 // had left to do in the submission that faulted is missing. Any thread, one call and one atomic load.
 uint64_t custom_driver_faults_survived();
+// The last GPU fault as the kernel counts it, for the log: how many the driver's context has had, in which of its submissions
+// the last one was and how far the GPU is. Empty: not known.
+std::string kernel_fault_place();
 
 // After a DEVICE_LOST on a custom driver (Turnip has no VK_EXT_device_fault): logs the page faults the kernel kept for
 // the driver's contexts and returns their addresses. Empty result with a log line when there is nothing to report.

@@ -344,13 +344,41 @@ struct KgslFaultReport {
 };
 constexpr unsigned long kIoctlGetFaultReport = _IOWR(0x09, 0x5E, KgslFaultReport);
 constexpr uint32_t kFaultTypePagefault = 1;
+// The contexts log_kgsl_state found faults in: all there is to ask when the driver's own calls are not seen (Qualcomm's).
+std::vector<VkHookKgslContext> g_faulted;
 }  // namespace
+
+std::string kernel_fault_place() {
+    if (!g_hook_contexts) return {};
+    VkHookKgslContext ctx[kVkHookMaxKgslContexts];
+    const int n = g_hook_contexts(ctx, kVkHookMaxKgslContexts);
+    std::string out;
+    for (int i = 0; i < n; ++i) {
+        kgsl::ContextFaults f{};
+        kgsl::ContextProperty p{reinterpret_cast<uint64_t>(&f), sizeof(f), kgsl::kContextPropFaults, ctx[i].id};
+        kgsl::DeviceGetProperty q{kgsl::kPropContextProperty, &p, sizeof(p)};
+        if (ioctl(ctx[i].fd, kgsl::kGetProperty, &q) != 0 || f.faults <= 0) continue;
+        kgsl::ReadTimestamp done{ctx[i].id, kgsl::kFinished, 0}, queued{ctx[i].id, kgsl::kQueued, 0};
+        if (ioctl(ctx[i].fd, kgsl::kReadTimestamp, &done) != 0 || ioctl(ctx[i].fd, kgsl::kReadTimestamp, &queued) != 0) continue;
+        char one[160];
+        std::snprintf(one, sizeof(one), "%scontext %u has had %d, the last in submission %u (%d behind the last finished one, %d "
+                      "behind the last queued one)", out.empty() ? "" : "; ", ctx[i].id, f.faults, f.timestamp,
+                      kgsl::behind(done.timestamp, f.timestamp), kgsl::behind(queued.timestamp, f.timestamp));
+        out += one;
+    }
+    return out;
+}
 
 std::vector<uint64_t> log_kgsl_faults() {
     std::vector<uint64_t> out;
-    if (!g_hook_contexts) return out;
     VkHookKgslContext ctx[kVkHookMaxKgslContexts];
-    const int n = g_hook_contexts(ctx, kVkHookMaxKgslContexts);
+    int n = g_hook_contexts ? g_hook_contexts(ctx, kVkHookMaxKgslContexts) : 0;
+    if (n == 0) {
+        for (const VkHookKgslContext& c : g_faulted) {
+            if (n < kVkHookMaxKgslContexts) ctx[n++] = c;
+        }
+    }
+    if (n == 0) return out;
     int lost = 0;
     for (int i = 0; i < n; ++i) {
         KgslFault f{};
@@ -432,6 +460,7 @@ void log_kgsl_state() {
     }
     if (fds.empty()) return;  // not an Adreno
     int contexts = 0, faulted = 0, error = 0;
+    g_faulted.clear();
     std::vector<bool> seen(kgsl::kMaxContextId + 1);  // a duplicated descriptor answers for the same contexts
     for (const int fd : fds) {
         for (uint32_t id = 1; id <= kgsl::kMaxContextId; ++id) {
@@ -462,6 +491,10 @@ void log_kgsl_state() {
                 continue;
             }
             ++faulted;
+            VkHookKgslContext c{};
+            c.fd = fd;
+            c.id = id;
+            g_faulted.push_back(c);
             char where[64] = "";
             if (known) {
                 std::snprintf(where, sizeof(where), " (%d before the last queued one)",

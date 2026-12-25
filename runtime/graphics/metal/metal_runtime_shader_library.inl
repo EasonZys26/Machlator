@@ -244,12 +244,14 @@ uint32_t vk_color_format_numeric_kind(VkFormat f) {
 
 // The fragment stage of a depth-only pipeline whose game gave it none, or one that writes only colours: on Turnip an empty
 // function, so that the driver drops what the vertex function puts out for it (metal_runtime_empty_fragment.hpp). False: the
-// pipeline goes without the stage. MACHLATOR_EMPTY_FRAGMENT=0: always, as up to 0.6.6.
+// pipeline goes without the stage. Only with MACHLATOR_EMPTY_FRAGMENT=1 since 2026-12-24: Assassin's Creed Shadows had 2 - 5 GPU
+// faults in a thousand frames with it, most in the command buffer of the shadows, and 0 - 2 without, for less than 1 ms a frame.
+// That it is the cause is not proven.
 bool empty_fragment_stage(VkPipelineShaderStageCreateInfo& stage) {
     static const VkShaderModule s_module = [] {
         const char* e = std::getenv("MACHLATOR_EMPTY_FRAGMENT");
         VkShaderModule m = VK_NULL_HANDLE;
-        if (g_vk->is_mesa_turnip() && !(e && *e == '0')) {
+        if (g_vk->is_mesa_turnip() && e && *e && *e != '0') {
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             smci.codeSize = sizeof(kEmptyFragment);
             smci.pCode = kEmptyFragment;

@@ -106,8 +106,11 @@ void* queue_command_buffer(MlrMTLCommandQueue* queue, objc::SEL) {
                                  &mb, 0, nullptr, 0, nullptr);
             count_barrier(kBarCbStart);
         }
-        cb->profiled = g_bc_forensic ||
-                       (g_present_count.load(std::memory_order_relaxed) % kProfileEvery) == 0;
+        const bool sampled = g_bc_forensic || (g_present_count.load(std::memory_order_relaxed) % kProfileEvery) == 0;
+        cb->timed_for_faults = !sampled && g_ts_pool != VK_NULL_HANDLE &&
+                               watch_for_faults(mono_now_ns(), g_fault_seen_ns.load(std::memory_order_relaxed),
+                                                g_faults_named.load(std::memory_order_relaxed));
+        cb->profiled = sampled || cb->timed_for_faults;
         breadcrumb(cb, cb->cmd, "command buffer start");  // GPU timing reference point
 
         // render_done_sem is created lazily in cb_commit only when cb->pending_present != nullptr.
