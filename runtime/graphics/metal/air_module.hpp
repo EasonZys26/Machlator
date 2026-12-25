@@ -111,8 +111,10 @@ struct AirInst {
     // BINOP: LLVM's optional flags operand, low byte (add / sub / mul / shl: 1 = nuw, 2 = nsw; div / shr: 1 = exact;
     // float ops: fast-math bits). 0 when the record has none. lower_binop's (x * C) / C fold needs nsw / nuw here.
     uint8_t binop_flags = 0;
-    // CMP2, unsigned < or >= on i32: the most the right side can be (bound_loop_exits); the test is made against it too. 0: none.
+    // CMP2, unsigned < or >= on i32, a loop's test (bound_loop_exits): the most the right side can be, the test is made against
+    // it too (0: none), and whether the driver's compiler must not see that it could write the test as "equal" again.
     uint32_t exit_bound = 0;
+    bool exit_opaque = false;
     SmallVec<uint32_t, 4> args;
     SmallVec<uint32_t, 2> indices;  // extractval/insertval
     std::vector<std::pair<int64_t, uint32_t>> phi_incoming;  // (signed val/rel, bb)

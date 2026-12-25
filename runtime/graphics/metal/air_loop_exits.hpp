@@ -10,8 +10,16 @@
 // So `i + 1 == n` becomes `i + 1 >= n` where the counter starts at 0 and goes up by one, every turn makes the test and n does
 // not change inside the loop: the counter takes 1, 2, 3 ... and meets n first either way, for any n but 0. With n = 0 the
 // loop as written makes 2^32 turns; now it makes one. And where the count is a value with a mask of its own, `x & 255`, the
-// loop also ends at the mask, so a wrong count cannot carry it on either. Neither changes a result; the first costs nothing,
-// the second two instructions a turn.
+// loop also ends at the mask, so a wrong count cannot carry it on either.
+//
+// 0.6.17 and 0.6.18 wrote just that, and two such phones had the same faults (140 and 35, 2026-12-25): frames of 0.74 s, and
+// the far addresses again about five million turns into the loop. Arm's compiler cannot be looked into, but LLVM 19 at -O2
+// takes such a test out: n is `x & 255`, so a test against 255 says nothing new, and a loop whose count is known gets the
+// test "equal", the very loop of before. So the counter goes into the test together with a zero the compiler cannot know
+// (`AirLowering::loop_zero`, the low bits of an address that comes with the push constants), and the mask is tested by bits
+// of its own, not against the same number: `(i ^ zero) >= n` or `(i & (~255 ^ zero)) != 0`. LLVM keeps both. No result
+// changes; four or five instructions a turn, in a loop that reads dozens of words each turn. Only where the count is not a
+// constant: a loop of four turns is unrolled as it was.
 #pragma once
 
 #include <cstdint>
@@ -92,6 +100,7 @@ inline uint32_t bound_loop_exits(AirModule& mod) {
             bool stepped = false;
             if (counter(cmp.args[0], stepped) != nullptr && cmp.exit_bound == 0) {
                 cmp.exit_bound = mask_of(cmp.args[1]);
+                cmp.exit_opaque = cmp.exit_bound != 0;
                 changed += cmp.exit_bound != 0;
             }
             continue;
@@ -157,6 +166,7 @@ inline uint32_t bound_loop_exits(AirModule& mod) {
             cmp.args[0] = next;
             cmp.args[1] = count;
             cmp.exit_bound = mask_of(count);
+            cmp.exit_opaque = !known;
             ++changed;
             break;
         }

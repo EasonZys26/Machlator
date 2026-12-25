@@ -26,7 +26,7 @@ is written to the log by name.
 
 ## Status
 
-Early development. Developed and tested on a single phone: **OPPO K13 Turbo Pro** (Snapdragon 8s Gen 4, Adreno 825,
+Early development. Developed and tested mostly on one phone: **OPPO K13 Turbo Pro** (Snapdragon 8s Gen 4, Adreno 825,
 Android 16, 12 GB RAM, not rooted). Expect crashes, graphical errors, long first starts while shaders compile, heat,
 and changes between versions.
 
@@ -105,17 +105,18 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   "Bundle id" in the game's **Details**):
   `am start -n com.K1rAQu.Machlator/com.K1rAQu.Machlator.LaunchGameActivity -e game_id <id>`
   (the part before the `/` is the package name of the APK you installed, see **Install and update** below)
-- English, Ukrainian and Russian interface.
+- English, Ukrainian, Russian, Spanish and Brazilian Portuguese interface.
 
 ## Requirements
 
 **Phone**
 
 - Android 12 or newer (API 31+), 64-bit ARM (arm64-v8a). No root needed.
-- A Snapdragon SoC with an **Adreno 7xx or 8xx** GPU and Vulkan 1.3. Adreno 825 (Snapdragon 8s Gen 4) is the only
-  tested GPU. **Mali** has basic, experimental support: Resident Evil Village reaches its scenes on a Mali-G68 with a
-  PanVK driver, slowly, and stops there on the phone's own driver. Xclipse and PowerVR have not been tried.
-- RAM: 12 GB is the only tested size. 8 GB phones may run lighter games; big games can be closed by the system for
+- A Snapdragon SoC with an **Adreno 7xx or 8xx** GPU and Vulkan 1.3. Adreno 825 (Snapdragon 8s Gen 4) and
+  Adreno 840 (Snapdragon 8 Elite Gen 5) are the ones we test on. **Mali** has basic, experimental support: in players'
+  logs from a Mali-G720, Resident Evil Village ran at 13-30 FPS, with errors in the picture. **Xclipse** works with a
+  RADV driver: a player ran Cyberpunk 2077 on a Galaxy S24 FE. PowerVR has not been tried.
+- RAM: 12 and 16 GB are the tested sizes. 8 GB phones may run lighter games; big games can be closed by the system for
   lack of memory. What to turn on for that: [Phones with 8 or 12 GB of RAM](#phones-with-8-or-12-gb-of-ram).
 - Free storage for the games, plus room for the shader cache (several GB for large games). The games can be on a USB
   drive or a memory card; the shader cache stays in the phone's own storage.

@@ -687,6 +687,10 @@ private:
     bool zext_by_join{};
     uint32_t zext_u64(uint32_t v32);
     uint32_t null_lo{}, null_hi{};
+    // A u32 that is 0 at run time and that the driver's compiler cannot know (air_loop_exits.hpp); 0: the shader has no loop
+    // that needs it.
+    uint32_t loop_zero{};
+    bool loop_zero_wanted{};
     // Dynamic offsets from a guarded root (GEP with a runtime index) are added as a 32-bit word index masked by the
     // root's guard_mask instead of a second full guard on the 64-bit sum: a redirected root keeps at most
     // 4 * kDynNullWordMask bytes of dynamic offset, so root + dyn + const stays below kWriteSinkOffset.

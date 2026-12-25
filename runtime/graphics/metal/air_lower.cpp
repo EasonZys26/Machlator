@@ -390,7 +390,7 @@ bool AirLowering::begin() {
     retype_scratch_allocas(mod);
     promote_const_buffer_allocas(mod, fn.name);
     hoist_uniform_constant_loads(mod, fn.name, fn.stage == ShaderStage::Compute);
-    if (loop_exit_bounds()) bound_loop_exits(mod);
+    if (loop_exit_bounds()) loop_zero_wanted = bound_loop_exits(mod) != 0;
     // MLR_MESH_BEGIN
     if (mesh_kind != MeshKind::None && !mesh_plan()) return false;
     if (mesh_kind != MeshKind::None) lp_inst_of_val.clear();  // def_of: the plan moved the instructions

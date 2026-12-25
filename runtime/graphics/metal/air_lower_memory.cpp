@@ -3520,6 +3520,10 @@ void AirLowering::setup_memory_guard() {
     split_by_bitcast = u64_split_by_bitcast_ok();
     zext_by_join = !split_by_bitcast && !(translator_ab() & kTranslatorAbLegacyAddr64);
     split_u64(null_bda, null_lo, null_hi);
+    if (loop_zero_wanted) {  // the low bits of an address on a 1 MiB boundary, or of 0
+        loop_zero = spv.alloc_id();
+        spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, loop_zero, null_lo, spv.const_u32((1u << 20) - 1)});
+    }
     static_assert(0x7FFFFu + 4u * kDynNullWordMask + kMaxGuardedOffsetDyn < kWriteSinkOffset,
                   "dynamic guarded offsets must stay in the null buffer's zero region");
 }

@@ -465,7 +465,8 @@ bool ensure_bindless_infra() {
     set_aligned_word_loads(g_vk->gpu().mali());  // Mali: vector loads need the alignment stated
     set_loop_exit_bounds(g_vk->gpu().mali());
     if (g_vk->gpu().mali()) {
-        MLR_LOGI(kTag, "Loops over a counted number of things (Mali): end when the count is reached or passed");
+        MLR_LOGI(kTag, "Loops over a counted number of things (Mali): end when the count is reached or passed, by a test the "
+                       "driver's compiler cannot take out");
         // PanVK spills what is loaded at the top of a shader (metal_shaders.hpp set_const_hoist). What Arm's own compiler
         // does with it is not known: the loads stay as they were there, and the launcher has a switch to compare.
         const bool panvk = g_vk->gpu().panvk();

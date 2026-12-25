@@ -651,10 +651,21 @@ void AirLowering::lower_cmp(const AirInst& inst) {
             b = extend_sign(b, mod.values[inst.args[0]].type_id);
         }
         if (spv_op != 0) {
-            res = cmp_op(spv_op, {a, b});
-            if (inst.exit_bound != 0) {  // air_loop_exits.hpp: b is never more than this
-                const uint32_t at_bound = cmp_op(spv_op, {a, spv.const_u32(inst.exit_bound)});
-                res = cmp_op(pred == 36 /* ICMP_ULT */ ? 167 /* OpLogicalAnd */ : 166 /* OpLogicalOr */, {res, at_bound});
+            const bool opaque = inst.exit_opaque && loop_zero != 0;  // air_loop_exits.hpp: a loop's counter against its count
+            const auto word_op = [&](uint16_t opcode, uint32_t x, uint32_t y) {
+                const uint32_t r = spv.alloc_id();
+                spv.emit_op(opcode, {t_u32, r, x, y});
+                return r;
+            };
+            res = cmp_op(spv_op, {opaque ? word_op(198 /* OpBitwiseXor */, a, loop_zero) : a, b});
+            if (uint32_t most = inst.exit_bound; opaque && most != 0) {  // b is never more than this
+                for (uint32_t s = 1; s < 32; s <<= 1) most |= most >> s;  // ... nor has it a bit above these
+                if (most != ~0u) {
+                    const uint32_t above = word_op(199 /* OpBitwiseAnd */, a, word_op(198, spv.const_u32(~most), loop_zero));
+                    const bool below = pred == 36 /* ICMP_ULT */;
+                    const uint32_t bound = cmp_op(below ? 170 /* OpIEqual */ : 171 /* OpINotEqual */, {above, spv.const_u32(0)});
+                    res = cmp_op(below ? 167 /* OpLogicalAnd */ : 166 /* OpLogicalOr */, {res, bound});
+                }
             }
         } else if (pred == 0 /* FCMP_FALSE */ || pred == 15 /* FCMP_TRUE */) {
             const uint32_t c = spv.const_bool(pred == 15);

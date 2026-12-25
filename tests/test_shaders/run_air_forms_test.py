@@ -393,10 +393,11 @@ def loops_kernel() -> Kernel:
     """Loops that end when their counter is equal to a count: the same results whether that test is written as "equal" or, for
     drivers that lose the exact number (MLR_CORPUS_LOOP_EXITS), as "reached or passed"."""
     k = Kernel()
-    for i, (count, mask, step) in enumerate([(1, 255, 3), (17, 255, 1), (0x105, 255, 2), (40, 63, 5)]):
+    # mask None: the count as it is, which says nothing about how large it can be; 0x3C: a mask with a hole.
+    for i, (count, mask, step) in enumerate([(1, 255, 3), (17, 255, 1), (0x105, 255, 2), (40, 63, 5), (300, None, 1), (0x7C, 0x3C, 1)]):
         n = k.load("i32", struct.pack("<I", count))
-        times = count & mask
-        k.body += f"""  %n{i} = and i32 {n}, {mask}
+        times = count if mask is None else count & mask
+        k.body += f"""  %n{i} = {f"or i32 {n}, 0" if mask is None else f"and i32 {n}, {mask}"}
   br label %loop{i}
 loop{i}:
   %i{i} = phi i32 [ 0, %{"entry" if i == 0 else f"end{i - 1}"} ], [ %j{i}, %loop{i} ]
@@ -408,6 +409,69 @@ loop{i}:
   br i1 %c{i}, label %end{i}, label %loop{i}
 end{i}:""".splitlines()
         k.store("i32", f"%t{i}", f"a loop of {times} turns", "I", [step * times * (times - 1) // 2])
+    # Tested before each turn: no turn at all for a count of 0.
+    for i, (count, mask) in enumerate([(0x300, 255), (9, 255), (255, 255)]):
+        n = k.load("i32", struct.pack("<I", count))
+        times = count & mask
+        before = "end5" if i == 0 else f"fend{i - 1}"
+        k.body += f"""  %fn{i} = and i32 {n}, {mask}
+  br label %for{i}
+for{i}:
+  %fi{i} = phi i32 [ 0, %{before} ], [ %fj{i}, %turn{i} ]
+  %fs{i} = phi i32 [ 0, %{before} ], [ %ft{i}, %turn{i} ]
+  %fc{i} = icmp ult i32 %fi{i}, %fn{i}
+  br i1 %fc{i}, label %turn{i}, label %fend{i}
+turn{i}:
+  %ft{i} = add i32 %fs{i}, %fi{i}
+  %fj{i} = add nuw nsw i32 %fi{i}, 1
+  br label %for{i}
+fend{i}:""".splitlines()
+        k.store("i32", f"%fs{i}", f"a loop of {times} turns, tested first", "I", [times * (times - 1) // 2])
+    # A screen cell's lights, as Resident Evil Village's PS_Forward has them: the cell is start << 8 | count, each word of its
+    # list has a bit a light, a word of 0 is passed over, and a cell without words is not looked at.
+    words = [0x80000001, 0, 0x00010100, 0, 6, 1 << 17]
+    k.decls["air.ctz.i32"] = "declare i32 @air.ctz.i32(i32)"
+    lists = len(k.input)
+    k.input += struct.pack(f"<{len(words)}I", *words).ljust(-len(words) * 4 // SLOT * -SLOT, b"\0")
+    for i, (start, count) in enumerate([(0, 6), (2, 3), (1, 1), (4, 0)]):
+        p = k.name()
+        k.body.append(f"  {p} = getelementptr inbounds i8, ptr addrspace(1) %in, i64 {lists}")
+        cell = k.load("i32", struct.pack("<I", start << 8 | count))
+        before = "fend2" if i == 0 else f"lend{i - 1}"
+        k.body += f"""  %ln{i} = and i32 {cell}, 255
+  %lf{i} = lshr i32 {cell}, 8
+  %lz{i} = icmp eq i32 %ln{i}, 0
+  br i1 %lz{i}, label %lend{i}, label %word{i}
+word{i}:
+  %li{i} = phi i32 [ 0, %{before} ], [ %lj{i}, %next{i} ]
+  %ls{i} = phi i32 [ 0, %{before} ], [ %lt{i}, %next{i} ]
+  %la{i} = add i32 %li{i}, %lf{i}
+  %lx{i} = zext i32 %la{i} to i64
+  %lp{i} = getelementptr inbounds i32, ptr addrspace(1) {p}, i64 %lx{i}
+  %lw{i} = load i32, ptr addrspace(1) %lp{i}, align 4
+  %lq{i} = icmp eq i32 %lw{i}, 0
+  %lh{i} = shl i32 %li{i}, 5
+  br i1 %lq{i}, label %next{i}, label %bit{i}
+bit{i}:
+  %bw{i} = phi i32 [ %lw{i}, %word{i} ], [ %br{i}, %bit{i} ]
+  %bs{i} = phi i32 [ %ls{i}, %word{i} ], [ %bt{i}, %bit{i} ]
+  %bi{i} = call i32 @air.ctz.i32(i32 %bw{i})
+  %bl{i} = add i32 %bi{i}, %lh{i}
+  %b1{i} = add i32 %bl{i}, 1
+  %bt{i} = add i32 %bs{i}, %b1{i}
+  %bm{i} = add i32 %bw{i}, -1
+  %br{i} = and i32 %bw{i}, %bm{i}
+  %bz{i} = icmp eq i32 %br{i}, 0
+  br i1 %bz{i}, label %next{i}, label %bit{i}
+next{i}:
+  %lt{i} = phi i32 [ %ls{i}, %word{i} ], [ %bt{i}, %bit{i} ]
+  %lj{i} = add nuw nsw i32 %li{i}, 1
+  %lc{i} = icmp eq i32 %lj{i}, %ln{i}
+  br i1 %lc{i}, label %lend{i}, label %word{i}
+lend{i}:
+  %lr{i} = phi i32 [ 0, %{before} ], [ %lt{i}, %next{i} ]""".splitlines()
+        want = sum(turn * 32 + bit + 1 for turn in range(count) for bit in range(32) if words[start + turn] >> bit & 1)
+        k.store("i32", f"%lr{i}", f"the lights of {count} words from {start} on", "I", [want])
     return k
 
 

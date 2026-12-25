@@ -220,7 +220,8 @@ bool aligned_word_loads();
 void set_const_hoist(bool on);
 bool const_hoist();
 // Counted loops end at or past their count, not only at it (air_loop_exits.hpp): a counter that a driver's compiler got wrong
-// once makes one more turn instead of millions. Same results. On for Arm Mali, where Resident Evil Village's light loop ran on;
+// once makes one more turn instead of millions. Same results, and the test is written so that the compiler has to keep it. On
+// for Arm Mali, where Resident Evil Village's light loop ran on;
 // a cache variant of its own (_q1048576). Set before the first shader is translated.
 void set_loop_exit_bounds(bool on);
 bool loop_exit_bounds();
