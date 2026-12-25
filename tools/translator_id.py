@@ -17,6 +17,9 @@ and what was made from source goes; when only the first does, what is known of t
 The mesh parts (files with "mesh" in their name, lines between "// MLR_MESH_BEGIN" and "// MLR_MESH_END" in the others) do not
 count in the first number: they must not change what the other stages get, so a change there need not empty the shader cache
 of games without mesh shaders. Their own number is in the cache keys of mesh and object functions.
+
+Lines between "// MLR_ADDR_BEGIN" and "// MLR_ADDR_END" count nowhere: they act only with drivers whose buffers have high
+addresses (AMD's RADV), and the cache entries made there carry a number raised by hand (kHighAddressForm in metal_shaders.hpp).
 """
 
 from __future__ import annotations
@@ -29,19 +32,25 @@ from pathlib import Path
 METAL = Path(__file__).resolve().parents[1] / "runtime" / "graphics" / "metal"
 
 
-def split_mesh(text: bytes, name: str) -> tuple[bytes, bytes]:
-    """The lines outside and inside the MLR_MESH marks (the marks belong to the inside)."""
-    out, mesh, inside = [], [], False
+def split_marked(text: bytes, name: str, what: str) -> tuple[bytes, bytes]:
+    """The lines outside and inside the marks "// <what>_BEGIN" and "// <what>_END" (the marks belong to the inside)."""
+    begin, end = f"// {what}_BEGIN".encode(), f"// {what}_END".encode()
+    out, marked, inside = [], [], False
     for line in text.splitlines(keepends=True):
         mark = line.strip()
-        if mark in (b"// MLR_MESH_BEGIN", b"// MLR_MESH_END") and inside == (mark == b"// MLR_MESH_BEGIN"):
-            raise ValueError(f"{name}: MLR_MESH marks do not pair")
-        inside = inside or mark == b"// MLR_MESH_BEGIN"
-        (mesh if inside else out).append(line)
-        inside = inside and mark != b"// MLR_MESH_END"
+        if mark in (begin, end) and inside == (mark == begin):
+            raise ValueError(f"{name}: {what} marks do not pair")
+        inside = inside or mark == begin
+        (marked if inside else out).append(line)
+        inside = inside and mark != end
     if inside:
-        raise ValueError(f"{name}: MLR_MESH_BEGIN without an end")
-    return b"".join(out), b"".join(mesh)
+        raise ValueError(f"{name}: {what}_BEGIN without an end")
+    return b"".join(out), b"".join(marked)
+
+
+def split_mesh(text: bytes, name: str) -> tuple[bytes, bytes]:
+    """The lines outside and inside the MLR_MESH marks."""
+    return split_marked(text, name, "MLR_MESH")
 
 
 INCLUDE = re.compile(rb'^\s*#\s*include\s*"([^"]+)"', re.M)
@@ -50,8 +59,8 @@ MSL_ALSO = ("air_layout.cpp",)
 
 
 def sources() -> dict[str, bytes]:
-    """The translator's files by name, line endings normalised."""
-    return {p.name: p.read_bytes().replace(b"\r\n", b"\n") for p in sorted(METAL.iterdir())
+    """The translator's files by name, line endings normalised, without the lines that count nowhere."""
+    return {p.name: split_marked(p.read_bytes().replace(b"\r\n", b"\n"), p.name, "MLR_ADDR")[0] for p in sorted(METAL.iterdir())
             if p.is_file() and p.suffix in (".cpp", ".hpp", ".inl", ".h") and not p.name.startswith("metal_runtime")}
 
 

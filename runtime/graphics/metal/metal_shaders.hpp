@@ -146,6 +146,19 @@ bool subgroup_clustered_supported();
 // the translator splits with OpUConvert and a 32-bit shift. Like the flag above it selects a cache variant.
 void set_u64_split_by_bitcast_ok(bool ok);
 bool u64_split_by_bitcast_ok();
+// MLR_ADDR_BEGIN
+// Whether the driver's buffers lie in the upper half of the address space, at 0xffff8000'00000000 and above. AMD's do with
+// RADV: desktop cards on Linux and Samsung's Xclipse. The address guard took every such address for a wild pointer, all
+// reads gave zero, and the picture stayed black (issues 37 and 76). The runtime sets it at its first buffer, before any
+// shader is translated. A cache variant of its own, "_h<kHighAddressForm>".
+//
+// The lines between the MLR_ADDR marks count in none of the translator's numbers (tools/translator_id.py), as they change
+// nothing for other drivers. So: raise kHighAddressForm whenever a change between the marks changes a shader.
+constexpr uint32_t kHighAddressForm = 1;
+constexpr uint32_t kHighAddressWord = 0xFFFF8000u;  // the upper word of the lowest such address
+void set_high_buffer_addresses(bool high);
+bool high_buffer_addresses();
+// MLR_ADDR_END
 
 // Whether a subgroup broadcast may name a lane that is not running. Reading the first lane of each 32-lane half of
 // the wave (air.simd_broadcast_first / simd_shuffle of ctz(ballot) in the light-list "waterfall" loops) does that

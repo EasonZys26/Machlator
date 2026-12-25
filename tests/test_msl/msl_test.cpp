@@ -2577,6 +2577,48 @@ fragment float4 other_form(In in [[stage_in]], texture2d<float> t [[texture(0)]]
     set_helper_texel_reads(false);
     EXPECT_NE(forms[0], forms[1]);
 }
+// Buffers in the upper half of the address space (AMD's RADV, issues 37 and 76): the pointer guard lets exactly those
+// through, and with the switch off again the words are the ones from before.
+TEST(AddressGuard, HighBufferAddresses) {
+    const std::string src = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Args { device const float4* a; device float4* b; };
+kernel void f(device const Args& args [[buffer(0)]], device const uint* idx [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    args.b[idx[i]] = args.a[i] * 2.0f;
+}
+)";
+    std::vector<uint32_t> low, high, again;
+    std::string suffix[3];
+    int k = 0;
+    for (std::vector<uint32_t>* out : {&low, &high, &again}) {
+        air::AirModule mod;
+        MetallibFunction fn;
+        std::string err;
+        ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, mod, fn, err)) << err;
+        set_high_buffer_addresses(k == 1);
+        suffix[k++] = shader_variant_suffix();
+        const std::string why = lower_and_write(k == 2 ? "address_guard_high" : "address_guard_low", fn, mod, *out);
+        set_high_buffer_addresses(false);
+        ASSERT_EQ(why, "");
+    }
+    EXPECT_EQ(low, again);
+    EXPECT_NE(low, high);
+    EXPECT_EQ(suffix[0], suffix[2]);
+    EXPECT_NE(suffix[0], suffix[1]);
+    const auto compares = [](const std::vector<uint32_t>& w, uint32_t value) {  // OpUGreaterThanEqual x, constant `value`
+        uint32_t constant = 0;
+        int n = 0;
+        for (size_t at = 5; at < w.size() && (w[at] >> 16) != 0; at += w[at] >> 16) {
+            const uint32_t op = w[at] & 0xFFFFu;
+            if (op == 43 /* OpConstant */ && (w[at] >> 16) == 4 && w[at + 3] == value) constant = w[at + 2];
+            if (op == 174 && constant != 0 && w[at + 4] == constant) ++n;
+        }
+        return n;
+    };
+    EXPECT_EQ(compares(low, kHighAddressWord), 0);
+    EXPECT_GE(compares(high, kHighAddressWord), 3);  // args, args.a or idx, and the store through args.b
+}
 // as_type in the value of a program-scope constant: how Unity writes a Direct3D shader's table of integers (issue 120)
 TEST(MslConstants, AsTypeInAConstantTable) {
     const std::string head = "#include <metal_stdlib>\nusing namespace metal;\n";

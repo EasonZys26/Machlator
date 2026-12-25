@@ -1265,6 +1265,9 @@ std::string disk_cache_dir() {
 // group reductions differs between the two settings, so the two variants have separate cache entries.
 std::atomic<bool> g_subgroup_clustered{true};
 std::atomic<bool> g_u64_bitcast_split{true};
+// MLR_ADDR_BEGIN
+std::atomic<bool> g_high_addresses{false};
+// MLR_ADDR_END
 std::atomic<bool> g_sg_inactive_unsafe{false};
 std::atomic<bool> g_ubo_cbuffers{false};
 std::atomic<bool> g_ubo_cbuffers_dyn_only{false};
@@ -1328,6 +1331,9 @@ std::string disk_cache_variant_suffix() {
     if (quirks != 0) n = std::snprintf(suffix, sizeof(suffix), "_q%d", quirks);
     if (env != 0) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_e%u", env);
     if (ab != 0) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_a%u", ab);
+    // MLR_ADDR_BEGIN
+    if (high_buffer_addresses()) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_h%u", kHighAddressForm);
+    // MLR_ADDR_END
     if (other_shader_form()) std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_f1");
     return suffix;
 }
@@ -1810,6 +1816,10 @@ bool subgroup_clustered_supported() { return g_subgroup_clustered.load(std::memo
 void set_u64_split_by_bitcast_ok(bool ok) { g_u64_bitcast_split.store(ok, std::memory_order_relaxed); }
 
 bool u64_split_by_bitcast_ok() { return g_u64_bitcast_split.load(std::memory_order_relaxed); }
+// MLR_ADDR_BEGIN
+void set_high_buffer_addresses(bool high) { g_high_addresses.store(high, std::memory_order_relaxed); }
+bool high_buffer_addresses() { return g_high_addresses.load(std::memory_order_relaxed); }
+// MLR_ADDR_END
 
 void set_subgroup_inactive_source_unsafe(bool unsafe) {
     g_sg_inactive_unsafe.store(unsafe, std::memory_order_relaxed);

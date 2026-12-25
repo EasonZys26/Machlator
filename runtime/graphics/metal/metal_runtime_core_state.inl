@@ -868,15 +868,24 @@ void register_buffer_range(uint64_t base, uint64_t size, std::string label, cons
                            vk::VkAllocatedBuffer* vkb = nullptr, MlrMTLBuffer* obj = nullptr) {
     if (!base || !size) return;
     // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
-    // buffer).
+    // buffer), or with a driver whose buffers lie in the upper half of the address space (RADV) all below that half. The
+    // first buffer tells: it is made before any shader is translated.
     constexpr uint64_t kMaxGuardedBda = 1ULL << 40;
-    if (base + size > kMaxGuardedBda) {
+    static const bool high = [base] {
+        const bool h = (base >> 32) >= kHighAddressWord;
+        set_high_buffer_addresses(h);
+        if (h) MLR_LOGI("MLR_MTL", "Buffer addresses lie in the upper half of the address space (the first at 0x%llx): the shaders' "
+                        "pointer guard is set for them", static_cast<unsigned long long>(base));
+        return h;
+    }();
+    if (high ? (base >> 32) < kHighAddressWord : base + size > kMaxGuardedBda) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGE("MLR_MTL", "Buffer '%s' at 0x%llx (+%llu) is above the shader pointer guard limit 0x%llx: "
-                     "shaders will read zeros from it (raise kWildAddrLimit in air_lower.hpp)",
+            MLR_LOGE("MLR_MTL", "Buffer '%s' at 0x%llx (+%llu) is outside the addresses the shaders' pointer guard lets through "
+                     "(%s 0x%llx): shaders will read zeros from it (addr_valid in air_lower_memory.cpp)",
                      label.c_str(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
-                     static_cast<unsigned long long>(kMaxGuardedBda));
+                     high ? "from" : "up to",
+                     static_cast<unsigned long long>(high ? uint64_t{kHighAddressWord} << 32 : kMaxGuardedBda));
         }
     }
     constexpr uint64_t kMinGuardedBda = 1ULL << 24;

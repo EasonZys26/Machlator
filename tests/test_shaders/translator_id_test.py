@@ -29,6 +29,11 @@ for n in ("air_lower.cpp", "air_decode.cpp", "air_lower_textures.cpp", "air_cfg_
     check(n, (True, False))
 for n in ("msl_to_air.hpp", "air_module.hpp", "air_layout.cpp", "metal_shaders.cpp", "metal_shaders.hpp", "constexpr_sampler.cpp"):
     check(n, (True, True))
+# The lines for high buffer addresses count nowhere, and none of them is left in what is counted.
+inside = sum(t.split_marked((t.METAL / n).read_bytes(), n, "MLR_ADDR")[1].count(b"\n") for n in files)
+counted = [n for n in files if b"MLR_ADDR_BEGIN" in files[n] or b"set_high_buffer_addresses" in files[n]]
+print(f"{'FAILED' if counted or not inside else 'ok'}: {inside} lines for high buffer addresses are left out {counted or ''}")
+failed += bool(counted) or not inside
 everything = t.general_files(files) | t.msl_files(files)
 left_out = sorted(n for n in files if n not in everything)
 print(f"{'FAILED' if left_out else 'ok'}: no file is in neither number {left_out or ''}")
