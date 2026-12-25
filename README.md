@@ -175,7 +175,7 @@ every setting below is on that game's screen and applies at its next start.
 | `MACHLATOR_SPARSE_HEAPS`: the game's memory heaps take only what is used. Experimental, Turnip only, for games without a profile that reserve far more than they fill (mostly Unreal Engine) | Debug → turn on Apply debug settings, then Logs and diagnostics → Runtime switches → Memory | if it still closes | on |
 
 No Man's Sky, RoboCop: Rogue City and Assassin's Creed Shadows have a memory profile: on a phone with 12 GB or less it is
-on by itself (textures of 512, 256 and 256), for Assassin's Creed Shadows on one with 16 GB as well. Set the textures and shadows in the game's own menu to low as well, and
+on by itself (textures of 512, 256 and 256), for Assassin's Creed Shadows on one with 16 GB as well (without "Memory only where it is used" there). Set the textures and shadows in the game's own menu to low as well, and
 close other apps before the start. 8 GB has not been tested on a real phone: the big games may still be closed there.
 
 Of the runtime switches, tick only that one to save memory, and untick it if the picture has glitches or the game hangs.
