@@ -135,8 +135,18 @@ std::once_flag g_writer_once;
 constexpr size_t kQueueWakeBytes = 64 * 1024;          // wake the writer early above this
 constexpr size_t kQueueSyncBytes = 4 * 1024 * 1024;    // producers drain themselves above this (writer stalled)
 
+// When what is written also goes to the storage. A phone that restarts by itself (a fault in the GPU's kernel driver, or no
+// memory left) loses what the system still held: both logs of issue 178 ended in zeros a quarter of a second after the game's
+// start. So the writer asks for it once a second in the first three minutes, where such restarts were seen, and every ten
+// seconds after that; not without new lines.
+std::atomic<bool> g_unsynced{false};
+constexpr std::chrono::seconds kSyncEvery{1}, kSyncEveryLater{10}, kSyncOftenFor{180};
+
 void write_batch(const std::string& file, const std::string& logcat, int fd) {
-    if (fd >= 0 && !file.empty()) write_all_fd(fd, file.data(), file.size());
+    if (fd >= 0 && !file.empty()) {
+        write_all_fd(fd, file.data(), file.size());
+        g_unsynced.store(true, std::memory_order_relaxed);
+    }
 #ifdef __ANDROID__
     for (size_t p = 0; p < logcat.size();) {
         const int prio = logcat_prio(static_cast<LogLevel>(logcat[p]));
@@ -167,22 +177,49 @@ void drain_queue() {
 
 // While lines come, the queue is written every 100 ms. After 100 ms without one the writer sleeps until the next line, and
 // writes that one 100 ms later like any other: a game that logs nothing wakes no thread (10 times a second until 0.5.89).
-// It does not sleep on right after a batch, so a steady log costs the threads that write it no wake-up call.
+// It does not sleep on right after a batch, so a steady log costs the threads that write it no wake-up call. Lines not yet on
+// the storage wake it once more, when their time has come.
 void writer_main() {
     pthread_setname_np(pthread_self(), "mlr-log");
+    using Clock = std::chrono::steady_clock;
     std::condition_variable& cv = queue_cv();
     const auto queued = []() -> size_t { return g_q_file.size() + g_q_logcat.size(); };
+    const Clock::time_point start = Clock::now();
+    Clock::time_point next_sync = start;
+    // No lock of the logger is held meanwhile: the storage may take long, and the crash handler does not wait for one.
+    const auto sync_if_due = [&] {
+        const Clock::time_point now = Clock::now();
+        if (now < next_sync || !g_unsynced.exchange(false, std::memory_order_relaxed)) return;
+        int fd = -1;
+        {
+            std::lock_guard wlock(g_write_mtx);  // the file is not closed meanwhile
+            if (const int log = g_log_fd.load(std::memory_order_acquire); log >= 0) fd = ::fcntl(log, F_DUPFD_CLOEXEC, 0);
+        }
+        if (fd >= 0) {
+            ::fdatasync(fd);
+            ::close(fd);
+        }
+        next_sync = Clock::now() + (now - start < kSyncOftenFor ? kSyncEvery : kSyncEveryLater);
+    };
     for (;;) {
         {
             std::unique_lock lock(g_q_mtx);
             cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return queued() >= kQueueWakeBytes; });
             if (queued() == 0) {
                 g_writer_idle = true;
-                cv.wait(lock, [] { return !g_writer_idle; });
+                const auto woken = [] { return !g_writer_idle; };
+                if (!g_unsynced.load(std::memory_order_relaxed)) {
+                    cv.wait(lock, woken);
+                } else if (!cv.wait_until(lock, next_sync, woken)) {
+                    g_writer_idle = false;
+                    lock.unlock();
+                    sync_if_due();
+                }
                 continue;
             }
         }
         drain_queue();
+        sync_if_due();
     }
 }
 

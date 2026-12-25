@@ -1,6 +1,10 @@
 // Lines logged before the log file is open (logger.cpp), and where an Unreal game's saved configuration is looked for
 // (unreal_config_dirs.hpp). argv[1]: an empty folder.
+#include <sys/stat.h>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -32,6 +36,39 @@ static size_t count(const std::string& t, const std::string& w) {
     return n;
 }
 
+// Stands in for the C library's: how often the log was sent to the storage, and what the file held then.
+static std::atomic<int> g_syncs{0};
+static std::atomic<long long> g_synced_bytes{0};
+extern "C" int fdatasync(int fd) {
+    struct stat st{};
+    if (::fstat(fd, &st) == 0) g_synced_bytes = st.st_size;
+    ++g_syncs;
+    return 0;
+}
+
+// The log goes to the storage about once a second while lines come, and once after the last one.
+static void storage_test(const std::string& path) {
+    const auto wait = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    check(enable_file_logging(path.c_str(), false), "the storage test's file opens");
+    wait(1500);  // what the lines before left to do
+    const int before = g_syncs;
+    for (int i = 0; i < 25; ++i) {
+        MLR_LOGI("T", "steady %d", i);
+        wait(100);
+    }
+    const int steady = g_syncs - before;
+    check(steady >= 2 && steady <= 4, "2.5 s of steady lines: two to four times to the storage");
+    wait(1600);
+    const long long size = static_cast<long long>(read(path).size());
+    check(size > 0 && g_synced_bytes == size, "the last line got there as well");
+    const int quiet = g_syncs;
+    wait(1500);
+    check(g_syncs == quiet, "nothing goes there while no line comes");
+    MLR_LOGE("T", "an error is written by its own thread");
+    wait(1600);
+    check(g_syncs > quiet && g_synced_bytes == static_cast<long long>(read(path).size()), "nor is an error line forgotten");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string dir = argv[1];
@@ -59,6 +96,7 @@ int main(int argc, char** argv) {
     flush_log();
     const std::string b = read(dir + "/b.log");
     check(count(b, "early") == 0 && count(b, "second file") == 1, "the second file gets no early lines");
+    storage_test(dir + "/c.log");
 
     namespace fs = std::filesystem;
     const std::string home = dir + "/home";
