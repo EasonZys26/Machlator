@@ -34,6 +34,16 @@ struct SelNameHash {
 };
 using MethodTable = std::unordered_map<std::string, IMP, SelNameHash, std::equal_to<>>;
 
+// An instance variable added at run time with class_addIvar (objc2's ClassBuilder, Rust's AccessKit in Godot).
+// `alignment` is the log2 of the byte alignment, as objc/runtime.h asks; `offset` is from the start of the object.
+struct ObjcIvar {
+    const char* name = nullptr;
+    const char* type = nullptr;
+    ptrdiff_t offset = 0;
+    size_t size = 0;
+    uint8_t alignment = 0;
+};
+
 struct ObjcClass {
     ObjcClass* isa = nullptr;         // metaclass
     ObjcClass* superclass = nullptr;
@@ -82,6 +92,11 @@ struct ObjcClass {
     bool custom_alloc_with_zone = false;
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
+    // True only between objc_allocateClassPair and objc_registerClassPair: the window in which class_addIvar is allowed.
+    bool dynamic_unregistered = false;
+    // Ivars added to a dynamic class before it is registered (class_addIvar). They follow the superclass's instance
+    // size, in the order added, and are never changed once the class is in use.
+    std::vector<ObjcIvar> ivars;
 };
 
 // Method cache statistics of objc_msgSend (slow-path lookups = cache misses, entries = cached (isa, SEL) pairs).
