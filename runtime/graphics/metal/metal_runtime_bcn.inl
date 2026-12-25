@@ -81,8 +81,32 @@ void set_force(bool on) {
 }
 std::atomic<uint64_t> g_stat_blits{0}, g_stat_replace{0}, g_stat_bytes_in{0}, g_stat_bytes_out{0}, g_stat_skipped{0};
 
+// The memory of a 1024x1024 BC1 texture with one level, by what the driver asks for it; the blocks are 512 KiB. 0: unknown.
+constexpr uint64_t kProbeBlocks = 512 * 1024;
+uint64_t probe_bytes() {
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    ici.extent = {1024, 1024, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(g_vk->device(), &ici, nullptr, &img) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g_vk->device(), img, &req);
+    vkDestroyImage(g_vk->device(), img, nullptr);
+    return req.size;
+}
+
 // Decided once, on the first question after the Vulkan device exists (the first texture): the driver's BC feature
 // and the format features of every BC format the game uses (SAMPLED + TRANSFER_DST).
+// A driver can also offer BC on a GPU that has none, and unpack the blocks itself: PanVK builds for Android do so on Mali.
+// Its textures then take the memory of their texels. Resident Evil Village on a Mali-G720 (logs of 2026-12-25): 1549 MiB in
+// 1908 textures with such a driver, 1136 MiB in 1967 with Arm's driver and the ASTC blocks made here, on an 8 GB phone
+// that had 1.3 GB of the game swapped out. Where ASTC can be used, such a driver is treated as one without BC.
 bool emulated() {
     const int s = g_state.load(std::memory_order_acquire);
     if (s >= 0) return s == 1;
@@ -102,7 +126,16 @@ bool emulated() {
             missing += mtl_pixel_format_name(id);
         }
     }
-    const bool native = f.textureCompressionBC == VK_TRUE && missing.empty();
+    const VkFormatFeatureFlags need_astc = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                           VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                           VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const bool has_astc = f.textureCompressionASTC_LDR == VK_TRUE &&
+                          (vk_format_features(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & need_astc) == need_astc &&
+                          (vk_format_features(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) & need_astc) == need_astc;
+    const bool offered = f.textureCompressionBC == VK_TRUE && missing.empty();
+    const uint64_t probed = offered && !g_vk->gpu().adreno() ? probe_bytes() : 0;  // every Adreno has BC
+    const bool unpacked = probed >= 2 * kProbeBlocks && has_astc && g_vk->supports_bda();
+    const bool native = offered && !unpacked;
     const bool force = g_force.load(std::memory_order_relaxed);
     bool decode = !native || force;
     if (decode && !g_vk->supports_bda()) {
@@ -113,13 +146,12 @@ bool emulated() {
     // ASTC 4x4 for the RGBA8 BC formats: needs everything the texture images ask of their format.
     bool astc = false;
     if (decode) {
-        const VkFormatFeatureFlags need_astc = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-                                               VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-                                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-        astc = f.textureCompressionASTC_LDR == VK_TRUE &&
-               (vk_format_features(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & need_astc) == need_astc &&
-               (vk_format_features(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) & need_astc) == need_astc;
+        astc = has_astc;
         g_astc.store(astc, std::memory_order_relaxed);
+    }
+    if (probed != 0) {
+        MLR_LOGI(kTag, "BC textures: this driver gives a 1024x1024 BC1 texture %llu KiB, its blocks are %llu KiB",
+                 static_cast<unsigned long long>(probed >> 10), static_cast<unsigned long long>(kProbeBlocks >> 10));
     }
     if (!decode) {
         MLR_LOGI(kTag, "BC textures: sampled natively by the driver (textureCompressionBC)");
@@ -127,6 +159,7 @@ bool emulated() {
         MLR_LOGW(kTag, "BC textures: DECODED ON THE GPU (%s): BC1/2/3/7 -> %s, BC4 -> R8, BC5 -> RG8, BC6H -> RGBA16F; "
                  "every upload runs a decode dispatch",
                  force && native ? "forced by the launcher A/B switch; the driver has BC"
+                 : unpacked ? "the driver unpacks them itself, into several times the memory"
                  : f.textureCompressionBC != VK_TRUE
                      ? "the driver has no textureCompressionBC"
                      : ("formats without SAMPLED/TRANSFER_DST: " + missing).c_str(),

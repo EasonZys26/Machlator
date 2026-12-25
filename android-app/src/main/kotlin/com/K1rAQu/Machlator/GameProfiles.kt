@@ -101,6 +101,19 @@ object GameProfiles {
     fun hangsWithLrz(bundleId: String): Boolean = bundleId.startsWith("com.plaion.DeadIsland2", ignoreCase = true)
 
     /**
+     * Games whose picture flickers with the preamble of Turnip's compiler (what a shader works out once for a whole draw) on
+     * this chip: they start without it (MACHLATOR_TURNIP_NOPREAMBLE, turnip_options.hpp) unless the player unticks the switch.
+     * Baldur's Gate 3 on an Adreno 740 (issue 107, 2026-12-25): the ground flickered in every run, with the changes to the
+     * game's code and without them, and not in the one run without the preamble. The chips are those with an Adreno 7xx,
+     * by [android.os.Build.SOC_MODEL]; it has not been seen on the 8xx, and without the preamble a draw costs more.
+     */
+    fun flickersWithPreamble(bundleId: String, socModel: String): Boolean =
+        isBaldursGate3(bundleId) && socModel.uppercase().let { soc -> ADRENO_7XX.any { soc.startsWith(it) } }
+
+    private val ADRENO_7XX = listOf("SM8450", "SM8475", "SM8550", "QCS8550", "QCM8550", "SG8275", "SM8635", "SM8650",
+        "SM7475", "SM7550", "SM7675")
+
+    /**
      * Games that ask for Apple's 8th GPU family (M2) and take another way without it: they get the switch that answers yes
      * (MACHLATOR_APPLE8). Assassin's Creed Shadows, 2026-12-23: whether that way is faster here is not known.
      */

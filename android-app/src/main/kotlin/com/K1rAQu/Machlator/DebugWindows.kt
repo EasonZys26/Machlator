@@ -1,6 +1,7 @@
 package com.K1rAQu.Machlator
 
 import android.app.Activity
+import android.os.Build
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -35,6 +36,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_DRAW_TRAIL", "1", str(R.string.a_test_for_games_that_end)),
             GameProfiles.hangsWithLrz(setup.game.bundleId).let { itself ->
                 RuntimeSwitch(RuntimeVars.TURNIP_NOLRZ, if (itself) "0" else "1", if (itself) str(R.string.on_by_default_for_this_game) else str(R.string.turns_off_turnip_s_lrz_an), onByDefault = itself)
+            },
+            GameProfiles.flickersWithPreamble(setup.game.bundleId, Build.SOC_MODEL).let { itself ->
+                RuntimeSwitch(RuntimeVars.TURNIP_NOPREAMBLE, if (itself) "0" else "1", str(if (itself) R.string.switch_nopreamble_on else R.string.switch_nopreamble), onByDefault = itself)
             },
             if (cronosWithTurnip) RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "1", str(R.string.switch_helper_tex_off))
             else RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "0", str(R.string.on_by_default_turnip_adreno_8xx), onByDefault = true),

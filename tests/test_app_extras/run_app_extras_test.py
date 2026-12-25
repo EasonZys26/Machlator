@@ -139,7 +139,8 @@ def main() -> int:
                rt / "frameworks" / "frameworks_ext.cpp", rt / "frameworks" / "host_net_util.cpp",
                rt / "frameworks" / "secure_transport.cpp", rt / "frameworks" / "core_haptics.cpp", rt / "loader" / "symbol_resolver.cpp",
                rt / "frameworks" / "image_decode.cpp",
-               rt / "loader" / "macho_parser.cpp", rt / "loader" / "macho_mapper.cpp")
+               rt / "loader" / "macho_parser.cpp", rt / "loader" / "macho_mapper.cpp", rt / "loader" / "dyld_compat.cpp",
+               rt / "engines" / "unity" / "apple_gamecontroller_plugin.cpp")
     clang = [str(tc.ndk_tool("clang++")), "--target=x86_64-linux-android34"]
 
     def compile_one(src: Path) -> str:

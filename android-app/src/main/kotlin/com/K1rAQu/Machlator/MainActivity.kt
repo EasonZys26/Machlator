@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
@@ -710,7 +711,8 @@ class MainActivity : Activity(), TurnedScreen {
             val saving = listOfNotNull(setup.textureMaxSide().takeIf { it > 0 }?.let { "${RuntimeVars.TEXTURE_MAX}=$it" },
                 if (setup.sparseHeaps()) "${RuntimeVars.SPARSE_HEAPS}=1" else null,
                 if (setup.coldMemory()) "${RuntimeVars.COLD_MEMORY}=1" else null)
-            val driverVars = if (GameProfiles.hangsWithLrz(game.bundleId)) listOf("${RuntimeVars.TURNIP_NOLRZ}=1") else emptyList()
+            val driverVars = listOfNotNull(if (GameProfiles.hangsWithLrz(game.bundleId)) "${RuntimeVars.TURNIP_NOLRZ}=1" else null,
+                if (GameProfiles.flickersWithPreamble(game.bundleId, Build.SOC_MODEL)) "${RuntimeVars.TURNIP_NOPREAMBLE}=1" else null)
             val env = saving + driverVars + options.env + (if (java.isEmpty()) emptyList() else listOf("_JAVA_OPTIONS=$java")) +
                 (if (dbg) LogStorage.parseEnvVars(setup.envVars) else emptyList())
             putExtra(GameActivity.EXTRA_ENV_VARS, env.toTypedArray())

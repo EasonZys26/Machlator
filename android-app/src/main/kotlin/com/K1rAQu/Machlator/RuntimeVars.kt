@@ -7,6 +7,7 @@ object RuntimeVars {
     const val SPARSE_HEAPS = "MACHLATOR_SPARSE_HEAPS"
     const val COLD_MEMORY = "MACHLATOR_COLD_MEMORY"
     const val TURNIP_NOLRZ = "MACHLATOR_TURNIP_NOLRZ"
+    const val TURNIP_NOPREAMBLE = "MACHLATOR_TURNIP_NOPREAMBLE"
     const val PAD_XINPUT_ORDER = "MACHLATOR_PAD_XINPUT_ORDER"
     /** =0: the screen keeps the refresh rate it has (GameActivity, not the runtime, asks for the fastest). */
     const val FAST_DISPLAY = "MACHLATOR_FAST_DISPLAY"

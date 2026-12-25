@@ -6,8 +6,6 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * EXPERIMENTAL (branch experimental/steam): Steam for games that use Valve's Steamworks (their own libsteam_api).
@@ -88,7 +86,7 @@ object SteamRuntime {
     }
 
     private fun fetchText(url: String): String {
-        val c = URL(url).openConnection() as HttpURLConnection
+        val c = Https.open(url)
         c.connectTimeout = 15000; c.readTimeout = 30000
         try {
             if (c.responseCode != 200) throw IllegalStateException("HTTP ${c.responseCode} for $url")
@@ -127,7 +125,7 @@ object SteamRuntime {
                     ?: throw IllegalStateException("Valve's manifest names no Android client")
                 available = p
                 root(app).mkdirs()
-                val c = URL(p.url).openConnection() as HttpURLConnection
+                val c = Https.open(p.url)
                 c.connectTimeout = 15000; c.readTimeout = 60000
                 try {
                     if (c.responseCode != 200) throw IllegalStateException("HTTP ${c.responseCode}")

@@ -522,8 +522,8 @@ struct NSEventObj : objc::ObjcObject {
     bool repeat;      // isARepeat
 };
 
-// Key code of a keyDown / keyUp that carries text from the Android keyboard (no key of a Mac keyboard: kVK 0x34 is
-// unassigned): -characters is the text, the engine sees a printable character of an unknown key.
+// Key code of a keyDown / keyUp that carries text from the Android keyboard which no key of a US keyboard types (no key of
+// a Mac keyboard: kVK 0x34 is unassigned): -characters is the text, the engine sees a printable character of an unknown key.
 constexpr uint16_t kTextKeyCode = 0x34;
 
 struct PendingInputEvent {
@@ -533,10 +533,11 @@ struct PendingInputEvent {
     uint16_t key_code = 0;
     int64_t button = 0;
     int64_t clicks = 0;
-    // What the key types: with kTextKeyCode the character from the Android keyboard, with a real key the character a
-    // connected keyboard gives in the phone's layout for it (0: the US layout's, key_char).
+    // What the key types: the character from the Android keyboard, or the one a connected keyboard gives in the phone's
+    // layout for its key (0: the US layout's, key_char).
     uint32_t text_cp = 0;
     bool repeat = false;
+    bool android_text = false;  // from the Android keyboard (push_text)
 };
 
 objc::ObjcClass* g_cls_nsevent = nullptr;
@@ -891,7 +892,7 @@ void* input_next_event(uint64_t mask, bool dequeue) {
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 24) {
             MLR_LOGI(kTag, "Key down to the game: key %u chars '%s' flags 0x%llx%s", e.key_code,
                      cf_string_utf8(slot->chars).c_str(), static_cast<unsigned long long>(e.flags),
-                     e.key_code == kTextKeyCode ? " (Android keyboard text)" : "");
+                     e.android_text ? " (Android keyboard text)" : "");
         }
     }
     return slot;
@@ -4581,9 +4582,25 @@ void push_key(uint16_t key, bool down, uint32_t character, bool repeat) {
     wake_main_run_loop();
 }
 
-// Text from the Android keyboard: one keyDown / keyUp pair per character (key kTextKeyCode, -characters = the
-// character). A game with an active NSTextInputContext gets it through -insertText:replacementRange: (handleEvent:),
-// any other through the key event's characters, as from a Mac keyboard.
+// The key of a US keyboard that types `cp`, with Shift or without; kTextKeyCode: none does.
+uint16_t key_for_char(uint32_t cp, bool* shift) {
+    for (const bool with : {false, true}) {
+        for (uint16_t key = 0; key < 0x33; ++key) {
+            if (key_char(key, with) != cp || cp == 0) continue;
+            *shift = with;
+            return key;
+        }
+    }
+    *shift = false;
+    return kTextKeyCode;
+}
+
+// Text from the Android keyboard: one keyDown / keyUp pair per character (-characters = the character), of the key that
+// types it on a US keyboard, with Shift in the event's flags where it needs Shift. Until 0.6.18 every character came from
+// kTextKeyCode, a key no Mac has: a game that looks at -keyCode first left the text out (NBA 2K26 Arcade's name field, where
+// only the delete key, a real one, was answered: issue 182). A character no US key types still has that code. A game with an
+// active NSTextInputContext gets it through -insertText:replacementRange: (handleEvent:), any other through the key event's
+// characters, as from a Mac keyboard.
 void push_text(const std::string& utf8) {
     std::vector<uint32_t> cps;
     for (size_t i = 0; i < utf8.size();) {
@@ -4608,9 +4625,12 @@ void push_text(const std::string& utf8) {
             PendingInputEvent e;
             e.x = g_cursor_x;
             e.y = g_cursor_y;
-            e.key_code = kTextKeyCode;
+            bool shift = false;
+            e.key_code = key_for_char(cp, &shift);
             e.text_cp = cp;
-            e.flags = g_modifier_flags & ~(1ull << 20);  // never a Command shortcut
+            e.android_text = true;
+            // Never a shortcut (Control, Option, Command), and Shift as the character needs it.
+            e.flags = (g_modifier_flags & ~(0xFull << 17)) | (shift ? 1ull << 17 : 0);
             e.type = kEvKeyDown;
             input_enqueue_locked(e, false);
             e.type = kEvKeyUp;
@@ -4739,6 +4759,7 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_net.inl"
 #include "frameworks_tls.inl"
 #include "frameworks_app_extra.inl"
+#include "frameworks_cloudkit.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
 #include "frameworks_gc_live_input.inl"

@@ -29,6 +29,8 @@
 #include "frameworks/frameworks_core.hpp"
 #include "frameworks/host_net.hpp"
 #include "frameworks/image_decode.hpp"
+#include "game/engine_module.hpp"
+#include "loader/dyld_compat.hpp"
 #include "loader/macho_mapper.hpp"
 #include "loader/symbol_resolver.hpp"
 #include "objc/objc_runtime.hpp"
@@ -82,7 +84,16 @@ bool ensure_file(const std::string&) { return true; }
 std::string map_path(const std::string& p) { return p; }
 OpenPlan plan_open(const std::string& p, int, bool) { return {.path = p}; }
 }  // namespace vfs
+static std::vector<std::pair<std::string, darwin::DlsymHookFn>> g_dlsym_hooks;
+static std::vector<game::LaunchArgsHook>& launch_hooks() {
+    static std::vector<game::LaunchArgsHook> v;
+    return v;
+}
+namespace game {
+void register_launch_args_hook(LaunchArgsHook hook) { launch_hooks().push_back(hook); }
+}  // namespace game
 namespace darwin {
+void set_dlsym_hook(const std::string& image, DlsymHookFn fn) { g_dlsym_hooks.emplace_back(image, fn); }
 std::string remap_darwin_path(const char* p) { return p ? p : ""; }
 int* darwin_errno_ptr() { return &errno; }
 const char* system_version_plist() {
@@ -1557,6 +1568,218 @@ static void test_live_pad_input() {
     CHECK(!msg<bool>(msg(one, "objectForKeyedSubscript:", name("_GCInputButtonB")), "isPressed"));
     msg<void>(msg(msg(pad, "extendedGamepad"), "buttonHome"), "setPressedChangedHandler:", static_cast<void*>(nullptr));
 }
+// Unity's Game Controller plug-in from Apple (Swift), answered by the runtime (engines/unity/apple_gamecontroller_plugin.cpp):
+// the structures as the managed side declares them.
+static std::string g_pad_told;
+static void test_controller_plugin(const std::string& dir) {
+    struct Handle {
+        const char *id, *product, *vendor;
+        bool attached, haptics, light, battery;
+    };
+    struct List {
+        const Handle* first;
+        int32_t count;
+    };
+    struct State {
+        float v[25];
+        int32_t battery;
+    };
+    const std::string app = "/WithPlugin" + std::to_string(::getpid()) + ".app", contents = dir + app + "/Contents";
+    const auto ask = [&] {
+        machlator::g_dlsym_hooks.clear();
+        machlator::game::LaunchArgs la{contents, "", nullptr};
+        for (auto hook : machlator::launch_hooks()) hook(la);
+        return machlator::g_dlsym_hooks.size();
+    };
+    CHECK(ask() == 0);
+    for (const char* sub : {"", "/Contents", "/Contents/PlugIns", "/Contents/PlugIns/GameControllerWrapper.bundle"}) {
+        ::mkdir((dir + app + sub).c_str(), 0755);
+    }
+    CHECK(ask() == 1);
+    if (machlator::g_dlsym_hooks.empty()) return;
+    CHECK_TEXT(machlator::g_dlsym_hooks[0].first, "GameControllerWrapper");
+    const auto fn = [](const char* name) { return machlator::g_dlsym_hooks[0].second(name, reinterpret_cast<void*>(1)); };
+    CHECK(machlator::g_dlsym_hooks[0].second("GameControllerWrapper_PollController", nullptr) == nullptr);
+    CHECK(fn("UnityPluginLoad") == reinterpret_cast<void*>(1));
+
+    const List list = reinterpret_cast<List (*)()>(fn("GameControllerWrapper_GetConnectedControllers"))();
+    CHECK(list.count == 1 && list.first && list.first->id && !list.first->haptics && !list.first->battery);
+    reinterpret_cast<void (*)(void (*)(Handle), void (*)(Handle))>(fn("GameControllerWrapper_SetConnectionHandlers"))(
+        +[](Handle h) {
+            g_pad_told += std::string(h.id) + "/" + h.product;
+            for (const char* t : {h.id, h.product, h.vendor}) std::free(const_cast<char*>(t));
+        },
+        +[](Handle) { g_pad_told += "gone"; });
+    CHECK_TEXT(g_pad_told, "");  // later, on the main thread
+    darwin_dispatch_drain_main_queue();
+    CHECK_TEXT(g_pad_told, "machlator-gamepad/Xbox One");
+
+    const auto poll = reinterpret_cast<State (*)(const char*)>(fn("GameControllerWrapper_PollController"));
+    const auto turns = [](const fw::VirtualGamepadState& st) {
+        fw::set_virtual_gamepad_state(st);
+        for (int i = 0; i < 60; ++i) {
+            objc::AutoreleasePoolScope pool;
+            fw::main_run_loop_tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    };
+    const auto held = [&](const State& s) {
+        static const char* kNames[25] = {"home", "menu", "options", "A", "B", "Y", "X", "R1", "R2", "L1", "L2", "dx", "dy", "lx", "ly", "L3",
+                                         "rx", "ry", "R3", "t", "tx", "ty", "ux", "uy", "level"};
+        std::string out;
+        for (int i = 0; i < 25; ++i) {
+            if (s.v[i] != 0.0f) out += std::string(kNames[i]) + "=" + std::to_string(static_cast<int>(s.v[i] * 100.0f)) + " ";
+        }
+        return out;
+    };
+    turns({});
+    CHECK_TEXT(held(poll("machlator-gamepad")), "");
+    CHECK(poll("machlator-gamepad").battery == -1);
+    fw::VirtualGamepadState st{};
+    st.buttons = 1u << fw::kVgpA | 1u << fw::kVgpY | 1u << fw::kVgpRightShoulder | 1u << fw::kVgpLeftThumbstickButton | 1u << fw::kVgpDpadUp | 1u << fw::kVgpMenu;
+    st.lx = 0.5f;
+    st.ry = -0.25f;
+    st.lt = 0.75f;
+    turns(st);
+    CHECK_TEXT(held(poll("machlator-gamepad")), "menu=100 A=100 Y=100 R1=100 L2=75 dy=100 lx=50 L3=100 ry=-25 ");
+    turns({});
+    CHECK_TEXT(held(poll("machlator-gamepad")), "");
+    struct Picture {
+        int32_t w, h;
+        void* data;
+        int32_t length;
+    };
+    const Picture none = reinterpret_cast<Picture (*)(const char*, const char*)>(fn("GameControllerWrapper_GetSymbolForInputName"))("", "");
+    CHECK(none.w == 0 && none.h == 0 && !none.data && none.length == 0);
+    CHECK(reinterpret_cast<void* (*)(const char*, void*)>(fn("GameControllerWrapper_CreateHapticsEngine"))("", nullptr) == nullptr);
+    std::fclose(std::fopen((contents + "/PlugIns/libCloudKitRecordFetcher.dylib").c_str(), "w"));
+    CHECK(ask() == 2 && machlator::g_dlsym_hooks[1].second("CKRFFetch", reinterpret_cast<void*>(1)) != reinterpret_cast<void*>(1));
+}
+
+// CloudKit without an account: every question is answered, later, and nothing is kept past its answer.
+static std::string g_cloud;
+static void test_cloudkit() {
+    const auto drain = [] {
+        darwin_dispatch_drain_main_queue();
+        return std::exchange(g_cloud, std::string());
+    };
+    static Block status{.invoke = reinterpret_cast<void*>(+[](void*, int64_t s, void* error) { g_cloud += "status " + std::to_string(s) + (error ? " error " : " "); })};
+    static Block result{.invoke = reinterpret_cast<void*>(+[](void*, void* r, void* error) {
+        g_cloud += (r ? "something " : "nothing ") + text(msg(error, "domain")) + " " + std::to_string(msg<int64_t>(error, "code")) + " ";
+    })};
+    static Block two{.invoke = reinterpret_cast<void*>(+[](void*, void* a, void* b, void* error) {
+        g_cloud += (a || b ? "something " : "nothing2 ") + std::to_string(msg<int64_t>(error, "code")) + " ";
+    })};
+    static Block one{.invoke = reinterpret_cast<void*>(+[](void*, void* error) { g_cloud += "ended " + std::to_string(msg<int64_t>(error, "code")) + " "; })};
+    static Block done{.invoke = reinterpret_cast<void*>(+[](void*) { g_cloud += "done "; })};
+
+    void* container = msg(cls("CKContainer"), "defaultContainer");
+    CHECK(container && container == msg(cls("CKContainer"), "defaultContainer"));
+    void* named = msg(cls("CKContainer"), "containerWithIdentifier:", str("iCloud.test"));
+    CHECK(named != container && named == msg(cls("CKContainer"), "containerWithIdentifier:", str("iCloud.test")));
+    CHECK_TEXT(text(msg(named, "containerIdentifier")), "iCloud.test");
+    msg<void>(container, "accountStatusWithCompletionHandler:", static_cast<void*>(&status));
+    CHECK_TEXT(g_cloud, "");
+    CHECK_TEXT(drain(), "status 3 ");
+    msg<void>(container, "fetchUserRecordIDWithCompletionHandler:", static_cast<void*>(&result));
+    CHECK_TEXT(drain(), "nothing CKErrorDomain 9 ");
+    void* db = msg(container, "privateCloudDatabase");
+    CHECK(db && db != msg(container, "publicCloudDatabase") && msg<int64_t>(db, "databaseScope") == 2);
+
+    const auto make = [](const char* c) { return msg(cls(c), "alloc"); };
+    void* id = msg(make("CKRecordID"), "initWithRecordName:", str("save"));
+    CHECK_TEXT(text(msg(id, "recordName")), "save");
+    CHECK_TEXT(text(msg(msg(id, "zoneID"), "zoneName")), "_defaultZone");
+    void* record = msg(make("CKRecord"), "initWithRecordType:recordID:", str("Progress"), id);
+    msg<void>(record, "setObject:forKey:", str("7"), str("level"));
+    CHECK_TEXT(text(msg(record, "objectForKeyedSubscript:", str("level"))), "7");
+    msg<void>(record, "setObject:forKeyedSubscript:", static_cast<void*>(nullptr), str("level"));
+    CHECK(msg(record, "objectForKey:", str("level")) == nullptr && msg(record, "recordID") == id);
+    void* plain = msg(make("CKRecord"), "initWithRecordType:", str("Progress"));
+    CHECK(msg<size_t>(msg(msg(plain, "recordID"), "recordName"), "length") == 36);
+    msg<void>(db, "saveRecord:completionHandler:", record, static_cast<void*>(&result));
+    void* zone = msg(make("CKRecordZone"), "initWithZoneName:", str("Zone"));
+    CHECK_TEXT(text(msg(msg(zone, "zoneID"), "zoneName")), "Zone");
+    CHECK_TEXT(drain(), "nothing CKErrorDomain 9 ");
+
+    // Operations: through the database, and through a queue of the game's own.
+    void* list = msg(cls("NSArray"), "arrayWithObject:", record);
+    void* save = msg(make("CKModifyRecordsOperation"), "initWithRecordsToSave:recordIDsToDelete:", list, static_cast<void*>(nullptr));
+    CHECK(save != nullptr && msg<bool>(save, "isKindOfClass:", cls("NSOperation")));
+    msg<void>(save, "setSavePolicy:", int64_t{1});
+    msg<void>(save, "setModifyRecordsCompletionBlock:", static_cast<void*>(&two));
+    msg<void>(save, "setCompletionBlock:", static_cast<void*>(&done));
+    msg<void>(db, "addOperation:", save);
+    CHECK_TEXT(drain(), "nothing2 9 done ");
+    CHECK(msg<bool>(save, "isFinished"));
+    void* query = msg(make("CKQuery"), "initWithRecordType:predicate:", str("Progress"), static_cast<void*>(nullptr));
+    void* find = msg(make("CKQueryOperation"), "initWithQuery:", query);
+    msg<void>(find, "setRecordFetchedBlock:", static_cast<void*>(&one));
+    msg<void>(find, "setQueryCompletionBlock:", static_cast<void*>(&result));
+    msg<void>(find, "start");
+    CHECK_TEXT(g_cloud, "nothing CKErrorDomain 9 ");
+    g_cloud.clear();
+    void* zones = msg(cls("CKFetchRecordZonesOperation"), "fetchAllRecordZonesOperation");
+    msg<void>(zones, "setFetchRecordZonesCompletionBlock:", static_cast<void*>(&result));
+    msg<void>(db, "addOperation:", zones);
+    void* changes = msg(make("CKFetchRecordZoneChangesOperation"), "init");
+    msg<void>(changes, "setFetchRecordZoneChangesCompletionBlock:", static_cast<void*>(&one));
+    msg<void>(db, "addOperation:", changes);
+    CHECK_TEXT(drain(), "nothing CKErrorDomain 9 ended 9 ");
+    for (void* o : {id, record, plain, zone, save, query, find, changes}) msg<void>(o, "release");
+    CHECK_TEXT(text(constant("CloudKit", "_CKCurrentUserDefaultName")), "__defaultOwner__");
+}
+
+// Text from the phone's keyboard comes as key presses of a US keyboard.
+static void test_typed_text() {
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    const auto next = [&] {
+        return msg(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", ~uint64_t{0}, static_cast<void*>(nullptr), static_cast<void*>(nullptr), true);
+    };
+    while (next()) {}
+    fw::push_text("aB 1!\xC3\xA9\n~");
+    std::string got;
+    while (void* e = next()) {
+        const uint64_t type = msg<uint64_t>(e, "type");
+        got += (type == 10 ? "+" : type == 11 ? "-" : "?") + std::to_string(msg<uint16_t>(e, "keyCode"));
+        got += "'" + text(msg(e, "characters")) + "'" + text(msg(e, "charactersIgnoringModifiers"));
+        got += (msg<uint64_t>(e, "modifierFlags") & (1u << 17)) ? "S " : " ";
+    }
+    CHECK_TEXT(got, "+0'a'a -0'a'a +11'B'bS -11'B'bS +49' '  -49' '  +18'1'1 -18'1'1 +18'!'1S -18'!'1S "
+                    "+52'\xC3\xA9'\xC3\xA9 -52'\xC3\xA9'\xC3\xA9 +50'~'`S -50'~'`S ");
+}
+
+// dlsym's argument is a C name: the library's own symbol has one '_' more, also when the name begins with one.
+static void test_lookup_of_names() {
+    static const char kNames[] = "\0_Plain\0__Hidden\0_Both\0__Both\0Bare";
+    struct {
+        machlator::macho::Nlist64 syms[5];
+        char names[sizeof(kNames)];
+    } table{};
+    std::memcpy(table.names, kNames, sizeof(kNames));
+    const uint32_t at[5] = {1, 8, 17, 23, 30};
+    for (uint32_t i = 0; i < 5; ++i) {
+        table.syms[i].n_strx = at[i];
+        table.syms[i].n_type = machlator::macho::kNSect | machlator::macho::kNExt;
+        table.syms[i].n_value = 0x10 * (i + 1);
+    }
+    machlator::loader::LoadedImage img;
+    img.base = 0;
+    img.parsed.linkedit_bias = reinterpret_cast<const uint8_t*>(&table);
+    img.parsed.slice_size = sizeof(table);
+    img.parsed.has_symtab = true;
+    img.parsed.symtab.nsyms = 5;
+    img.parsed.symtab.stroff = offsetof(decltype(table), names);
+    img.parsed.symtab.strsize = sizeof(kNames);
+    alignas(machlator::loader::DyldRuntime) static uint8_t room[sizeof(machlator::loader::DyldRuntime)];
+    auto* dyld = reinterpret_cast<machlator::loader::DyldRuntime*>(room);  // the look-up reads nothing of its own
+    const auto find = [&](const char* name) { return reinterpret_cast<uintptr_t>(dyld->lookup_symbol(&img, name)); };
+    CHECK(find("Plain") == 0x10 && find("_Plain") == 0x10);
+    CHECK(find("_Hidden") == 0x20 && find("__Hidden") == 0x20 && find("Hidden") == 0);
+    CHECK(find("Both") == 0x30 && find("_Both") == 0x40);
+    CHECK(find("Bare") == 0x50 && find("_Bare") == 0);
+}
+
 // Keys that are objects: held while they are in, found by their contents when they compare so.
 static int g_keys_gone = 0;
 struct ContentsObj : ObjcObject {
@@ -2084,6 +2307,10 @@ int main(int argc, char** argv) {
     test_code_storyboard();
     test_quick_clicks();
     test_live_pad_input();
+    test_controller_plugin(std::string(argv[1]) + "/..");
+    test_cloudkit();
+    test_typed_text();
+    test_lookup_of_names();
     test_view_frames();
     test_window_queries();
     test_ordered_set();

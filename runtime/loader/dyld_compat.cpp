@@ -404,9 +404,10 @@ void* DyldRuntime::lookup_symbol(LoadedImage* image, const std::string& name) co
     if (image) {
         uint64_t vm_off = 0;
         bool is_weak = false;
-        // Mach-O C symbols are prefixed with '_'
-        std::string mangled = (!name.empty() && name[0] == '_') ? name : ("_" + name);
-        if (image->parsed.find_export(mangled, vm_off, is_weak)) {
+        // `name` is a C name, and Mach-O puts a '_' in front of each, of one that begins with '_' too: dlsym("_CKBConnect")
+        // is the export "__CKBConnect" (Angry Birds Reloaded's CloudKit plug-in, issue 123: such names were not found up to
+        // 0.6.18). The name as it is comes second, for a caller that has the symbol's own name.
+        if (image->parsed.find_export("_" + name, vm_off, is_weak)) {
             return reinterpret_cast<void*>(image->base + vm_off);
         }
         if (image->parsed.find_export(name, vm_off, is_weak)) {

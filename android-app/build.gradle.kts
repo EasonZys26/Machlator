@@ -11,8 +11,8 @@ android {
         applicationId = "com.K1rAQu.Machlator"
         minSdk = 31
         targetSdk = 35
-        versionCode = 518
-        versionName = "0.6.17"
+        versionCode = 519
+        versionName = "0.6.18"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

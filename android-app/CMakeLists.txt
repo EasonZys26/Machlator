@@ -140,6 +140,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/unity/unity_player.cpp"
     "${RUNTIME_DIR}/engines/unity/rewired_pad.cpp"
     "${RUNTIME_DIR}/engines/unity/apple_gamekit_plugin.cpp"
+    "${RUNTIME_DIR}/engines/unity/apple_gamecontroller_plugin.cpp"
     "${RUNTIME_DIR}/engines/unity/il2cpp_exceptions.cpp"
     "${RUNTIME_DIR}/engines/ubisoft/onlinecore_storekit.cpp"
     "${RUNTIME_DIR}/engines/java/java_vm.cpp"

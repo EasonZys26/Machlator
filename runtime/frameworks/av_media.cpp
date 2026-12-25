@@ -27,6 +27,7 @@
 #include "../media/game_recorder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
+#include "movie_planes.hpp"
 
 namespace machlator::frameworks::av {
 namespace {
@@ -319,6 +320,16 @@ std::shared_ptr<VideoFrame> frame_from_image(AImage* img, int w, int h, int64_t 
         }
         AImage_getPlaneRowStride(img, i, &row[i]);
         AImage_getPlanePixelStride(img, i, &pix[i]);
+    }
+    const MoviePlane layout[3] = {{p[0], len[0], row[0], pix[0]}, {p[1], len[1], row[1], pix[1]}, {p[2], len[2], row[2], pix[2]}};
+    if (const char* bad = movie_planes_unreadable(layout, w & ~1, h & ~1)) {
+        if (why) {
+            char b[320];
+            std::snprintf(b, sizeof(b), "image %dx%d format 0x%x: %s (rows %d / %d / %d bytes, values %d / %d / %d apart, %d / %d / %d bytes)",
+                          iw, ih, ifmt, bad, row[0], row[1], row[2], pix[0], pix[1], pix[2], len[0], len[1], len[2]);
+            *why = b;
+        }
+        return nullptr;
     }
     auto f = new_frame(w & ~1, h & ~1, pts);
     w = f->width;

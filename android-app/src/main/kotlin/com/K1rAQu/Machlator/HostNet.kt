@@ -156,7 +156,7 @@ object HostNet {
 
     /** One request, sent. */
     private fun open(m: String, u: String, headers: List<Pair<String, String>>, body: ByteArray?, timeoutMs: Int): HttpURLConnection {
-        val conn = URL(u).openConnection() as HttpURLConnection
+        val conn = Https.open(u)
         val timeout = timeoutMs.coerceIn(1000, 600_000)
         conn.connectTimeout = timeout
         conn.readTimeout = timeout

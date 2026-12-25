@@ -12,6 +12,7 @@ import com.K1rAQu.Machlator.DriverCaches
 import com.K1rAQu.Machlator.GameOption
 import com.K1rAQu.Machlator.GameOptions
 import com.K1rAQu.Machlator.GameProfiles
+import com.K1rAQu.Machlator.Https
 import com.K1rAQu.Machlator.RecordNames
 import com.K1rAQu.Machlator.RecordedHudPlace
 import com.K1rAQu.Machlator.LaunchScript
@@ -135,6 +136,10 @@ fun runtimeVarsTests() {
     eq("Java options: 2 GB of heap with 8 GB", GameProfiles.javaOptionsByItself("Project Zomboid", 7400).contains("-Xmx2048m"), true)
     eq("LRZ on Turnip: off for Dead Island 2 only",
         listOf("com.plaion.DeadIsland2", "jp.co.capcom.VillageUS", "").map { GameProfiles.hangsWithLrz(it) }, listOf(true, false, false))
+    eq("preamble on Turnip: off for Baldur's Gate 3 on an Adreno 7xx only",
+        listOf("com.larian.bg3" to "QCS8550", "com.larian.bg3" to "SM8650-AC", "com.larian.bg3" to "SM8850", "com.larian.bg3" to "",
+            "com.plaion.DeadIsland2" to "SM8550").map { GameProfiles.flickersWithPreamble(it.first, it.second) },
+        listOf(true, true, false, false, false))
     eq("memory profile: no other game", GameProfiles.savesMemoryByItself("com.aspyr.civ6.steam", 7400), false)
 }
 
@@ -583,6 +588,25 @@ private fun zipOf(files: Map<String, ByteArray>): ByteArray {
     return out.toByteArray()
 }
 
+private fun httpsTests() {
+    val said = mutableListOf<String>()
+    Https.log = { said += it }
+    fun broken(): javax.net.ssl.SSLContext = throw java.security.NoSuchAlgorithmException("Error constructing implementation",
+        java.security.KeyStoreException("no store", java.io.IOException("too many open files")))
+    check("https: the system's own context stays when it works",
+        Https.check({ Https.ordinary() }, { error("not asked for") }, { error("not used") }) && said.isEmpty())
+    var used: javax.net.ssl.SSLContext? = null
+    check("https: an ordinary one takes the place of a broken one", Https.check(::broken, Https::ordinary) { used = it } && used != null)
+    check("https: that makes connections", used?.socketFactory?.supportedCipherSuites?.isNotEmpty() == true)
+    eq("https: the reason goes to the log", said.toList(), listOf(
+        "https: the system's default TLS context cannot be made: java.security.NoSuchAlgorithmException: Error constructing implementation; " +
+            "caused by java.security.KeyStoreException: no store; caused by java.io.IOException: too many open files",
+        "https: an ordinary TLS context is used in its place"))
+    check("https: neither can be made", !Https.check(::broken, ::broken) { error("not used") })
+    check("https: a connection is opened", Https.ready && Https.open("https://localhost/").url.host == "localhost")
+    Https.log = {}
+}
+
 private fun npuPacksTests() {
     val files = java.io.File(System.getProperty("java.io.tmpdir"), "mlr_packs_${System.nanoTime()}").apply { mkdirs() }
     val arm = 183
@@ -826,6 +850,7 @@ fun main() {
     gameOptionsTests()
     driverCachesTests()
     npuFilesTests()
+    httpsTests()
     npuPacksTests()
     launchOptionsTests()
     runtimeVarsTests()

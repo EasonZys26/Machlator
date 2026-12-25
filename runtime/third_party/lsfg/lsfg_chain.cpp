@@ -102,9 +102,11 @@ void LsfgChain::DispatchShared(VkCommandBuffer cmdbuf, uint64_t frame_count) {
         }
         barriers.Build();
 
-        alpha_passes.Get(stage).BindPipeline(cmdbuf);
-        for (auto& level : alpha) {
-            level.DispatchStage(cmdbuf, frame_count, stage);
+        for (size_t part = 0; part < alpha_passes.Get(stage).Parts(); ++part) {
+            alpha_passes.Get(stage).BindPipeline(cmdbuf, part);
+            for (auto& level : alpha) {
+                level.DispatchStage(cmdbuf, frame_count, stage);
+            }
         }
     }
 
