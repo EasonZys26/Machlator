@@ -223,6 +223,10 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
     fun sparseHeaps(): Boolean = GameProfiles.hasMemoryProfile(game.bundleId) && (sparseChoice ?: sparseHeapsByItself())
     fun sparseHeapsByItself(): Boolean = GameProfiles.sparseHeapsByItself(game.bundleId, DEVICE_RAM_MB)
 
+    /** What the game's memory profile adds to the Debug tab's flags, with debugging off too. */
+    fun profileFlags(): Int =
+        if (!sparseHeaps() && GameProfiles.heapTexturesByItself(game.bundleId, DEVICE_RAM_MB)) MachlatorJni.EXP_HEAP_TEXTURES else 0
+
     fun coldMemory(): Boolean = coldChoice ?: coldMemoryByItself()
     fun coldMemoryByItself(): Boolean = GameProfiles.coldMemoryByItself(game.bundleId, DEVICE_RAM_MB)
 

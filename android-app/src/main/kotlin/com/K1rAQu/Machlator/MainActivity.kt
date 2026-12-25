@@ -717,7 +717,7 @@ class MainActivity : Activity(), TurnedScreen {
             putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && setup.perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && setup.gpuBreadcrumbs)
             putExtra(GameActivity.EXTRA_SPLIT_DRAWS, if (dbg) setup.splitDraws else MachlatorJni.SPLIT_DRAWS_AUTO)
-            putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) setup.abFlags else 0)
+            putExtra(GameActivity.EXTRA_AB_FLAGS, (if (dbg) setup.abFlags else 0) or setup.profileFlags())
             putExtra(GameActivity.EXTRA_LSFG_DLL, setup.lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, setup.gameRamMb)
             putExtra(GameActivity.EXTRA_DISCORD_STUB, setup.discordStub)

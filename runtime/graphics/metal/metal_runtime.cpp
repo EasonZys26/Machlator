@@ -671,8 +671,8 @@ void set_debug_options(const MetalDebugOptions& opts) {
     texmem::g_on.store(opts.texture_pool, std::memory_order_relaxed);
     heapmem::g_tex_place.store(opts.placement_heap_textures, std::memory_order_relaxed);
     if (opts.placement_heap_textures) {
-        MLR_LOGI(kTag, "Placement heap textures: in the heap's memory at the game's offsets, uncompressed (Debug switch "
-                 "\"Textures in the game's heap memory\")");
+        MLR_LOGI(kTag, "Placement heap textures: in the heap's memory at the game's offsets, uncompressed (the game's "
+                 "memory profile, or the Debug switch \"Textures in the game's heap memory\")");
     }
     g_linear_alias.store(opts.linear_alias, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);

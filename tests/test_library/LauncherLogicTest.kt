@@ -91,7 +91,14 @@ fun runtimeVarsTests() {
         listOf(7400, 11170, 15234, 23100, 0).map { GameProfiles.savesMemoryByItself(shadows, it) }, listOf(true, true, true, false, false))
     eq("memory profile: Assassin's Creed Shadows with 16 GB, what it saves",
         Triple(GameProfiles.textureSideByItself(shadows, 15234), GameProfiles.sparseHeapsByItself(shadows, 15234),
-            GameProfiles.coldMemoryByItself(shadows, 15234)), Triple(256, true, false))
+            GameProfiles.coldMemoryByItself(shadows, 15234)), Triple(256, false, false))
+    eq("memory profile: Assassin's Creed Shadows, heaps backed where used on 8 and 12 GB only",
+        listOf(7400, 11170, 15234, 23100, 0).map { GameProfiles.sparseHeapsByItself(shadows, it) }, listOf(true, true, false, false, false))
+    eq("memory profile: Assassin's Creed Shadows, textures in the heaps",
+        listOf(11170, 15234, 23100, 0).map { GameProfiles.heapTexturesByItself(shadows, it) }, listOf(true, true, false, false))
+    eq("memory profile: no other game's textures in its heaps by themselves",
+        listOf(robocop, "uk.co.hellogames.nms", "com.aspyr.civ6.steam").map { GameProfiles.heapTexturesByItself(it, 7400) },
+        listOf(false, false, false))
     val nms = "uk.co.hellogames.nms"
     eq("memory profile: No Man's Sky, textures of 512, heaps as they are",
         GameProfiles.textureSideByItself(nms, 11170) to GameProfiles.sparseHeapsByItself(nms, 11170), 512 to false)

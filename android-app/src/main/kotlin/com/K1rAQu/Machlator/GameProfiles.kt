@@ -12,18 +12,23 @@ object GameProfiles {
     const val POE2 = "pathofexile2"
 
     /**
-     * When memory is saved: the longest side of a texture, whether the game's heaps are backed only where used, whether
-     * what the game does not use goes to storage, and up to which size of RAM the saving starts by itself.
+     * When memory is saved: the longest side of a texture, whether the game's heaps are backed only where used (up to
+     * [sparseUpToRamMb]), whether what the game does not use goes to storage, whether its textures lie in the heaps'
+     * own memory while those are whole, and up to which size of RAM the saving starts by itself.
      */
     private class MemoryProfile(
         val textureSide: Int, val sparseHeaps: Boolean, val coldMemory: Boolean = false, val upToRamMb: Int = 12 * 1024,
+        val sparseUpToRamMb: Int = upToRamMb, val heapTextures: Boolean = false,
     )
 
     private val MEMORY_PROFILES = mapOf(
         "com.nacon.robocoproguecity" to MemoryProfile(256, true),       // RoboCop: Rogue City
         // Assassin's Creed Shadows: 6.8 and 7.6 GB while the world loads, closed by the system on a phone with 16 GB too;
-        // 3.8 GB of the GPU's and 2.3 GB free with the saving (logs of 2026-12-23).
-        "com.ubisoft.assassinscreed.Red" to MemoryProfile(256, true, upToRamMb = 16 * 1024),
+        // 3.8 GB of the GPU's and 2.3 GB free with the saving (logs of 2026-12-23). Since 2026-12-24 a phone with 16 GB keeps
+        // the heaps whole, with the textures inside them: 2.4 GB of the phone's memory free in the world against 2.7 with
+        // heaps backed where used, and no GPU fault in 5 minutes where every such run had some.
+        "com.ubisoft.assassinscreed.Red" to MemoryProfile(256, true, upToRamMb = 16 * 1024, sparseUpToRamMb = 12 * 1024,
+            heapTextures = true),
         // No Man's Sky: 5.3 GiB of textures while a world loads (0.5.14 log), none of them in a heap.
         "uk.co.hellogames.nms" to MemoryProfile(512, false),
         // Rust: 7.2 GB of its own and 2.5 GB of the GPU's before its menu is there (0.5.80 logs), most of it unused.
@@ -78,7 +83,12 @@ object GameProfiles {
 
     /** And whether its heaps are backed only where used. */
     fun sparseHeapsByItself(bundleId: String, ramMb: Int): Boolean =
-        savesMemoryByItself(bundleId, ramMb) && memoryProfile(bundleId)!!.sparseHeaps
+        savesMemoryByItself(bundleId, ramMb) && memoryProfile(bundleId)!!.let { it.sparseHeaps && ramMb <= it.sparseUpToRamMb }
+
+    /** Whether its textures lie in the memory of the game's heaps (MachlatorJni.EXP_HEAP_TEXTURES): only while the heaps are
+     *  whole, those backed where used hold their textures anyway. */
+    fun heapTexturesByItself(bundleId: String, ramMb: Int): Boolean =
+        savesMemoryByItself(bundleId, ramMb) && memoryProfile(bundleId)!!.heapTextures
 
     /** And whether the memory it does not use goes to storage. */
     fun coldMemoryByItself(bundleId: String, ramMb: Int): Boolean =
