@@ -5,6 +5,10 @@ and with a write to memory. So does the form
 with a swap behind each read whatever the shader is like (OtherShaderForm). The two swaps behind every read of 0.5.44 -
 0.5.93 are drawn for comparison.
 
+And the trial MACHLATOR_HELPER_END_SWAP=1 (kTranslatorAbEndSwapWrites): a shader that writes an image keeps the one swap at its
+end when it has three reads or more, also where it reads again behind the write; one with two reads keeps a swap behind each;
+a shader that writes no image is the same module with the trial and without.
+
 Runs on Mesa's software driver inside WSL (gcc, g++, libvulkan-dev, mesa-vulkan-drivers); says so and passes when there is
 no WSL.
 
@@ -62,7 +66,19 @@ SHADERS = {
                 "    a = s * 0.5 + READ(texelFetch(tex, at / 4, 2)); }\n", "each"),
     "memory": (HEAD + "layout(early_fragment_tests) in;\nvoid main() {" + BODY + "    a = s; b = only_w;\n"
                "    if (which == 11u && !gl_HelperInvocation) imageStore(img, at, s + only_w); }\n", "each"),
+    "memory_mid": (HEAD + "layout(early_fragment_tests) in;\nvoid main() {" + BODY +
+                   "    if (which == 11u && !gl_HelperInvocation) imageStore(img, at, s + only_w);\n"
+                   "    s += READ(textureLod(tex, v.xy * 0.5, 0.0));\n    a = s; b = only_w; }\n", "each"),
+    "memory_few": (HEAD + "layout(early_fragment_tests) in;\nvoid main() {\n    ivec2 at = ivec2(gl_FragCoord.xy);\n"
+                   "    vec4 s = READ(texture(tex, v.xy * 3.0)) + READ(textureLod(tex, v.yx, 1.0));\n    a = s; b = s.yzwx;\n"
+                   "    if (which == 11u && !gl_HelperInvocation) imageStore(img, at, s); }\n", "each"),
+    # The write between the outputs: one of them is written before it, the other at the end.
+    "memory_last": (HEAD + "layout(early_fragment_tests) in;\nvoid main() {" + BODY + "    a = s;\n"
+                    "    if (which == 11u && !gl_HelperInvocation) imageStore(img, at, s + only_w);\n    b = only_w; }\n", "each"),
 }
+# Where the swap goes with the trial, if not where it goes without. "memory" has nothing at its end the swap could go into
+# (its outputs are written before the branch of the write), so it keeps a swap behind each read.
+WITH_TRIAL = {"memory_mid": "end", "memory_last": "end"}
 PLAIN = "#define READ(x) (x)\n"
 SWAPS = """vec4 twice(vec4 x) { x.x = subgroupQuadSwapHorizontal(subgroupQuadSwapHorizontal(x.x)); return x; }
 uvec4 twice(uvec4 x) { x.x = subgroupQuadSwapHorizontal(subgroupQuadSwapHorizontal(x.x)); return x; }
@@ -120,12 +136,16 @@ def main() -> int:
         each = OUT / f"{name}_each.spv"
         said_each = wsl(f"{keep} '{posix(plain)}' '{posix(each)}' each").split()
         swaps = compile_glsl(f"{name}_swaps", "frag", source.replace("void main()", SWAPS + "void main()"))
+        trial = OUT / f"{name}_trial.spv"
+        said_trial = wsl(f"{keep} '{posix(plain)}' '{posix(trial)}' writes").split()
         want, got, before = picture(plain), picture(kept), picture(swaps)
         drawn = sum(any(want[i:i + 16]) for i in range(0, len(want), 16))
-        wrong = differ(want, got) + differ(want, picture(each))
+        wrong = differ(want, got) + differ(want, picture(each)) + differ(want, picture(trial))
         ok = wrong == 0 and said[1] == where and said_each == [said[0], "each"] and int(said[0]) == source.count("READ(") and drawn > 3000
+        ok = ok and said_trial == [said[0], WITH_TRIAL.get(name, where)] and (name in WITH_TRIAL) == (trial.read_bytes() != kept.read_bytes())
         bad += not ok
-        print(f"{name}: {said[0]} reads, swap {'at the end' if said[1] == 'end' else 'behind each'}, {drawn} pixels drawn, "
+        print(f"{name}: {said[0]} reads, swap {'at the end' if said[1] == 'end' else 'behind each'}"
+              f"{', at the end with the trial' if name in WITH_TRIAL and said_trial[1] == 'end' else ''}, {drawn} pixels drawn, "
               f"{wrong} differ{'' if ok else ': FAILED'} (two swaps behind each: {differ(want, before)} differ)")
     print("FAILED" if bad else "PASSED")
     return 1 if bad else 0

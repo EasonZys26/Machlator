@@ -283,12 +283,55 @@ constexpr uint32_t kTranslatorAbHonestNan = 1024u;
 //     Which is faster on a phone has not been measured. Nothing changes without the shader converter's checks.
 constexpr uint32_t kTranslatorAbJoinedRuns = 2048u;
 constexpr uint32_t kJoinedRunWords = 4;  // what one read takes; longer runs gave no more (offline, 2026-12-24)
+// The five below came out of a search of 2026-12-24 over Assassin's Creed Shadows' 776 functions on the PC's Turnip (as an
+// Adreno 830). The first three are on; MACHLATOR_CHECKED_ACCESS=0 (launcher Debug, Runtime switches) sets all three bits.
+// The three together, that game's functions: kernels 7.5 % fewer instructions, 23.6 % fewer memory reads a thread and 29 %
+// fewer estimated cycles of waiting for them (the preamble, run once a dispatch, is a third longer); fragment functions
+// 1.1 % and 9.6 %; vertex functions 4.4 % and 4.3 %. A game without the shader converter's checks is translated as before:
+// not one module of Dead Island 2's and Lies of P's global libraries or of Path of Exile 2's dumps differs. No phone has
+// measured any of it.
+//   kTranslatorAbCastEndsReads: a pointer cast between a checked word's address and its load (`bitcast i32* to float*`, every
+//     float field of Metal's shader converter) keeps the word out of the form "the address stays, the value is made 0"
+//     (air_field_checks.hpp words_read), as before: it gets a selected 64-bit address.
+//   kTranslatorAbFullStoreTest: the converter's checked write, `select %in_range, ptr %address, ptr inttoptr (i64 1024)`,
+//     gets no guard and each store through it runs the whole test of store_addr (AirLowering::select_guard), as before.
+//   kTranslatorAbNoCheckedHoist: a constant-buffer read behind the converter's check of the buffer's length,
+//     `select (icmp ugt i32 %bytes, K), ptr %cbuffer, ptr null`, is no uniform read for hoist_uniform_constant_loads, and
+//     data loads over the budget are all left where they are, as before. Without the bit such a read goes to the top of the
+//     entry block with its check: in a kernel that is ahead of the thread-in-grid branch, where the driver's preamble takes it.
+constexpr uint32_t kTranslatorAbCastEndsReads = 4096u;
+constexpr uint32_t kTranslatorAbFullStoreTest = 8192u;
+constexpr uint32_t kTranslatorAbNoCheckedHoist = 16384u;
+constexpr uint32_t kTranslatorAbCheckedAccess = kTranslatorAbCastEndsReads | kTranslatorAbFullStoreTest |
+                                                kTranslatorAbNoCheckedHoist;
+//   kTranslatorAbGridConstant (MACHLATOR_GRID_CONSTANT=1; a trial, off by default): every thread of every kernel asks whether
+//     it lies outside the dispatch's grid (AirLowering::setup_grid_clip), although a dispatch of whole groups
+//     (dispatchThreadgroups, and the one with an indirect buffer) has no grid and the runtime says so in the kernel's
+//     arguments. With the bit the question stands behind a specialization constant (kGridSpecId), and such a dispatch takes a
+//     pipeline with the constant 0, in which the driver drops the question and what hangs on it (compute_variant). Offline,
+//     Assassin's Creed Shadows' 634 kernels with the constant 0: 4.4 % fewer instructions. A trial because that pipeline
+//     is one more variant of the kernel: nothing builds it ahead of the kernel's first dispatch yet (the PSO library and the
+//     kernels built before a game starts know the variant with the question), so the first dispatch of each kernel waits
+//     for the driver, and a kernel dispatched both ways is compiled twice.
+constexpr uint32_t kTranslatorAbGridConstant = 32768u;
+// SpecId of "threads of this dispatch may lie outside its grid" in a kernel (0..2 are the threadgroup's size). Its default
+// is 1, so a pipeline made without it is the kernel as it always was.
+constexpr uint32_t kGridSpecId = 3;
+//   kTranslatorAbEndSwapWrites (MACHLATOR_HELPER_END_SWAP=1; a trial, off by default): where helper pixels are kept through
+//     texture reads (Turnip on Adreno 8xx, keep_helpers_through_reads), a fragment function that writes an image gets the one
+//     swap at its end and one in the write, not a swap behind each of its reads, when it has three reads or more. Offline, 12
+//     of Assassin's Creed Shadows' 106 fragment functions change (terrain), and all 106 together have 4.4 % fewer
+//     instructions and a quarter fewer texture instructions. It changes the guard that stops a GPU fault on Adreno 8xx, so a
+//     phone has to say that the fault stays away.
+constexpr uint32_t kTranslatorAbEndSwapWrites = 65536u;
 constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
                                             kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
                                             kTranslatorAbLegacyTexBufEntry | kTranslatorAbOcclusionFar |
                                             kTranslatorAbRowLoads | kTranslatorAbSingleSample |
                                             kTranslatorAbOwnChecks |
-                                            kTranslatorAbHonestNan | kTranslatorAbJoinedRuns;
+                                            kTranslatorAbHonestNan | kTranslatorAbJoinedRuns |
+                                            kTranslatorAbCheckedAccess | kTranslatorAbGridConstant |
+                                            kTranslatorAbEndSwapWrites;
 void set_translator_ab(uint32_t mask);
 uint32_t translator_ab();
 // The float widths (bits 16 and 32) for which the device keeps NaN, the infinities and the sign of zero when a shader asks

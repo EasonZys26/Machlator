@@ -1928,6 +1928,18 @@ void AirLowering::setup_grid_clip() {
         spv.emit_op(154 /* OpAny */, {t_bool, any_ge, ge});
         uint32_t outside_grid = spv.alloc_id();
         spv.emit_op(167 /* OpLogicalAnd */, {t_bool, outside_grid, has_grid, any_ge});
+        // A dispatch of whole groups has no grid, and the runtime knows it when it picks the pipeline: there the constant is
+        // 0 (compute_variant) and the driver drops the question, and with it the "inactive thread" test of every write of a
+        // kernel with a barrier. The runtime writes "no grid" into the arguments of such a dispatch as before, so both
+        // pipelines of a kernel do the same there. kTranslatorAbGridConstant, a trial.
+        if (translator_ab() & kTranslatorAbGridConstant) {
+            const uint32_t may = spv.spec_const_u32(t_u32, 1, kGridSpecId);
+            const uint32_t may_b = spv.alloc_id();
+            spv.emit_op(171 /* OpINotEqual */, {t_bool, may_b, may, spv.const_u32(0)});
+            const uint32_t both = spv.alloc_id();
+            spv.emit_op(167 /* OpLogicalAnd */, {t_bool, both, outside_grid, may_b});
+            outside_grid = both;
+        }
         // Dispatch-range guard: Adreno 8xx was observed to launch an extra row of workgroups for
         // some odd group counts (reported on Adreno 825/830 by the d2r-mobile port, issues #256/#261:
         // flickering light lists). Those workgroups would write past the game's tile buffers, so any

@@ -847,6 +847,9 @@ private:
     bool field_guard(const AirInst& inst);
     bool field_gep(const AirInst& inst);
     bool usable_here(uint32_t vid) const;
+    // The shader converter's checked write (checked_store_guard).
+    std::vector<uint8_t> store_only{};  // by value: stores take it as their address, nothing else takes it; built on first use
+    bool checked_store_guard(const AirInst& inst, uint32_t cond);
 
     // --- State set up by local_pointer_lowering() (or used from there on).
     uint32_t cur_bb{};

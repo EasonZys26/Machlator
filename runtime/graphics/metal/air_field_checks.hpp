@@ -17,6 +17,14 @@
 // is known: words with the same (number / g) are in one element of g words. Where no factor is known (an offset the shader has
 // read somewhere) nothing is joined: such words may be neighbours in a plain list, whose last ones may well be missing.
 //
+// "Read beside the check" (FieldCheck::reads): where all that is done with a check's pointer is to read a word or two at the
+// number that was checked, in the check's block, the buffer's address stays as it is and the value read is made 0 out of
+// range. A float field is read through a pointer cast of its address (`bitcast i32* to float*`), which counts as such a read
+// since 2026-12-25 (find(, casts); before, every float field got the form with a selected address). A phi that takes the
+// pointer or the address is another use, and was not seen as one until then: seven culling kernels of Assassin's Creed
+// Shadows and six more passed a checked address through a phi and read it behind it, and where the check failed they read
+// the buffer's first words in place of 0.
+//
 // Runs (find(run), kTranslatorAbJoinedRuns, vertex functions only, off by default): there such words do share a check when
 // they are read in one block and their numbers follow each other, at most `run` of them. That is how a game that decodes its
 // vertices itself reads them from a raw buffer (Assassin's Creed Shadows: a switch over vertex formats, each word of a
@@ -61,8 +69,10 @@ public:
     explicit FieldChecks(const AirModule& m) : mod_(m) {}
 
     // By the value of the select. A check that shares its element with no other is a group of its own. `run`: words without a
-    // known element that follow each other in one block share a check, at most that many of them (0, 1: none do).
-    std::unordered_map<uint32_t, FieldCheck> find(uint32_t run = 0) {
+    // known element that follow each other in one block share a check, at most that many of them (0, 1: none do). `casts`: a
+    // word read through a pointer cast of its address is a word read (false: kTranslatorAbCastEndsReads).
+    std::unordered_map<uint32_t, FieldCheck> find(uint32_t run = 0, bool casts = true) {
+        casts_ = casts;
         struct Found {
             const AirInst* select;
             FieldCheck c;
@@ -173,24 +183,39 @@ private:
 
     const AirModule& mod_;
     std::vector<const AirInst*> def_;
-    std::unordered_map<uint32_t, std::vector<const AirInst*>> uses_;  // of the selects and of the addresses made of them
+    std::unordered_map<uint32_t, std::vector<const AirInst*>> uses_;  // of the selects and of what is made of them (level_)
 
+    // The uses of the selects, then those of the addresses made of them, then those of the addresses' pointer casts
+    // (`bitcast i32* to float*`: every float field is read through one). A phi that takes one of them is a use as well.
     void note_uses(const std::vector<const AirInst*>& selects) {
         uses_.clear();
+        level_.clear();
         for (const AirInst* s : selects) uses_[s->val_idx];
-        for (int step = 0; step < 2; ++step) {  // the selects' uses, then those of the addresses
+        const int steps = casts_ ? 3 : 2;
+        for (int step = 0; step < steps; ++step) {
             std::vector<uint32_t> made;
+            const auto use = [&](uint32_t a, const AirInst& in) {
+                const auto it = uses_.find(a);
+                if (it == uses_.end() || (!it->second.empty() && it->second.back() == &in)) return;
+                const auto l = level_.find(a);
+                if ((l == level_.end() ? 0 : l->second) != step) return;
+                it->second.push_back(&in);
+                if (in.val_idx >= mod_.values.size()) return;
+                if (step == 0 && in.rec_code == 43 /* GEP */) made.push_back(in.val_idx);
+                if (step == 1 && steps == 3 && in.rec_code == 3 /* CAST */ && in.op_kind == 11 /* bitcast */ && is_pointer(in.val_idx)) {
+                    made.push_back(in.val_idx);
+                }
+            };
             for (const AirInst& in : mod_.insts) {
-                for (const uint32_t a : in.args) {
-                    const auto it = uses_.find(a);
-                    if (it == uses_.end() || (!it->second.empty() && it->second.back() == &in)) continue;
-                    if (step == 0 || of_second_.count(a) != 0) it->second.push_back(&in);
-                    if (step == 0 && in.rec_code == 43 /* GEP */ && in.val_idx < mod_.values.size()) made.push_back(in.val_idx);
+                for (const uint32_t a : in.args) use(a, in);
+                for (const auto& from : in.phi_incoming) {
+                    if (from.first >= 0 && static_cast<uint64_t>(from.first) < mod_.values.size()) use(static_cast<uint32_t>(from.first), in);
                 }
             }
             for (const uint32_t v : made) {
+                if (uses_.count(v) != 0) continue;  // a value of an earlier step keeps its level
                 uses_[v];
-                of_second_.insert(v);
+                level_[v] = step + 1;
             }
         }
     }
@@ -198,6 +223,10 @@ private:
     // something else is done with it.
     uint32_t words_read(const AirInst& select, uint32_t index) const {
         uint32_t n = 0;
+        const auto word_load = [&](const AirInst* load) {
+            return load->rec_code == 20 /* LOAD */ && load->bb_idx == select.bb_idx && is_word(load->explicit_type) && load->align % 4 == 0 &&
+                   !load->args.empty();
+        };
         for (const AirInst* gep : uses_.at(select.val_idx)) {
             if (gep->rec_code != 43 /* GEP */ || gep->args.size() != 2 || gep->args[0] != select.val_idx || gep->bb_idx != select.bb_idx ||
                 gep->clamp_array_indices || !is_word(gep->explicit_type)) {
@@ -210,9 +239,17 @@ private:
             const auto users = uses_.find(gep->val_idx);
             if (idx != index || users == uses_.end()) return UINT32_MAX;
             for (const AirInst* load : users->second) {
-                if (load->rec_code != 20 /* LOAD */ || load->bb_idx != select.bb_idx || !is_word(load->explicit_type) || load->align % 4 != 0) {
-                    return UINT32_MAX;
+                const auto cast = level_.find(load->val_idx);
+                if (cast != level_.end() && cast->second == 2 && load->rec_code == 3 /* CAST */ && load->bb_idx == select.bb_idx &&
+                    load->args.size() == 1 && load->args[0] == gep->val_idx) {
+                    // The address as a pointer to another word type: what is read through it is the checked word all the same.
+                    for (const AirInst* through : uses_.at(load->val_idx)) {
+                        if (!word_load(through) || through->args[0] != load->val_idx) return UINT32_MAX;
+                        ++n;
+                    }
+                    continue;
                 }
+                if (!word_load(load) || load->args[0] != gep->val_idx) return UINT32_MAX;
                 ++n;
             }
         }
@@ -222,7 +259,8 @@ private:
         return type < mod_.types.size() && (mod_.types[type].kind == AirType::Int || mod_.types[type].kind == AirType::Float) &&
                mod_.types[type].bits == 32;
     }
-    std::unordered_set<uint32_t> of_second_;
+    std::unordered_map<uint32_t, int> level_;  // 1: an address made of a select, 2: a pointer cast of such an address
+    bool casts_ = true;
     std::vector<uint32_t> same_;
     std::map<std::vector<uint32_t>, uint32_t> made_;
 

@@ -696,6 +696,19 @@ void set_debug_options(const MetalDebugOptions& opts) {
                  "(MACHLATOR_JOINED_READS=1)%s", kJoinedRunWords,
                  (opts.translator_ab & kTranslatorAbOwnChecks) ? "; without effect while MACHLATOR_FIELD_CHECKS=0" : "");
     }
+    if (opts.translator_ab & kTranslatorAbCheckedAccess) {
+        MLR_LOGW(kTag, "Shaders keep the shader converter's checked reads where they are written, and its checked writes and "
+                 "float fields in their dearer forms, as before 2026-12-25 (MACHLATOR_CHECKED_ACCESS=0)");
+    }
+    if (opts.translator_ab & kTranslatorAbGridConstant) {
+        MLR_LOGW(kTag, "Kernels: a dispatch without a grid takes a pipeline of its own, in which no thread asks whether it lies "
+                 "outside one; nothing builds that pipeline ahead of the first dispatch (MACHLATOR_GRID_CONSTANT=1)");
+    }
+    if (opts.translator_ab & kTranslatorAbEndSwapWrites) {
+        MLR_LOGW(kTag, "Helper pixels: a fragment function that writes an image and has three reads or more gets one swap at "
+                 "its end and one in each write, not one behind each read (MACHLATOR_HELPER_END_SWAP=1); only where helper pixels "
+                 "are kept through reads (Turnip on Adreno 8xx)");
+    }
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
     g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);

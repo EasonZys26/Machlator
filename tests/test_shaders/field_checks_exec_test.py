@@ -10,6 +10,11 @@ that gets out of it shows. A second kernel writes the fields.
 
 Also: how many checks are left (OpULessThan), and that words whose element is not known keep checks of their own.
 
+Float fields are read through a pointer cast of the checked address (`bitcast i32* to float*`). Such a word is still a word read
+beside its check: of a word or two the buffer's address stays and the value is made 0 (MLR_CORPUS_AB=4096 takes that back, the
+third translation here). A checked address that goes through a phi, or that is written through its cast, is not: the kernels
+`through_phi` and `cast_written` say by their results that those keep the selected address.
+
 Needs gcc, libvulkan-dev and mesa-vulkan-drivers in WSL; without them the kernels are only translated and validated.
 
     python tests/test_shaders/field_checks_exec_test.py
@@ -44,12 +49,13 @@ BYTES = ("  %{t}s = shl i32 %n, 6\n  %{t}b = and i32 %{t}s, 1048512\n",  # eleme
 LIST = ("  %{t}b = add i32 %n, 0\n", "  %{t}i = add i32 %{t}b, {k}\n")  # words one behind the other: no element is known
 
 
-def kernel(form: tuple[str, str], fields: list[int], again: bool, space: int, behind: bool = True) -> str:
+def kernel(form: tuple[str, str], fields: list[int], again: bool, space: int, behind: bool = True, cast: bool = False) -> str:
     """For each number asked for: each field, and (`behind`) the word behind the first one, which has no check of its own.
 
     Without that word the pointers of a check are only read through at the number that was checked: of a word or two the buffer's
-    address then stays as it is, and the result is made 0."""
+    address then stays as it is, and the result is made 0. `cast`: the fields are floats, read through a cast of the address."""
     base, index = form
+    word, at = ("float", "f") if cast else ("i32", "a")
     per = len(fields) + behind
     body = base.replace("{t}", "")
     for j, k in enumerate(fields):
@@ -63,11 +69,14 @@ def kernel(form: tuple[str, str], fields: list[int], again: bool, space: int, be
   %{t}p = select i1 %{t}c, ptr addrspace({space}) %items, ptr addrspace({space}) null
   %{t}x = sext i32 %{t}i to i64
   %{t}a = getelementptr i32, ptr addrspace({space}) %{t}p, i64 %{t}x
-  %{t}v = load i32, ptr addrspace({space}) %{t}a, align 4
+  %{t}f = bitcast ptr addrspace({space}) %{t}a to ptr addrspace({space})
+  %{t}v = load {word}, ptr addrspace({space}) %{t}{at}, align 4
   %{t}q = add i64 %at, {j}
   %{t}r = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %{t}q
-  store i32 %{t}v, ptr addrspace(1) %{t}r, align 4
+  store {word} %{t}v, ptr addrspace(1) %{t}r, align 4
 """
+        if not cast:
+            body = body.replace(f"  %{t}f = bitcast ptr addrspace({space}) %{t}a to ptr addrspace({space})\n", "")
         if j == 0 and behind:
             body += f"""  %na = getelementptr inbounds i32, ptr addrspace({space}) %{t}a, i64 1
   %nv = load i32, ptr addrspace({space}) %na, align 4
@@ -109,8 +118,10 @@ end:
 """
 
 
-def writer(fields: list[int]) -> str:
-    """For each number asked for: 256 * its place in the list + the field's word, into each field of that element of buffer 3."""
+def writer(fields: list[int], cast: bool = False) -> str:
+    """For each number asked for: 256 * its place in the list + the field's word, into each field of that element of buffer 3.
+
+    `cast`: through a pointer cast of the checked address."""
     body = "  %b = mul i32 %n, 55\n  %w = lshr i32 %bytes, 2\n  %v = shl i32 %l, 8\n"
     for j, k in enumerate(fields):
         body += f"""  %i{j} = add i32 %b, {k}
@@ -119,7 +130,41 @@ def writer(fields: list[int]) -> str:
   %x{j} = sext i32 %i{j} to i64
   %a{j} = getelementptr i32, ptr addrspace(1) %p{j}, i64 %x{j}
   %v{j} = add i32 %v, {k}
-  store i32 %v{j}, ptr addrspace(1) %a{j}, align 4
+"""
+        if cast:
+            body += f"  %f{j} = bitcast ptr addrspace(1) %a{j} to ptr addrspace(1)\n  store i32 %v{j}, ptr addrspace(1) %f{j}, align 4\n"
+        else:
+            body += f"  store i32 %v{j}, ptr addrspace(1) %a{j}, align 4\n"
+    text = kernel(WORDS, [0], False, 1)
+    start = text.index("  %at = mul i64")
+    return text[:start] + body + text[text.index("  br label %next\nnext:"):]
+
+
+PHI_FIELDS = [3, 9]  # the odd places of the list read the first one, the even places the second
+
+
+def through_phi() -> str:
+    """Two checked words of an element; which one is read is decided behind them, so the read takes its address from a phi."""
+    body = "  %b = mul i32 %n, 55\n  %w = lshr i32 %bytes, 2\n"
+    for j, k in enumerate(PHI_FIELDS):
+        body += f"""  %i{j} = add i32 %b, {k}
+  %c{j} = icmp ult i32 %i{j}, %w
+  %p{j} = select i1 %c{j}, ptr addrspace(1) %items, ptr addrspace(1) null
+  %x{j} = sext i32 %i{j} to i64
+  %a{j} = getelementptr i32, ptr addrspace(1) %p{j}, i64 %x{j}
+"""
+    body += """  %bit = and i32 %l, 1
+  %first = icmp ne i32 %bit, 0
+  br i1 %first, label %one, label %two
+one:
+  br label %both
+two:
+  br label %both
+both:
+  %a = phi ptr addrspace(1) [ %a0, %one ], [ %a1, %two ]
+  %v = load i32, ptr addrspace(1) %a, align 4
+  %r = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %l6
+  store i32 %v, ptr addrspace(1) %r, align 4
 """
     text = kernel(WORDS, [0], False, 1)
     start = text.index("  %at = mul i64")
@@ -175,10 +220,21 @@ def main() -> int:
         "one_of_bytes": (kernel(BYTES, [6], False, 1, False), 16, lambda n: (n << 6 & 1048512) >> 2, [6], [0, 1, 31, 32, 33, 16383, M32, 1 << 26], 16 * 32 + 6),
         "no_buffer": (kernel(WORDS, [0, 1], False, 1, False), STRIDE, lambda n: n * STRIDE & M32, [0, 1], rare, 0),
     }
-    lone = {"one_field", "two_fields", "far_fields", "one_word", "two_words", "one_of_bytes", "no_buffer"}
+    cases |= {  # floats, read through a cast of the checked address
+        "one_float": (kernel(WORDS, [3], False, 1, False, True), STRIDE, lambda n: n * STRIDE & M32, [3], rare, words),
+        "two_floats": (kernel(WORDS, [2, 9], False, 2, False, True), STRIDE, lambda n: n * STRIDE & M32, [2, 9], rare, words),
+        "float_word": (kernel(LIST, [0], False, 1, False, True), 0, lambda n: n, [0], few, words),
+        "floats": (kernel(WORDS, fields, False, 1, False, True), STRIDE, lambda n: n * STRIDE & M32, fields, rare, words),
+    }
+    floats = {"one_float", "two_floats", "float_word", "floats"}
+    cheap = {"one_float", "two_floats", "float_word"}  # a word or two: the address stays, the value is made 0
+    lone = {"one_field", "two_fields", "far_fields", "one_word", "two_words", "one_of_bytes", "no_buffer"} | floats
     written = [0, 2, 11, 12, 54]
     asked = [0, 3, 17, 18, 19, M32, -7 * unwrap & M32, 77777]  # the 18th is cut: 10 words of it are there
     cases["written"] = (writer(written), STRIDE, None, written, asked, 18 * STRIDE + 10)
+    cases["cast_written"] = (writer(written, True), STRIDE, None, written, asked, 18 * STRIDE + 10)
+    cases["through_phi"] = (through_phi(), STRIDE, lambda n: n * STRIDE & M32, PHI_FIELDS, rare, words)
+    writers = {"written", "cast_written"}
     for old in in_dir.glob("*"):
         old.unlink()
     for name, case in cases.items():
@@ -188,7 +244,7 @@ def main() -> int:
         (in_dir / f"0000_cs_{name}_cs_abcdef0123456789.air.bc").write_bytes(wrap_bitcode(bc.read_bytes()))
     bad, spv = 0, {}
     exe = corpus.build()
-    for way, env in (("shared", {}), ("own", {"MLR_CORPUS_AB": "512"})):
+    for way, env in (("shared", {}), ("own", {"MLR_CORPUS_AB": "512"}), ("stopped", {"MLR_CORPUS_AB": "4096"})):
         out = work / way
         out.mkdir(exist_ok=True)
         res = subprocess.run([str(exe), str(in_dir), str(out)], capture_output=True, text=True, env={**os.environ, **env})
@@ -206,9 +262,13 @@ def main() -> int:
     for name, (_, element, _, fs, _, _) in cases.items():
         shared, own = (comparisons(spv[name, w].read_bytes()) for w in ("shared", "own"))
         # Each element gets one check a block instead of one a field; the shader's own comparisons stay in the module, unused.
-        blocks = 1 if name == "written" else len({(k // element if element else k, j > len(fs) // 2) for j, k in enumerate(fs)})
+        blocks = 1 if name in writers or name == "through_phi" else len({(k // element if element else k, j > len(fs) // 2) for j, k in enumerate(fs)})
         if shared - own != blocks:
             print(f"{name}: {shared - own} shared checks, not {blocks}")
+            bad += 1
+        # A cast between the address and the read changes the translation only where the cheap form is taken.
+        if (spv[name, "shared"].read_bytes() != spv[name, "stopped"].read_bytes()) != (name in cheap):
+            print(f"{name}: the form with the address kept is {'not taken' if name in cheap else 'taken'} through a pointer cast")
             bad += 1
 
     if not shutil.which("wsl"):
@@ -222,13 +282,15 @@ def main() -> int:
     icd = "VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)"
     rnd, checked, cut = random.Random(5), 0, 0
     for name, (_, element, start, fs, numbers, there) in cases.items():
-        writes = name == "written"
-        memory = bytearray(struct.pack("<131072I", *(rnd.randrange(1, 1 << 32) for _ in range(131072))))
+        writes = name in writers
+        # Floats: no word is not-a-number, so that a driver has no reason to change one on its way.
+        keep = ~(1 << 23) & M32 if name in floats else M32
+        memory = bytearray(struct.pack("<131072I", *(rnd.randrange(1, 1 << 32) & keep for _ in range(131072))))
         data = struct.unpack_from(f"<{there + 4}I", memory, AT_ITEMS)
         struct.pack_into(f"<{2 + len(numbers)}I", memory, AT_ASKED, 4 * there + 2, len(numbers), *numbers)  # 2: bytes of no whole word
         image = work / f"{name}.mem"
         image.write_bytes(memory)
-        for way in ("shared", "own"):
+        for way in ("shared", "own", "stopped"):
             r = wsl(f"{icd} {run} '{posix(spv[name, way])}' base '{posix(image)}'")
             if r.returncode:
                 print(f"{name}, {way}: failed ({r.returncode}) {r.stderr[:300]}")
@@ -247,7 +309,7 @@ def main() -> int:
                 bad += len(wrong)
                 print("\n".join(f"{name}, {way}: {w}" for w in wrong[:6]), end="\n" if wrong else "")
                 continue
-            per = len(fs) + (name not in lone)
+            per = 1 if name == "through_phi" else len(fs) + (name not in lone)
             for i, n in enumerate(numbers):
                 at = [start(n) + k & M32 for k in fs]
                 want = []
@@ -256,7 +318,9 @@ def main() -> int:
                     whole = all(b < there for b in group or [a])
                     want.append(data[a] if a < there and (whole or way == "own") else 0)
                     cut += a < there and not whole and way == "shared"
-                if name not in lone:
+                if name == "through_phi":
+                    want = [want[0] if i & 1 else want[1]]
+                elif name not in lone:
                     want.append(data[at[0] + 1] if want[0] else 0)  # behind the first field's check, as in the shader
                 have = got[i * per:(i + 1) * per]
                 checked += len(want)

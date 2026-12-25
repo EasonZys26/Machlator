@@ -1299,7 +1299,7 @@ bool AirLowering::field_guard(const AirInst& inst) {
         if (!(translator_ab() & kTranslatorAbOwnChecks)) {
             // A vertex the game decodes itself lies in its buffer as a whole; a kernel's neighbours are a plain list.
             const bool runs = (translator_ab() & kTranslatorAbJoinedRuns) != 0 && fn.stage == ShaderStage::Vertex;
-            field_checks = FieldChecks(mod).find(runs ? kJoinedRunWords : 0u);
+            field_checks = FieldChecks(mod).find(runs ? kJoinedRunWords : 0u, (translator_ab() & kTranslatorAbCastEndsReads) == 0);
         }
     }
     const auto it = field_checks.find(inst.val_idx);
@@ -1381,9 +1381,73 @@ bool AirLowering::field_guard(const AirInst& inst) {
 // pointers): the result takes the guard of what was picked, nil being the null buffer with its mask. Before, the sum of
 // the unguarded select and its index was tested again at every access; a large index added to nil even passed that
 // test. Fills the result's guard (its value itself is the caller's); false = no guard, every use tests by itself.
+// `select %in_range, ptr %address, ptr inttoptr (i64 1024)`, the checked WRITE of Metal's shader converter:
+//     %a = getelementptr i32, ptr %buffer, i64 (sext %i)
+//     %q = select (icmp ult i32 (shl %i, 2), %bytes), ptr %a, ptr inttoptr (i64 1024)
+//     store i32 %v, ptr %q
+// select_guard below knows no address with a run-time index, so such a select had no guard and every store through it ran
+// the whole test of store_addr on the selected address (is it valid, is it inside the null buffer: 9 operations) although
+// %a had its buffer's guard already. Here the select keeps %a's address and guard, and its mask says "write sink" where the
+// check fails; store_addr_of looks at the mask alone. The writes are the same: where the check fails the store went to the
+// sink before too (1024 is no valid address), and so it did where the buffer is nil; where it passes the address is %a's,
+// which a store through %a itself trusts in the same way. Only for a select that nothing but stores take as their address:
+// nothing else reads the guard given here. 180 kernels of Assassin's Creed Shadows have such writes (0.9 % of the kernels'
+// instructions, offline Turnip, 2026-12-24). false = not this form.
+bool AirLowering::checked_store_guard(const AirInst& inst, uint32_t cond) {
+    if (translator_ab() & kTranslatorAbFullStoreTest) return false;
+    if (store_only.empty()) {
+        store_only.assign(mod.values.size(), 0);
+        std::vector<uint8_t> other(mod.values.size(), 0);
+        for (const AirInst& in : mod.insts) {
+            const bool store = in.rec_code == 44 || in.rec_code == 24;
+            for (size_t a = 0; a < in.args.size(); ++a) {
+                const uint32_t v = in.args[a];
+                if (v >= mod.values.size() || in.names_block(a)) continue;
+                (store && a == 0 ? store_only : other)[v] = 1;
+            }
+            for (const auto& from : in.phi_incoming) {
+                if (from.first >= 0 && static_cast<uint64_t>(from.first) < other.size()) other[static_cast<size_t>(from.first)] = 1;
+            }
+        }
+        for (size_t v = 0; v < other.size(); ++v) {
+            if (other[v]) store_only[v] = 0;
+        }
+    }
+    if (!store_only[inst.val_idx]) return false;
+    const auto no_address = [&](uint32_t vid) {  // nil, or a constant below every address a buffer can have
+        const AirValue& v = mod.values[vid];
+        if (v.kind != AirValue::Const) return false;
+        if (v.is_null || v.is_undef) return true;
+        if (v.ce_rec_code != 11 /* CE_CAST */ || v.ce_opcode != 10 /* inttoptr */ || v.elems.empty() || v.elems[0] >= mod.values.size()) {
+            return false;
+        }
+        const AirValue& c = mod.values[v.elems[0]];
+        return c.kind == AirValue::Const && c.ce_rec_code == 0 && !c.is_undef && c.elems.empty() &&
+               (c.is_null || (c.i_val >= 0 && static_cast<uint64_t>(c.i_val) < kMinValidAddr));
+    };
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t pv = inst.args[k], cv = inst.args[1 - k];
+        if (pv >= mod.values.size() || cv >= mod.values.size() || !no_address(cv)) continue;
+        if (local_ptrs.count(pv) || multi_ptrs.count(pv) || !has_guard_here(pv)) continue;
+        const AirValue s = mod.values[pv];
+        if (s.guard_mask == 0 || s.guarded_root == 0) continue;
+        const uint32_t nil_mask = spv.const_u32(kDynNullWordMask);
+        const uint32_t mask = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {t_u32, mask, cond, k == 0 ? s.guard_mask : nil_mask, k == 0 ? nil_mask : s.guard_mask});
+        AirValue& d = mod.values[inst.val_idx];
+        copy_guard(d, s);
+        d.guard_mask = mask;
+        d.zero_unless = 0;
+        d.is_physical_ptr = true;
+        return true;
+    }
+    return false;
+}
+
 bool AirLowering::select_guard(const AirInst& inst, uint32_t cond) {
     if (inst.val_idx >= mod.values.size() || null_bda == 0 || spv.result_type_of(cond) != t_bool) return false;
     if (field_guard(inst)) return true;
+    if (checked_store_guard(inst, cond)) return true;
     struct Side {
         uint32_t root = 0, mask = 0, off = 0;
         bool nil = false;

@@ -375,7 +375,7 @@ bool AirLowering::begin() {
     join_split_arrays(mod);
     retype_scratch_allocas(mod);
     promote_const_buffer_allocas(mod, fn.name);
-    hoist_uniform_constant_loads(mod, fn.name);
+    hoist_uniform_constant_loads(mod, fn.name, fn.stage == ShaderStage::Compute);
     // MLR_MESH_BEGIN
     if (mesh_kind != MeshKind::None && !mesh_plan()) return false;
     if (mesh_kind != MeshKind::None) lp_inst_of_val.clear();  // def_of: the plan moved the instructions
@@ -1181,7 +1181,9 @@ bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t
     // MLR_MESH_END
     if (!air::AirLowering(fn, out_spirv, out_error, linked, linked_uses).run()) return false;
     merge_image_fences_spirv(out_spirv);
-    if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) keep_helpers_through_reads(out_spirv, other_shader_form());
+    if (fn.stage == ShaderStage::Fragment && helper_texel_reads()) {
+        keep_helpers_through_reads(out_spirv, other_shader_form(), (translator_ab() & kTranslatorAbEndSwapWrites) != 0);
+    }
     return true;
 }
 

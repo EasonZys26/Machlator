@@ -9,7 +9,11 @@
  * (tests/test_msl/run_source_exec_test.py).
  *   spv_exec <vertex module.spv> base <memory.bin> <vertices>
  * A vertex function is run once a vertex, as points nobody rasterises, with the same buffers
- * (tests/test_shaders/joined_reads_exec_test.py). */
+ * (tests/test_shaders/joined_reads_exec_test.py).
+ * From the environment, for a kernel (tests/test_shaders/grid_constant_exec_test.py): SPV_GROUP threads a group and SPV_GROUPS
+ * groups, both along x (1 and 1 without them); SPV_GRID, the width of the dispatch's grid as the runtime writes it into the
+ * kernel's arguments (0 = no grid; without it 1 x 1 x 1); SPV_SPEC3, the value of the specialization constant with SpecId 3
+ * (not given to the pipeline without it). */
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -96,7 +100,15 @@ int main(int argc, char** argv) {
     }
     memset(host + kAt[kOut], 0xAB, kResult * 4 + 64);
     memset(host + kTable, 0, kBytes - kTable);
-    for (uint32_t i = 0; i < 3; ++i) memcpy(host + kTable + kGridAt + i * 4, &(uint32_t){1}, 4);
+    const char* env;
+    uint32_t grid[3] = {1, 1, 1};
+    if ((env = getenv("SPV_GRID")) != NULL) {
+        grid[0] = (uint32_t)atoi(env);
+        if (grid[0] == 0) grid[1] = grid[2] = 0;
+    }
+    memcpy(host + kTable + kGridAt, grid, sizeof(grid));
+    const uint32_t group = (env = getenv("SPV_GROUP")) != NULL && atoi(env) > 0 ? (uint32_t)atoi(env) : 1;
+    const uint32_t groups = (env = getenv("SPV_GROUPS")) != NULL && atoi(env) > 0 ? (uint32_t)atoi(env) : 1;
     VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf};
     const uint64_t base = vkGetBufferDeviceAddress(dev, &ai);
     if ((base & 255) || base >> 40) { fprintf(stderr, "the buffer's address 0x%llx does not serve\n", (unsigned long long)base); return 1; }
@@ -121,9 +133,10 @@ int main(int argc, char** argv) {
     VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, words * 4, code};
     VkShaderModule sm;
     CHECK(vkCreateShaderModule(dev, &smci, NULL, &sm));
-    const uint32_t size[3] = {1, 1, 1};
-    VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    VkSpecializationInfo si = {3, me, 12, size};
+    const uint32_t spec3 = (env = getenv("SPV_SPEC3")) != NULL;
+    const uint32_t size[4] = {group, 1, 1, spec3 ? (uint32_t)atoi(env) : 0};
+    VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    VkSpecializationInfo si = {3 + spec3, me, 12 + 4 * spec3, size};
     VkComputePipelineCreateInfo cp = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", &si}, pl, 0, 0};
     VkPipeline pipe;
@@ -181,7 +194,7 @@ int main(int argc, char** argv) {
         vkCmdDraw(cmd, vertices, 1, 0, 0);
         vkCmdEndRendering(cmd);
     } else {
-        vkCmdDispatch(cmd, 1, 1, 1);
+        vkCmdDispatch(cmd, groups, 1, 1);
     }
     CHECK(vkEndCommandBuffer(cmd));
     VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cmd, 0, NULL};

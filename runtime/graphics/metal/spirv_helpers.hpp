@@ -21,6 +21,15 @@
 //
 // Hence the zero: of n and n + 1 one is even, so (n & (n + 1)) & 1 is 0 for whatever n the swap gives, and no value
 // changes by it.
+//
+// A trial (`end_through_writes`, metal_shaders.hpp kTranslatorAbEndSwapWrites, off by default): a shader that writes an image
+// keeps the one swap at its end when it has three reads or more, and each write gets a swap of the word as it is there,
+// worked into the texel it writes. Every read before a write reaches that write through its swap, every read behind it
+// reaches the end's; so each read is still followed by a quad operation that depends on it and that the compiler has to
+// keep. Assassin's Creed Shadows' terrain functions have up to 94 reads and one write; with the trial the game's fragment
+// functions have 4.4 % fewer instructions and a quarter fewer of the texture kind (offline Turnip as Adreno 830,
+// 2026-12-25; 12 of 106 change). With a read or two the swap behind each read ends the helper pixels sooner, so those keep
+// it. No phone has said yet that the fault stays away with it.
 #pragma once
 
 #include <cstddef>
@@ -38,8 +47,10 @@ struct KeptReads {
 
 // For a fragment shader. A module without reads, or one that does not parse, is left alone. `behind_each`: a swap behind every
 // read whatever the shader is like (metal_shaders.hpp OtherShaderForm: no word that lives through the whole shader).
-inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool behind_each = false) {
+// `end_through_writes`: the trial above.
+inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool behind_each = false, bool end_through_writes = false) {
     constexpr uint32_t kOutput = 3, kPrivate = 6;
+    constexpr uint32_t kFewReads = 3;  // below it a shader that writes an image keeps a swap behind each read
     KeptReads result;
     if (words.size() < 5 || words[0] != 0x07230203u) return result;
     struct Type {
@@ -64,6 +75,14 @@ inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool b
         const auto [it, added] = read_use.emplace(vec, comp);
         if (!added && comp < it->second) it->second = comp;
     };
+    // end_through_writes: the types of what the functions compute and of the constants, to know what a write writes.
+    std::unordered_map<uint32_t, uint32_t> value_type;
+    std::vector<uint8_t> is_type(end_through_writes ? size_t{words[3]} + 1 : 0, 0);
+    const auto texel_type = [&](uint32_t texel) -> uint32_t {  // 0: not something a zero can be worked into
+        const auto it = value_type.find(texel);
+        return it != value_type.end() && is_32bit(scalar_of(it->second)) ? it->second : 0;
+    };
+    uint32_t image_writes = 0;
     uint32_t main_fn = 0, u32 = 0, void_t = 0, bool_t = 0, ways_out = 0;
     uint32_t fn = 0, fn_result = 0, fn_params = 0, fn_param_type = 0, demote_fn = 0;
     size_t first_fn = 0, store = 0, end = 0;  // end: where the last block's swap goes
@@ -72,6 +91,13 @@ inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool b
         const uint32_t n = words[i] >> 16, op = words[i] & 0xffffu;
         if (n == 0 || n > words.size() - i) return {};
         const uint32_t* w = &words[i];
+        if (end_through_writes && n >= 2 && w[1] < is_type.size()) {
+            if (op >= 19 && op <= 39) {  // OpTypeVoid ... OpTypeForwardPointer
+                is_type[w[1]] = 1;
+            } else if (n >= 3 && is_type[w[1]] && (in_function || (op >= 41 && op <= 52) || op == 1)) {  // constants, OpUndef
+                value_type[w[2]] = w[1];
+            }
+        }
         if (op == 17 && n == 2) {
             has_group |= w[1] == 61;
             has_quad |= w[1] == 68;
@@ -108,6 +134,8 @@ inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool b
             ++ways_out;
             end = store != 0 ? store : i;
             sinks = store != 0;
+        } else if (op == 99 && end_through_writes && n >= 4 && texel_type(w[3]) != 0) {
+            ++image_writes;  // OpImageWrite: a swap of its own where the one at the end is taken
         } else if (op == 252 || op == 4416 || op == 99 || (op >= 227 && op <= 242)) {
             no_end = true;  // OpKill, OpTerminateInvocation, OpImageWrite, atomics
         } else if (op == 81 && n == 5) {
@@ -123,6 +151,7 @@ inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool b
         i += n;
     }
     if (result.reads == 0 || first_fn == 0 || main_fn == 0) return {};
+    if (image_writes != 0 && result.reads < kFewReads) no_end = true;
     result.at_end = !behind_each && ways_out == 1 && !no_end && (sinks || demote_fn != 0);
 
     uint32_t next = words[3];
@@ -232,6 +261,15 @@ inline KeptReads keep_helpers_through_reads(std::vector<uint32_t>& words, bool b
             const size_t store_at = out.size();
             out.insert(out.end(), w, w + n);
             out[store_at + 2] = value;
+        } else if (result.at_end && image_writes != 0 && op == 99 && n >= 4 && texel_type(w[3]) != 0) {
+            // The word as it is here through a swap of its own, into the texel that is written.
+            const uint32_t so_far = next++;
+            put(61 /* OpLoad */, {u32, so_far, word});
+            const uint32_t z = swapped_zero(so_far), texel = next++;
+            with_zero(texel_type(w[3]), texel, w[3], z, false);
+            const size_t write_at = out.size();
+            out.insert(out.end(), w, w + n);
+            out[write_at + 3] = texel;
         } else if (is_read(op, n, w)) {
             const auto use = read_use.find(w[2]);
             const uint32_t k = use == read_use.end() ? 0 : use->second;

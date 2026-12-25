@@ -53,6 +53,8 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ROW_LOADS", "1", str(R.string.switch_row_loads)),
             RuntimeSwitch("MACHLATOR_JOINED_READS", "1", str(R.string.switch_joined_reads)),
             RuntimeSwitch("MACHLATOR_SUBMIT_THREAD", "1", str(R.string.switch_submit_thread)),
+            RuntimeSwitch("MACHLATOR_GRID_CONSTANT", "1", str(R.string.switch_grid_constant)),
+            RuntimeSwitch("MACHLATOR_HELPER_END_SWAP", "1", str(R.string.switch_helper_end_swap)),
             GameProfiles.isNintendo(java.io.File(setup.game.appDir)).let { itself ->
                 RuntimeSwitch("MACHLATOR_HONEST_NAN", if (itself) "0" else "1", str(if (itself) R.string.switch_honest_nan_on else R.string.switch_honest_nan), onByDefault = itself)
             },
@@ -77,6 +79,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_A8_FORMAT", "0", str(R.string.switch_a8_format), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MSAA", "0", str(R.string.switch_msaa), onByDefault = true),
             RuntimeSwitch("MACHLATOR_FIELD_CHECKS", "0", str(R.string.switch_field_checks), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_CHECKED_ACCESS", "0", str(R.string.switch_checked_access), onByDefault = true),
             RuntimeSwitch("MACHLATOR_EMPTY_FRAGMENT", "0", str(R.string.switch_empty_fragment), onByDefault = true),
             RuntimeSwitch("MACHLATOR_EVEN_PRESENTS", "1", str(R.string.switch_even_presents)),
             RuntimeSwitch("MACHLATOR_ICB_UNPACK", "1", str(R.string.switch_icb_unpack)),

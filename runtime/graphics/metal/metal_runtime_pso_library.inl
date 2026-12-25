@@ -1626,13 +1626,19 @@ const ComputeLimits& compute_limits() {
 // `into`: a pipeline built ahead for metal_runtime_particles.inl, into that cache and not the run's own. `not_cached`: the
 // pipeline is wanted only if the driver has it already; set, with a null answer, when it would have to be compiled (asked
 // only of a driver with supports_cache_control()).
+// `grid_free`: the pipeline of a dispatch that has no grid (kTranslatorAbGridConstant): kGridSpecId is 0 in it.
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z, const uint32_t* stage_in,
-                                   VkPipelineCache into, bool* not_cached, const uint32_t* threadgroup_words) {
+                                   VkPipelineCache into, bool* not_cached, const uint32_t* threadgroup_words, bool grid_free) {
     // Threadgroup size (SpecIds 0..2), then the stage-in descriptor words when there is one (kStageInSpecBase..) and the
     // lengths of the threadgroup memory (kThreadgroupSpecBase..).
-    uint32_t spec_data[3 + kStageInSpecWords + kThreadgroupArgs] = {x, y, z};
-    VkSpecializationMapEntry entries[3 + kStageInSpecWords + kThreadgroupArgs] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    uint32_t spec_data[4 + kStageInSpecWords + kThreadgroupArgs] = {x, y, z};
+    VkSpecializationMapEntry entries[4 + kStageInSpecWords + kThreadgroupArgs] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
     uint32_t n_spec = 3;
+    if (grid_free) {
+        spec_data[n_spec] = 0;
+        entries[n_spec] = {kGridSpecId, n_spec * 4, 4};
+        ++n_spec;
+    }
     if (stage_in) {
         for (uint32_t i = 0; i < kStageInSpecWords; ++i, ++n_spec) {
             spec_data[n_spec] = stage_in[i];
@@ -1698,9 +1704,10 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
         hud_cached = r == VK_SUCCESS;
         cpci.flags = flags;
         if (r != VK_SUCCESS) pipe = VK_NULL_HANDLE;
-        if (hud_cached && !ahead && !t_bg_worker && !t_psolib_warmup) particles::note_kept(fn, {x, y, z});
+        if (hud_cached && !ahead && !t_bg_worker && !t_psolib_warmup && !grid_free) particles::note_kept(fn, {x, y, z});
     }
-    if (r != VK_SUCCESS && !ahead && !stage_in && !threadgroup_words) {
+    // The pack's pipelines are the kernels as they always were: a grid-free one is not among them.
+    if (r != VK_SUCCESS && !ahead && !stage_in && !threadgroup_words && !grid_free) {
         pipe = particles::from_pack(cpci, fn->pack_key, {x, y, z});
         if (pipe != VK_NULL_HANDLE) {
             r = VK_SUCCESS;
@@ -1776,8 +1783,9 @@ struct CsVariantKey {
     const void* pso;
     uint32_t x, y, z;
     uint64_t memory = 0;  // a hash of the lengths of its [[threadgroup(n)]] memory; 0 = none
+    bool grid_free = false;  // for dispatches without a grid (create_compute_pipeline)
     bool operator==(const CsVariantKey& o) const {
-        return pso == o.pso && x == o.x && y == o.y && z == o.z && memory == o.memory;
+        return pso == o.pso && x == o.x && y == o.y && z == o.z && memory == o.memory && grid_free == o.grid_free;
     }
 };
 struct CsVariantKeyHash {
@@ -1785,6 +1793,7 @@ struct CsVariantKeyHash {
         uint64_t h = reinterpret_cast<uintptr_t>(k.pso) * 0x9E3779B97F4A7C15ULL;
         h ^= (static_cast<uint64_t>(k.x) << 40) ^ (static_cast<uint64_t>(k.y) << 20) ^ k.z;
         h ^= k.memory * 0xC2B2AE3D27D4EB4FULL;
+        if (k.grid_free) h = ~h * 0x9E3779B97F4A7C15ULL;
         return static_cast<size_t>(h ^ (h >> 29));
     }
 };
@@ -1873,13 +1882,15 @@ bool simulation_may_wait(const MlrMTLComputePipelineState* pso) {
 // SpecIds 0..2). Returns VK_NULL_HANDLE when the size is not supported by the device, or, with *left_out set, when the
 // dispatch is to be left out this time (simulation_may_wait). `threadgroup_words`: the encoder's threadgroup memory lengths;
 // a kernel with [[threadgroup(n)]] parameters has a pipeline for each set of them, which no table of the library names.
+// `grid_free`: the dispatch has no grid, and the trial kTranslatorAbGridConstant is on: the variant in which no thread asks
+// whether it lies outside one. The library, the kernels built ahead and the parts of large groups know only the other.
 VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* left_out = nullptr,
-                           const uint32_t* threadgroup_words = nullptr) {
+                           const uint32_t* threadgroup_words = nullptr, bool grid_free = false) {
     if (!pso || !fn_has_module(pso->fn)) return pso ? pso->pipeline : VK_NULL_HANDLE;
     uint32_t x = static_cast<uint32_t>(std::max<uint64_t>(1, tg.width));
     uint32_t y = static_cast<uint32_t>(std::max<uint64_t>(1, tg.height));
     uint32_t z = static_cast<uint32_t>(std::max<uint64_t>(1, tg.depth));
-    if (x == kDefaultTg[0] && y == kDefaultTg[1] && z == kDefaultTg[2] && pso->pipeline != VK_NULL_HANDLE) {
+    if (x == kDefaultTg[0] && y == kDefaultTg[1] && z == kDefaultTg[2] && !grid_free && pso->pipeline != VK_NULL_HANDLE) {
         return pso->pipeline;
     }
     const ComputeLimits& lim = compute_limits();
@@ -1888,13 +1899,15 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
         return group_parts::first(pso, x, y, z, lim.max_size, lim.max_invocations);
     }
     CsVariantKey key{pso, x, y, z};
+    key.grid_free = grid_free;
     if (!pso->fn->threadgroup_args) threadgroup_words = nullptr;
     for (uint32_t i = 0; threadgroup_words && i < kThreadgroupArgs; ++i) {
         if (pso->fn->threadgroup_args >> i & 1u) key.memory = (key.memory ^ threadgroup_words[i]) * 0x9E3779B97F4A7C15ULL + i + 1;
     }
     // R10: the PSO's own slots first (no lock); see MlrMTLComputePipelineState::variant_slots.
     const bool use_slots = !legacy_record_paths();
-    const uint64_t slot_key = static_cast<uint64_t>(x) | (static_cast<uint64_t>(y) << 21) | (static_cast<uint64_t>(z) << 42);
+    const uint64_t size_key = static_cast<uint64_t>(x) | (static_cast<uint64_t>(y) << 21) | (static_cast<uint64_t>(z) << 42);
+    const uint64_t slot_key = size_key | (grid_free ? 1ULL << 63 : 0);  // never kVariantClaiming: x, y and z are below 2^21
     if (use_slots) {
         for (const auto& s : pso->variant_slots) {
             const uint64_t k = s.key.load(std::memory_order_acquire);
@@ -2020,7 +2033,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
             return found;
         }
         if (!t_bg_worker) {
-            ++g_cs_tg_hist[slot_key];
+            ++g_cs_tg_hist[size_key];
             ++g_cs_tg_hist_total;
         }
         g_cs_compiling.insert(pso);
@@ -2033,7 +2046,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     const int64_t t0 = steady_now_ns();
     bool not_cached = false;
     VkPipeline pipe = create_compute_pipeline(pso->fn, x, y, z, pso->has_stage_in ? pso->stage_in : nullptr, VK_NULL_HANDLE,
-                                              may_wait ? &not_cached : nullptr, threadgroup_words);
+                                              may_wait ? &not_cached : nullptr, threadgroup_words, grid_free);
     if (not_cached) {
         {
             std::lock_guard lock(g_cs_variant_mtx);
@@ -2047,7 +2060,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
             MLR_LOGI(kTag, "The particle simulation %s (%zu words) %ux%ux%u is left out until its pipeline is built, in the "
                      "background%s", fn_name_or(pso->fn, "cs"), fn_words(pso->fn), x, y, z, particles::where_it_was(pso->fn));
         }
-        bg_submit(pso, BgRank::kDispatch, [pso, tg] { compute_variant(pso, tg); });
+        bg_submit(pso, BgRank::kDispatch, [pso, tg, grid_free] { compute_variant(pso, tg, nullptr, nullptr, grid_free); });
         return leave_out();
     }
     if (!t_bg_worker) {

@@ -16,7 +16,8 @@
 
 VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
                                    const uint32_t* stage_in = nullptr, VkPipelineCache into = VK_NULL_HANDLE,
-                                   bool* not_cached = nullptr, const uint32_t* threadgroup_words = nullptr);
+                                   bool* not_cached = nullptr, const uint32_t* threadgroup_words = nullptr,
+                                   bool grid_free = false);
 
 namespace particles {
 

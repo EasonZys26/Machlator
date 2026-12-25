@@ -295,8 +295,9 @@ void retype_scratch_allocas(AirModule& mod);
 // code indexes.
 void join_split_arrays(AirModule& mod);
 
-// Moves the entry block's uniform constant-load chains to its top (sets mod.entry_uniform_prefix).
-void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name);
+// Moves the entry block's uniform constant-load chains to its top (sets mod.entry_uniform_prefix). `kernel`: a compute
+// function, whose checked reads get the larger budget.
+void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name, bool kernel);
 
 // Replaces every call of a function defined in the module itself by a copy of its body (Apple's compiler leaves large
 // static functions as calls: 113 of the 499 functions of Baldur's Gate 3's Core.metallib). `k` is fn's decoded module.

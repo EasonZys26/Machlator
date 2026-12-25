@@ -2141,6 +2141,19 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     if (const char* v = std::getenv("MACHLATOR_JOINED_READS"); v && std::strcmp(v, "1") == 0) {
         mdo.translator_ab |= gfx::metal::kTranslatorAbJoinedRuns;
     }
+    // On by default: the shader converter's checked reads of constant buffers go to a function's start, its checked writes
+    // and float fields take the cheaper forms (metal_shaders.hpp kTranslatorAbCheckedAccess).
+    if (const char* v = std::getenv("MACHLATOR_CHECKED_ACCESS"); v && std::strcmp(v, "0") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbCheckedAccess;
+    }
+    // Speed tests: a kernel's pipeline without the grid question for dispatches that have no grid; one helper-pixel swap at
+    // the end of a fragment function that writes an image.
+    if (const char* v = std::getenv("MACHLATOR_GRID_CONSTANT"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbGridConstant;
+    }
+    if (const char* v = std::getenv("MACHLATOR_HELPER_END_SWAP"); v && std::strcmp(v, "1") == 0) {
+        mdo.translator_ab |= gfx::metal::kTranslatorAbEndSwapWrites;
+    }
     // The same place: not-a-number and the infinities count in shaders. nxnative_module.cpp sets it for its apps.
     if (const char* v = std::getenv("MACHLATOR_HONEST_NAN"); v && std::strcmp(v, "1") == 0) {
         mdo.translator_ab |= gfx::metal::kTranslatorAbHonestNan;

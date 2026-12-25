@@ -1419,7 +1419,10 @@ VkPipeline cenc_prepare_dispatch_args(MlrMTLComputeCommandEncoder* enc, MTLSize 
         trace_cb(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
     bool left_out = false;
-    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out, enc->threadgroup_words);
+    // No grid (a dispatch of whole groups; the kernel's arguments say so below): with the trial on, the kernel's pipeline
+    // without the question "am I outside the grid".
+    const bool grid_free = grid[0] == 0 && (translator_ab() & kTranslatorAbGridConstant) != 0;
+    VkPipeline pipe = compute_variant(enc->active_pso, tg, &left_out, enc->threadgroup_words, grid_free);
     if (left_out) return VK_NULL_HANDLE;
     if (pipe == VK_NULL_HANDLE) {
         if (s_drop_warn.fetch_add(1, std::memory_order_relaxed) < 32) {
