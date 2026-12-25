@@ -722,6 +722,8 @@
     <string name="guard_on">guard on</string>
     <string name="gyroscope_aiming">Gyroscope aiming</string>
     <string name="gyroscope_speed">Gyroscope speed</string>
+    <string name="gyroscope_speed_up_down">Gyroscope speed up / down</string>
+    <string name="gyroscope_speed_up_down_hint">In percent of the gyroscope speed. Many games turn the view more slowly up and down than to the sides: set more here.</string>
     <string name="gyroscope_while_it_is_on">Gyroscope while it is on</string>
     <string name="h_264_plays_everywhere_h_265">H.264 plays everywhere. H.265 makes a smaller file, but older programs do not open it.</string>
     <string name="h_min_left">%1$s h %2$s min left</string>
@@ -975,7 +977,7 @@
     <string name="mali_drivers_note">This phone has a Mali GPU: games run on it only in part so far. If a game ends when its scene appears, try a PanVK driver. These come from their own authors and are experimental; take the package for adrenotools and install it here.</string>
     <string name="map">Map</string>
     <string name="marked_buttons">Marked buttons</string>
-    <string name="marked_buttons_only_while_a_button">\"Marked buttons\": only while a button marked \"Gyroscope while it is on\" is held, the aim button for instance. With a connected controller: while its left trigger is held. Its own gyroscope is used, if it has one.</string>
+    <string name="marked_buttons_only_while_a_button">\"Marked buttons\": only while a button marked \"Gyroscope while it is on\" is held, the aim button for instance. With a connected controller: while its left trigger is held. Its own gyroscope is used, if it has one; if the view moves by itself, put the controller down for two seconds and it finds its rest.</string>
     <string name="max_clock">Max clock</string>
     <string name="max_clock_the_highest_clock_heat">Max clock: the highest clock heat allows. Awake: the GPU never powers down. Both heat more.</string>
     <string name="may_need_a_restart">may need a restart</string>
@@ -1497,6 +1499,10 @@
     <string name="switch_pack_maps">On by default: the small memory blocks of a game are placed side by side, so that Linux counts fewer of them (it allows 65530, then the game ends). \"0\" = the system places each one, as up to 0.5.93.</string>
     <string name="switch_lazy_code">A test: the game\'s code is read from its file when it first runs, 16 KB at a time, and not all of it at the start. Code the game never runs then takes no memory (a large game has 150-400 MB of code). The first use of each piece costs some microseconds.</string>
     <string name="switch_args_ring_lean">A test: the argument tables of draws (the args ring) keep two chunks of 16 MB; a further one goes after 600 frames without a use, and the next is made ahead on a thread of its own, not on the one that records. 16-32 MB less GPU memory in most games. The log line Args ring shows the chunks made and freed.</string>
+    <string name="switch_bg3_slices">On by default. Baldur\'s Gate 3: each thread takes its draws\' constants from a slice of its own. Untick it when the ground or an object shows another one\'s texture for a moment.</string>
+    <string name="switch_bg3_patches">On by default. Baldur\'s Gate 3: all the changes to the game\'s own code that make it faster. Without the tick the game runs as it was made, slower.</string>
+    <string name="switch_prerotate">On by default: the picture is drawn already turned for the screen. Off, Android turns every frame. For phones that restart or show nothing at the first picture.</string>
+    <string name="switch_fast_display">On by default: the game asks for the screen\'s highest refresh rate. Off, the screen keeps the rate it has.</string>
     <string name="switch_event_order">On by default: when a game uses two command queues, their work runs in the order it asks for with its events (MTLEvent). \"0\" = in the order it is handed in, as up to 0.5.90, to compare the picture.</string>
     <string name="switch_join_submits">On by default: when a game uses two command queues, its command buffers are cut only where the other queue may need a part of them earlier, and such a part is handed to the GPU together with what follows it. Without the tick there is a cut at every wait and each part is handed over on its own, as up to 0.6.5. For comparing the frame rate, or if the picture breaks.</string>
     <string name="switch_even_presents">Smoothness test for games with an FPS limit (also the thermal guard\'s 30): every frame stays on the screen for the same time, instead of being shown the moment it is finished. The picture gets a few milliseconds older. Turn the camera slowly with it and without it and compare. Has no effect with frame generation or without a limit.</string>

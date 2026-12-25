@@ -314,6 +314,8 @@ class ControlsEngine(private val sink: ControlSink) {
     var lookSens = 100
     var gyroMode = GYRO_OFF
     var gyroSens = 100
+    /** Up and down, in percent of [gyroSens]. */
+    var gyroSensY = 100
     var gyroInvertX = false
     var gyroInvertY = false
     /** Maps a point of the view to the game picture (0..1); null: the view is the picture. */
@@ -1518,7 +1520,7 @@ class ControlsEngine(private val sink: ControlSink) {
         }
         val k = gyroSens / 100f
         val yaw = (if (abs(yawRight) < GYRO_NOISE) 0f else yawRight) * (if (gyroInvertX) -1f else 1f)
-        val pitch = (if (abs(pitchUp) < GYRO_NOISE) 0f else pitchUp) * (if (gyroInvertY) -1f else 1f)
+        val pitch = (if (abs(pitchUp) < GYRO_NOISE) 0f else pitchUp) * (if (gyroInvertY) -1f else 1f) * gyroSensY / 100f
         if (isKbm) {
             val dx = yaw * GYRO_POINTS_PER_RAD * k * dt
             val dy = -pitch * GYRO_POINTS_PER_RAD * k * dt

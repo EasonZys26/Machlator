@@ -822,6 +822,35 @@ static void test_core_strings(const std::string& dir) {
 }
 
 static int64_t live_objects();
+// An address made from a string: its path is a string of its own, for a file as for a web page (issue 165).
+static void test_url_paths(const std::string& dir) {
+    const auto made = [](const char* s, void* base) { return msg(msg(cls("NSURL"), "alloc"), "initWithString:relativeToURL:", str(s), base); };
+    const auto path = [](void* url) {
+        const char* s = msg<const char*>(msg(url, "path"), "UTF8String");
+        return std::string(s ? s : "<nil>");
+    };
+    void* folder = msg(cls("NSURL"), "fileURLWithPath:", str(dir));
+    void* save = made("My%20Save/a.txt", folder);
+    CHECK(objc::object_class(save) == static_cast<ObjcClass*>(cls("NSURL")));
+    CHECK_TEXT(path(save), dir + "/My Save/a.txt");
+    CHECK_TEXT(msg<const char*>(save, "fileSystemRepresentation"), dir + "/My Save/a.txt");
+    CHECK_TEXT(path(folder), dir);
+    CHECK_TEXT(path(msg(cls("NSURL"), "URLWithString:", str("file:///data/My%20Save"))), "/data/My Save");
+    CHECK_TEXT(path(msg(cls("NSURL"), "URLWithString:", str("https://example.com/a%20b/c?d=/e#f"))), "/a b/c");
+    CHECK_TEXT(path(msg(cls("NSURL"), "URLWithString:", str("https://example.com?d=/e"))), "");
+    CHECK_TEXT(text(msg(save, "absoluteString")), "file://" + dir + "/My Save/a.txt");
+    CHECK_TEXT(path(msg(msg(save, "URLByDeletingLastPathComponent"), "URLByAppendingPathComponent:", str("b.txt"))), dir + "/My Save/b.txt");
+    CHECK_TEXT(text(msg(save, "lastPathComponent")), "a.txt");
+    void* page = msg(cls("NSURL"), "URLWithString:", str("https://example.com:81/a?d=e"));
+    CHECK_TEXT(text(msg(page, "host")), "example.com");
+    CHECK_TEXT(text(msg(page, "query")), "d=e");
+    CHECK(!msg<bool>(page, "isEqual:", save));
+    CHECK(msg<bool>(page, "isEqual:", msg(cls("NSURL"), "URLWithString:", str("https://example.com:81/a?d=e"))));
+    CHECK(msg<uint64_t>(page, "hash") == msg<uint64_t>(msg(cls("NSURL"), "URLWithString:", str("https://example.com:81/a?d=e")), "hash"));
+    CHECK_TEXT(text(msg(page, "description")), "https://example.com:81/a?d=e");
+    CHECK(!fw::cf_is_string(page));
+}
+
 // No proxy, said the way CFNetwork says it, and the two-step message box.
 static void test_no_proxies() {
     const char* net = "CFNetwork";
@@ -2049,6 +2078,7 @@ int main(int argc, char** argv) {
     test_text_alert();
     test_core_functions();
     test_core_strings(std::string(argv[1]) + "/..");
+    test_url_paths(std::string(argv[1]) + "/..");
     test_no_proxies();
     test_storyboard();
     test_code_storyboard();

@@ -2436,7 +2436,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     CM(url, "URLWithString:", +[](ObjcClass* c, SEL, void* str) -> void* {
         std::string t = cf_string_utf8(str);
-        if (t.rfind("file://", 0) == 0) t = t.substr(7);
+        if (t.rfind("file://", 0) == 0) {  // kept as the path it names
+            if (void* plain = fw_msg(str, "stringByRemovingPercentEncoding")) t = cf_string_utf8(plain);
+            t = t.substr(7);
+        }
         auto* u = static_cast<CFStringObj*>(objc::alloc_object(c ? c : g_cls_nsurl, sizeof(CFStringObj)));
         new (&u->utf8) std::string(t);
         objc::set_object_dtor(u, &cf_string_obj_dtor);

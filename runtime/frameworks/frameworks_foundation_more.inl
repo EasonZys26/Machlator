@@ -2297,12 +2297,18 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             }
             return objc::autorelease_object(r);
         });
-        AM(g_cls_nsurl, "isEqual:", +[](void* self, SEL, void* other) -> bool {
-            return self == other || (other && cf_string_utf8(self) == cf_string_utf8(other) &&
-                                     (objc::object_class(other) == g_cls_nsurl || cf_is_string(other)));
+        // In place of NSObject's own, which AM would leave there.
+        const auto instead = [](const char* sel, auto fn) { objc::register_method(g_cls_nsurl, sel, reinterpret_cast<IMP>(fn)); };
+        instead("isEqual:", +[](void* self, SEL, void* other) -> bool {
+            return self == other || (other && (objc::object_class(other) == g_cls_nsurl || cf_is_string(other)) &&
+                                     cf_string_utf8(self) == cf_string_utf8(other));
         });
-        AM(g_cls_nsurl, "hash", +[](void* self, SEL) -> uint64_t { return std::hash<std::string>()(cf_string_utf8(self)); });
-        AM(g_cls_nsurl, "description", +[](void* self, SEL) -> void* { return fw_msg(self, "absoluteString"); });
+        instead("hash", +[](void* self, SEL) -> uint64_t { return std::hash<std::string>()(cf_string_utf8(self)); });
+        instead("description", +[](void* self, SEL) -> void* { return fw_msg(self, "absoluteString"); });
+        AM(g_cls_nsurl, "fileSystemRepresentation", +[](void* self, SEL) -> const char* {
+            void* path = fw_msg(self, "path");
+            return path ? fw_msg<const char*>(path, "fileSystemRepresentation") : nullptr;
+        });
         AM(g_cls_nsurl, "relativeString", +[](void* self, SEL) -> void* { return fw_msg(self, "absoluteString"); });
         AM(g_cls_nsurl, "baseURL", +[](void*, SEL) -> void* { return nullptr; });
     }

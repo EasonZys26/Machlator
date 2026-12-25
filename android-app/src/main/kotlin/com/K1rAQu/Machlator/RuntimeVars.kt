@@ -8,6 +8,8 @@ object RuntimeVars {
     const val COLD_MEMORY = "MACHLATOR_COLD_MEMORY"
     const val TURNIP_NOLRZ = "MACHLATOR_TURNIP_NOLRZ"
     const val PAD_XINPUT_ORDER = "MACHLATOR_PAD_XINPUT_ORDER"
+    /** =0: the screen keeps the refresh rate it has (GameActivity, not the runtime, asks for the fastest). */
+    const val FAST_DISPLAY = "MACHLATOR_FAST_DISPLAY"
 
     /**
      * Test switches that are gone, with what they turned on (0.6.15): the search for Resident Evil Village's lost GPU, solved

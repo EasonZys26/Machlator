@@ -430,6 +430,7 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
         fun gyro() = live.gyroMode != 0
         choice("gyro", str(R.string.gyroscope_aiming), str(R.string.marked_buttons_only_while_a_button), LiveSettings.GYRO_LABELS, 0, { live.gyroMode }) { live.gyroMode = it }
         percent("gys", str(R.string.gyroscope_speed), "", sensMin, sensMax, 10, 100, { live.gyroSens }, { gyro() }) { live.gyroSens = it }
+        percent("gysy", str(R.string.gyroscope_speed_up_down), str(R.string.gyroscope_speed_up_down_hint), sensMin, sensMax, 10, 100, { live.gyroSensY }, { gyro() }) { live.gyroSensY = it }
         toggle("gyy", str(R.string.invert_up_down), "", false, { live.gyroInvertY }, { gyro() }) { live.gyroInvertY = it }
         toggle("gyx", str(R.string.invert_left_right), "", false, { live.gyroInvertX }, { gyro() }) { live.gyroInvertX = it }
 

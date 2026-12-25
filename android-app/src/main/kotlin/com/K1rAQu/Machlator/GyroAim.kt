@@ -9,6 +9,7 @@ import android.hardware.SensorManager
 import android.os.Build
 import android.view.InputDevice
 import android.view.Surface
+import java.util.Locale
 
 /**
  * The phone's gyroscope for aiming (LiveSettings.gyroMode): how fast the phone turns, as the player sees it on the
@@ -37,6 +38,9 @@ class GyroAim(
 
     /** Where the readings come from now. */
     private class Source(val manager: SensorManager, val sensor: Sensor, val controller: InputDevice?, val toPad: Boolean)
+
+    /** What each controller says while it lies still, by its id: kept while the game is out of sight. */
+    private val rests = HashMap<Int, GyroRest>()
 
     private var source: Source? = null
     private var lastNs = 0L
@@ -98,7 +102,12 @@ class GyroAim(
         val gy = e.values[1]
         if (from.controller != null) {
             val (yaw, pitch) = GyroStick.turnOf(from.controller.vendorId, gx, gy, e.values[2])
-            onTurn(yaw, pitch, dt, true)
+            val rest = rests.getOrPut(from.controller.id) { GyroRest() }
+            if (rest.reading(yaw, pitch, dt)) {
+                report(String.format(Locale.US, "Gyroscope aiming: the controller lies still and says %.3f to the right, %.3f up " +
+                    "(rad/s): taken off from now on", rest.yaw, rest.pitch))
+            }
+            onTurn(yaw - rest.yaw, pitch - rest.pitch, dt, true)
             return
         }
         // A vector of the phone in screen axes (x right, y up), by how the picture is turned.

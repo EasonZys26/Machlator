@@ -102,10 +102,11 @@ class LiveSettings {
     var padHaptics = 1
     /**
      * Aiming with the phone's gyroscope (ControlsEngine.GYRO_*): off, while a button marked for it is held or latched,
-     * or always; its speed in percent and the two directions turned round.
+     * or always; its speed in percent, up and down in percent of that, and the two directions turned round.
      */
     var gyroMode = 0
     var gyroSens = 100
+    var gyroSensY = 100
     var gyroInvertX = false
     var gyroInvertY = false
     /** The HUD over the game: not this game's, one for all of them ([save] keeps it in its own file). */
@@ -292,6 +293,7 @@ class LiveSettings {
         p.setProperty(K_PAD_HAPTICS, padHaptics.toString())
         p.setProperty(K_GYRO_MODE, gyroMode.toString())
         p.setProperty(K_GYRO_SENS, gyroSens.toString())
+        p.setProperty(K_GYRO_SENS_Y, gyroSensY.toString())
         p.setProperty(K_GYRO_INVERT_X, gyroInvertX.toString())
         p.setProperty(K_GYRO_INVERT_Y, gyroInvertY.toString())
         p.setProperty(K_LSFG_MULT, lsfgMultiplier.toString())
@@ -464,6 +466,7 @@ class LiveSettings {
         private const val K_PAD_HAPTICS = "pad_haptics"
         private const val K_GYRO_MODE = "gyro_mode"
         private const val K_GYRO_SENS = "gyro_sens"
+        private const val K_GYRO_SENS_Y = "gyro_sens_y"
         private const val K_GYRO_INVERT_X = "gyro_invert_x"
         private const val K_GYRO_INVERT_Y = "gyro_invert_y"
         private const val K_LSFG_MULT = "lsfg_multiplier"
@@ -629,6 +632,7 @@ class LiveSettings {
             s.padHaptics = int(K_PAD_HAPTICS, 1).coerceIn(0, 2)
             s.gyroMode = int(K_GYRO_MODE, 0).coerceIn(0, 2)
             s.gyroSens = int(K_GYRO_SENS, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.gyroSensY = int(K_GYRO_SENS_Y, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
             s.gyroInvertX = bool(K_GYRO_INVERT_X, false)
             s.gyroInvertY = bool(K_GYRO_INVERT_Y, false)
             s.frameGen = int(K_FRAME_GEN, 0).let { if (it in FRAME_GEN_VALUES) it else 0 }

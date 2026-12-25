@@ -128,6 +128,9 @@ object GameProfiles {
     /** Cyberpunk 2077 from any store (by bundle id): its profile's own Debug switches are offered. */
     fun isCyberpunk(bundleId: String): Boolean = bundleId.startsWith("com.cdprojektred.cyberpunk", ignoreCase = true)
 
+    /** Baldur's Gate 3: the changes its profile (runtime/profiles/bg3) makes to the game's code can be turned off. */
+    fun isBaldursGate3(bundleId: String): Boolean = bundleId.startsWith("com.larian.bg3", ignoreCase = true)
+
     /** Cronos: The New Dawn: with Turnip its profile (runtime/profiles/cronos) turns some of the Debug switches on. */
     fun isCronos(bundleId: String): Boolean = bundleId.equals("com.bloober.Cronos", ignoreCase = true)
 

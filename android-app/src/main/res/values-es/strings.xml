@@ -704,6 +704,8 @@
     <string name="guard_on">protección activada</string>
     <string name="gyroscope_aiming">Apuntado con giroscopio</string>
     <string name="gyroscope_speed">Velocidad del giroscopio</string>
+    <string name="gyroscope_speed_up_down">Velocidad del giroscopio arriba/abajo</string>
+    <string name="gyroscope_speed_up_down_hint">En porcentaje de la velocidad del giroscopio. Muchos juegos giran la vista más despacio arriba y abajo que a los lados: aumenta este valor.</string>
     <string name="gyroscope_while_it_is_on">Giroscopio mientras está encendido</string>
     <string name="h_264_plays_everywhere_h_265">H.264 se reproduce en todas partes. H.265 crea un archivo más pequeño, pero los programas más antiguos no lo abren.</string>
     <string name="h_min_left">%1$s h %2$s min restantes</string>
@@ -955,7 +957,7 @@
     <string name="mali_drivers_note">Este teléfono tiene una GPU Mali: por ahora los juegos funcionan en ella solo en parte. Si un juego se cierra al aparecer la escena, prueba un controlador PanVK. Son de otros autores y experimentales; descarga el paquete para adrenotools e instálalo aquí.</string>
     <string name="map">Mapa</string>
     <string name="marked_buttons">Botones marcados</string>
-    <string name="marked_buttons_only_while_a_button">\"Botones marcados\": solo mientras se mantiene pulsado un botón marcado con \"Giroscopio mientras está encendido\", por ejemplo el botón de apuntar. Con un mando conectado: mientras se mantiene pulsado su gatillo izquierdo. Se usa el giroscopio del propio mando, si lo tiene.</string>
+    <string name="marked_buttons_only_while_a_button">\"Botones marcados\": solo mientras se mantiene pulsado un botón marcado con \"Giroscopio mientras está encendido\", por ejemplo el botón de apuntar. Con un mando conectado: mientras se mantiene pulsado su gatillo izquierdo. Se usa el giroscopio del propio mando, si lo tiene; si la vista se mueve sola, deja el mando quieto dos segundos y encontrará su reposo.</string>
     <string name="max_clock">Reloj máximo</string>
     <string name="max_clock_the_highest_clock_heat">Reloj máximo: el reloj más alto que permite el calor. Despierto: la GPU nunca se apaga. Ambos calientan más.</string>
     <string name="may_need_a_restart">puede que necesite un reinicio</string>
@@ -1460,6 +1462,10 @@
     <string name="switch_pack_maps">Activado por defecto: los bloques pequeños de memoria del juego se colocan uno junto a otro, así Linux cuenta menos (permite 65530; después el juego se cierra). \"0\" = el sistema coloca cada uno, como hasta la 0.5.93.</string>
     <string name="switch_lazy_code">Prueba: el código del juego se lee de su archivo cuando se ejecuta por primera vez, en trozos de 16 KB, y no todo al inicio. El código que el juego nunca ejecuta no ocupa entonces memoria (un juego grande tiene 150-400 MB de código). El primer uso de cada trozo cuesta unos microsegundos.</string>
     <string name="switch_args_ring_lean">Prueba: las tablas de argumentos de dibujo (args ring) conservan dos trozos de 16 MB; uno de más se libera tras 600 fotogramas sin uso, y el siguiente se prepara por adelantado en un hilo propio, no en el que graba. 16-32 MB menos de memoria de GPU en la mayoría de los juegos. La línea Args ring del registro muestra los trozos creados y liberados.</string>
+    <string name="switch_bg3_slices">Activado por defecto. Baldur\'s Gate 3: cada hilo toma las constantes de sus dibujos de una porción propia. Desmárcalo si el suelo o un objeto muestra por un momento la textura de otro.</string>
+    <string name="switch_bg3_patches">Activado por defecto. Baldur\'s Gate 3: todos los cambios en el código del propio juego que lo aceleran. Sin la marca el juego funciona tal como se hizo, más lento.</string>
+    <string name="switch_prerotate">Activado por defecto: la imagen se dibuja ya girada para la pantalla. Desactivado, Android gira cada fotograma. Para teléfonos que se reinician o no muestran nada con la primera imagen.</string>
+    <string name="switch_fast_display">Activado por defecto: el juego pide la frecuencia más alta de la pantalla. Desactivado, la pantalla conserva la que tiene.</string>
     <string name="switch_event_order">Activado por defecto: si un juego usa dos colas de comandos, su trabajo se ejecuta en el orden que pide con sus eventos (MTLEvent). \"0\" = en el orden de entrega, como hasta la 0.5.90, para comparar la imagen.</string>
     <string name="switch_join_submits">Activado por defecto: cuando un juego usa dos colas de comandos, sus búferes de comandos se cortan solo donde la otra cola puede necesitar antes una parte, y esa parte se entrega a la GPU junto con lo que viene detrás. Sin la marca se corta en cada espera y cada parte se entrega por separado, como hasta la 0.6.5. Para comparar los fotogramas por segundo, o si la imagen se rompe.</string>
     <string name="switch_even_presents">Prueba de fluidez para juegos con límite de FPS (también los 30 de la protección térmica): cada fotograma permanece en pantalla el mismo tiempo, en vez de mostrarse en cuanto está listo. La imagen llega unos milisegundos más tarde. Gire la cámara despacio con ella y sin ella y compare. No tiene efecto con generación de fotogramas ni sin límite.</string>

@@ -2423,7 +2423,8 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     }
     vk_ctx.set_ray_query_requested(ray_query_requested);
     vk_ctx.set_mali_ray_query(m.mali_rt);  // ARM Mali: ray query stays off without machlator_mali_rt (VkContext::init)
-    vk_ctx.set_prerotate(m.prerotate);
+    const char* prerotate = std::getenv("MACHLATOR_PREROTATE");
+    vk_ctx.set_prerotate(m.prerotate && !(prerotate && std::strcmp(prerotate, "0") == 0));
     vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
     vk_ctx.set_suballocation((cfg.ab_flags & RunnerConfig::kAbLegacyAllocation) == 0);

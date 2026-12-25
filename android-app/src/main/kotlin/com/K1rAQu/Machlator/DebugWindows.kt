@@ -64,7 +64,10 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
                 RuntimeSwitch("MACHLATOR_PROBE_SKIP", "1", str(R.string.switch_probe_skip)),
                 RuntimeSwitch("MACHLATOR_AO_TILE", "1", str(R.string.switch_ao_tile))))
             .plus(if (!GameProfiles.asksForApple8(setup.game.bundleId)) emptyList() else listOf(
-                RuntimeSwitch("MACHLATOR_APPLE8", "1", str(R.string.switch_apple8)))),
+                RuntimeSwitch("MACHLATOR_APPLE8", "1", str(R.string.switch_apple8))))
+            .plus(if (!GameProfiles.isBaldursGate3(setup.game.bundleId)) emptyList() else listOf(
+                RuntimeSwitch("MACHLATOR_BG3_SLICES", "0", str(R.string.switch_bg3_slices), onByDefault = true),
+                RuntimeSwitch("MACHLATOR_BG3_PATCHES", "0", str(R.string.switch_bg3_patches), onByDefault = true))),
         str(R.string.picture_checks) to listOf(
             RuntimeSwitch("MACHLATOR_EVENT_ORDER", "0", str(R.string.switch_event_order), onByDefault = true),
             RuntimeSwitch("MACHLATOR_JOIN_SUBMITS", "0", str(R.string.switch_join_submits), onByDefault = true),
@@ -73,6 +76,8 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_MSAA", "0", str(R.string.switch_msaa), onByDefault = true),
             RuntimeSwitch("MACHLATOR_FIELD_CHECKS", "0", str(R.string.switch_field_checks), onByDefault = true),
             RuntimeSwitch("MACHLATOR_EMPTY_FRAGMENT", "1", str(R.string.switch_empty_fragment)),
+            RuntimeSwitch("MACHLATOR_PREROTATE", "0", str(R.string.switch_prerotate), onByDefault = true),
+            RuntimeSwitch(RuntimeVars.FAST_DISPLAY, "0", str(R.string.switch_fast_display), onByDefault = true),
             RuntimeSwitch("MACHLATOR_EVEN_PRESENTS", "1", str(R.string.switch_even_presents)),
             RuntimeSwitch("MACHLATOR_VRS", "1", str(R.string.test_the_game_s_3d_scene)),
             RuntimeSwitch("MACHLATOR_VRS_4X4", "1", str(R.string.the_same_test_at_4x4_pixels)),

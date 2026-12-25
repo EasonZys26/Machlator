@@ -989,7 +989,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * display really runs at reaches frame pacing through checkDisplayRate. Not on the PSO compile screen.
      */
     private fun updatePreferredDisplayMode() {
-        if (psoWarmupOnly || gameReturned) return
+        if (psoWarmupOnly || gameReturned || keepsRefreshRate) return
         val d = display ?: return
         val cur = d.mode
         val sameSize = d.supportedModes.filter {
@@ -1013,6 +1013,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             )
         }
         voteSurfaceFrameRate(fastest.refreshRate)
+    }
+
+    /** A test switch: neither the mode nor the vote is asked for (a phone that restarts at the first picture, issue 178). */
+    private val keepsRefreshRate by lazy {
+        val off = intent.getStringArrayExtra(EXTRA_ENV_VARS).orEmpty().any { it == "${RuntimeVars.FAST_DISPLAY}=0" }
+        if (off) MachlatorJni.nativeLogLine("Display mode: left as it is (${RuntimeVars.FAST_DISPLAY}=0)")
+        off
     }
 
     /** Frame-rate vote of the game's surface (see updatePreferredDisplayMode); again for every new surface. */
@@ -1486,9 +1493,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView.baseAlpha = live.padOpacity / 100f
         controlsView.scale = live.padScale / 100f
         controlsView.hapticLevel = live.padHaptics
-        controlsView.setGyro(live.gyroMode, live.gyroSens, live.gyroInvertX, live.gyroInvertY)
+        controlsView.setGyro(live.gyroMode, live.gyroSens, live.gyroSensY, live.gyroInvertX, live.gyroInvertY)
         gyroStick.mode = live.gyroMode
         gyroStick.sens = live.gyroSens
+        gyroStick.sensY = live.gyroSensY
         gyroStick.invertX = live.gyroInvertX
         gyroStick.invertY = live.gyroInvertY
         applyGyro()

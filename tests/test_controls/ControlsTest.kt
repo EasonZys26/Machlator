@@ -9,6 +9,8 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
+import kotlin.random.Random
 import kotlin.system.exitProcess
 
 // The launcher's texts come from strings.xml (R.kt and str() of tools/launcher_strings.py); the test reads English.
@@ -804,6 +806,13 @@ private fun testGyro() {
     k.gyroSens = 200
     k.gyro(1f, 0f, 0.02f)
     check(abs(recK.moveX - (x - 2f * x)) < 1e-3f, "gyroscope speed and inversion")
+    val up = recK.moveY
+    k.gyro(0f, 0.5f, 0.02f)
+    val usual = recK.moveY - up
+    k.gyroSensY = 150
+    k.gyro(0f, 0.5f, 0.02f)
+    check(abs(recK.moveY - up - 2.5f * usual) < 1e-3f, "up and down half as fast again")
+    k.gyroSensY = 100
     k.menuMode = true
     val before = recK.moveX
     k.gyro(1f, 0f, 0.02f)
@@ -1395,6 +1404,10 @@ private fun testGyroStick() {
     g.invertX = true
     g.turn(1.2f, 0f)
     check(abs(last[3] - 0.05f) < 1e-4f, "half the speed, turned round: $last")
+    g.sensY = 200
+    g.turn(1.2f, 0.6f)
+    check(abs(last[3] - 0.05f) < 1e-4f && abs(last[4] - 0.65f) < 1e-4f, "up and down twice as fast as to the sides: $last")
+    g.sensY = 100
     g.invertX = false
     g.sens = 100
     g.mode = ControlsEngine.GYRO_MARKED
@@ -1412,6 +1425,46 @@ private fun testGyroStick() {
     eq(GyroStick.turnOf(0x054c, 0.5f, -0.7f, 0.1f), 0.7f to 0.5f, "turned right and its far side up")
     // SDL for Nintendo's: x = -y / 3, y = z / 3.
     eq(GyroStick.turnOf(0x057e, 0.1f, -0.6f, -0.3f), 0.1f to 0.2f, "the same turn of a Switch Pro controller")
+}
+
+/** A controller that says it turns while it lies on a table. */
+private fun testGyroRest() {
+    val dt = 0.01f
+    val dice = Random(165)
+    fun noise(most: Float) = (dice.nextFloat() * 2 - 1) * most
+    val r = GyroRest()
+    var found = 0
+    fun lie(yaw: Float, pitch: Float, seconds: Float, noise: Float) {
+        for (i in 0 until (seconds / dt).toInt()) if (r.reading(yaw + noise(noise), pitch + noise(noise), dt)) found++
+    }
+    lie(0.08f, 0.05f, 0.5f, 0.02f)
+    check(!r.known && r.yaw == 0f, "half a second is not enough")
+    lie(0.08f, 0.05f, 1.5f, 0.02f)
+    check(r.known && found == 1 && abs(r.yaw - 0.08f) < 0.006f && abs(r.pitch - 0.05f) < 0.006f, "its error is found: ${r.yaw} ${r.pitch}")
+    lie(0.2f, 0.05f, 1.2f, 0.01f)
+    check(found == 1 && r.yaw in 0.09f..0.12f, "a slow even turn taken for rest changes little: ${r.yaw}")
+    lie(0.08f, 0.05f, 8f, 0.02f)
+    check(abs(r.yaw - 0.08f) < 0.01f, "and it comes back: ${r.yaw}")
+
+    // In the hands: a sway of two degrees a second, twice a second, with a tremble on top.
+    val h = GyroRest()
+    var t = 0f
+    repeat(3000) {
+        t += dt
+        h.reading(0.08f + 0.035f * sin(12.6f * t) + noise(0.01f), 0.05f + 0.02f * sin(8f * t) + noise(0.01f), dt)
+    }
+    check(!h.known, "held in the hands it is not still")
+    repeat(3000) {
+        t += dt
+        h.reading(0.6f * t % 2f, 0f, dt)
+    }
+    check(!h.known, "nor while it turns faster and faster")
+    repeat(3000) { h.reading(0.9f, 0f, dt) }
+    check(!h.known, "a fast even turn is a turn")
+    // Android hands a still one's readings on seldom, or all the same.
+    val quiet = GyroRest()
+    repeat(20) { quiet.reading(0.03f, -0.02f, 0.1f) }
+    check(quiet.known && abs(quiet.yaw - 0.03f) < 1e-4f && abs(quiet.pitch + 0.02f) < 1e-4f, "ten readings a second are enough")
 }
 
 private fun testPadMap() {
@@ -1782,6 +1835,7 @@ fun main() {
     testTicks()
     testPadRouter()
     testGyroStick()
+    testGyroRest()
     testPadMap()
     testPadKeys()
     testPadPointer()

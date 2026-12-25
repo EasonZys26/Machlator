@@ -2679,8 +2679,17 @@ int64_t nsscreen_maximumFramesPerSecond(objc::ObjcObject*, objc::SEL) {
 void* nsurl_fileURLWithPath(objc::ObjcClass*, objc::SEL, void* path) {
     return make_nsstring(extract_cfstring(path));
 }
+// A string, never the address itself, which answers no -UTF8String (Sniper Elite 4 makes the names of its files from
+// +URLWithString: addresses, issue 165). A web address gives what stands between the host and the query.
 void* nsurl_path(objc::ObjcObject* self, objc::SEL) {
-    return self;
+    if (!self) return nullptr;
+    const std::string t = extract_cfstring(self);
+    const size_t scheme = t.find("://");
+    if (scheme == std::string::npos) return objc::autorelease_owed(make_nsstring(t));
+    const size_t from = std::min(t.find_first_of("/?#", scheme + 3), t.size());
+    const size_t end = std::min(t.find_first_of("?#", from), t.size());
+    void* coded = objc::autorelease_owed(make_nsstring(t.substr(from, end - from)));
+    return objc::mlr_objc_msgSend(coded, objc::register_selector("stringByRemovingPercentEncoding"));
 }
 
 void* nsbundle_bundlePath(objc::ObjcObject*, objc::SEL) {
@@ -4151,9 +4160,14 @@ bool cf_is_string(const void* obj) {
     return obj && plausible_object(obj) && instance_of(obj, g_cls_nsstring);
 }
 
+// An address (+URLWithString:) is no string, but it holds its text as one of ours does: a path, or the whole of a web
+// address. Up to 0.6.16 it read as "", so -path, -host, -URLByAppendingPathComponent: and -isEqual: knew nothing of it.
+static bool is_url(const void* s) { return g_cls_nsurl && plausible_object(s) && instance_of(s, g_cls_nsurl); }
+
 std::string cf_string_utf8(const void* s) {
     if (!s) return {};
     if (!cf_is_string(s)) {
+        if (is_url(s)) return static_cast<const CFStringObj*>(s)->utf8;
         cf_log_once_per_class("CFString / NSString contents of a non-string (read as \"\")", s,
                               __builtin_return_address(0));
         return {};

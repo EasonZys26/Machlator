@@ -2088,6 +2088,9 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     swci.clipped = VK_TRUE;
     swci.oldSwapchain = old_swapchain;
 
+    MLR_LOG_STEP(kTag, "a swapchain of %u images %ux%u, preTransform 0x%x, present mode %d is made next%s", img_cnt,
+                 image_extent.width, image_extent.height, static_cast<unsigned>(swci.preTransform), static_cast<int>(present_mode),
+                 replacing ? " in place of the one before" : "");
     const VkResult sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
     drop_old();  // retired by the call whatever it returned; the new one (if any) owns the window now
     if (sc_res != VK_SUCCESS) {
@@ -2194,7 +2197,7 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     MLR_LOGI(kTag, "Swapchain created: %ux%u, fmt=%d, images=%u, currentTransform=0x%x preTransform=0x%x, "
              "pre-rotation %s (images %ux%u)", extent.width, extent.height, static_cast<int>(swapchain_format_), sc_cnt,
              static_cast<unsigned>(caps.currentTransform), static_cast<unsigned>(swci.preTransform),
-             rotation == 0 ? (prerotate_ ? "not needed" : "off (marker)")
+             rotation == 0 ? (prerotate_ ? "not needed" : "off (by choice)")
                            : rotation == 1 ? "90" : rotation == 2 ? "180" : "270",
              image_extent.width, image_extent.height);
     return true;
@@ -2447,6 +2450,11 @@ bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_
         ptimes.pTimes = &ptime;
         pi.pNext = &ptimes;
         dt_calls_[ptime.presentID % kDtCalls] = {ptime.presentID, call_ns};
+    }
+    static std::atomic<uint32_t> s_steps{0};
+    if (log_kept_closely() && s_steps.fetch_add(1, std::memory_order_relaxed) < 200) {
+        MLR_LOG_STEP(kTag, "image %u goes to the display next (%ux%u, preTransform 0x%x)", image_idx, swapchain_image_extent_.width,
+                     swapchain_image_extent_.height, static_cast<unsigned>(swapchain_pre_transform_));
     }
     const VkResult r = vkQueuePresentKHR(graphics_queue_, &pi);  // caller holds queue_mtx_
     gpu_turbo_note_present();  // GPU Turbo MAX CLOCK holds the clock only while frames are shown

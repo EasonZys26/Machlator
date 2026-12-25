@@ -209,9 +209,10 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         }
 
     /** The gyroscope's settings (LiveSettings.gyro*). */
-    fun setGyro(mode: Int, sens: Int, invertX: Boolean, invertY: Boolean) {
+    fun setGyro(mode: Int, sens: Int, sensY: Int, invertX: Boolean, invertY: Boolean) {
         engine.gyroMode = mode
         engine.gyroSens = sens
+        engine.gyroSensY = sensY
         engine.gyroInvertX = invertX
         engine.gyroInvertY = invertY
         if (mode == ControlsEngine.GYRO_OFF) engine.gyro(0f, 0f, 0f)

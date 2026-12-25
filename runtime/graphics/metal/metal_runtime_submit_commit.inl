@@ -467,11 +467,13 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
     const bool closely = log_kept_closely();  // the phone restarted during the last game: which submission was the last?
     if (cb->pending_present || cb->swap_passes > 0 || closely) {
         static std::atomic<uint32_t> s_commit_logs{0};
-        if (s_commit_logs.fetch_add(1, std::memory_order_relaxed) < (closely ? 4000 : 12)) {
+        const uint32_t nth = s_commit_logs.fetch_add(1, std::memory_order_relaxed);
+        if (nth < (closely ? 4000 : 12)) {
             MLR_LOGI(kTag, "Commit cmdbuf=%p swap_passes=%u present=%d image=%d acquire_wait=%d sync=%s",
                      static_cast<void*>(cb), cb->swap_passes, cb->pending_present ? 1 : 0,
                      cb->pending_present ? static_cast<int>(cb->pending_present->image_index) : -1,
                      cb->acquire_sem != VK_NULL_HANDLE ? 1 : 0, present_sync);
+            if (closely && nth < 200) store_log();  // before the GPU gets it
         }
     }
     if (cb->pending_present) flash_probe::record_locked(cb, present_sync);

@@ -1106,7 +1106,12 @@ void completion_thread_main() {
             for (;;) {
                 const VkResult r = vkWaitForFences(g_vk->device(), 1, &pc.fence, VK_TRUE, 100000000ULL);
                 bc_sample_landings();  // forensic mode: landing times of the breadcrumbs (dump_breadcrumbs)
-                if (r == VK_SUCCESS) break;
+                if (r == VK_SUCCESS) {
+                    if (log_kept_closely() && pc.seq <= 200) {
+                        MLR_LOG_STEP(kTag, "GPU: command buffer #%llu is done", static_cast<unsigned long long>(pc.seq));
+                    }
+                    break;
+                }
                 if (r == VK_TIMEOUT) {
                     if (!warned && mono_now_ns() - wait_start > 5000000000LL) {
                         warned = true;
