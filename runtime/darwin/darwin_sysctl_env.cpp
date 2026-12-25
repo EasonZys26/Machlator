@@ -54,6 +54,10 @@ constexpr int kHwNcpu = 3;
 constexpr int kHwPagesize = 7;
 constexpr int kHwMemsize = 24;
 constexpr int kHwAvailcpu = 25;
+// A dynamic XNU OID (SYSCTL_INT(_kern, OID_AUTO, memorystatus_level, ...)); sysctlnametomib hands this pair out and
+// sysctl answers it. CoreCLR's GCToOSInterface::Initialize() on Apple calls sysctlnametomib("kern.memorystatus_level")
+// and refuses to start when it fails ("GC initialization failed", Slay the Spire 2 2026-12-25).
+constexpr int kKernMemorystatusLevel = 73;
 
 // The CPU count the game is told (audit D4c, thread_policy.hpp): every key below answers reported_cpu_count(), so an
 // override is the same number wherever the game (or Bink, which reads hw.ncpu) looks. The game's binary names
@@ -246,6 +250,33 @@ uint64_t get_safe_memsize_bytes() {
     return bytes;
 }
 
+// kern.memorystatus_level on a Mac: the percentage of physical memory the kernel considers available (0-100).
+uint32_t available_memory_percent() {
+    const uint64_t total = get_safe_memsize_bytes();
+    if (total == 0) return 50;
+    uint64_t avail = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail = kb * 1024ULL;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    if (avail == 0) {
+        struct sysinfo si{};
+        if (sysinfo(&si) == 0) avail = (static_cast<uint64_t>(si.freeram) + si.bufferram) * si.mem_unit;
+    }
+    if (avail == 0) return 50;
+    uint64_t pct = avail * 100 / total;
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    return static_cast<uint32_t>(pct);
+}
+
 }  // namespace
 
 extern "C" void darwin_set_reported_memory(uint64_t bytes) {
@@ -383,6 +414,7 @@ extern "C" int darwin_sysctlbyname(
         return write_sysctl_val<XswUsage>(oldp, oldlenp, u);
     }
 
+    if (k == "kern.memorystatus_level") return write_sysctl_val<uint32_t>(oldp, oldlenp, available_memory_percent());
     MLR_LOGW(kTag, "Unhandled sysctlbyname key: %s", name);
     *darwin_errno_ptr() = kDarwinENOENT;
     return -1;
@@ -463,6 +495,9 @@ extern "C" int darwin_sysctl(
     if (name[0] == kCtlKern) {
         if (name[1] == kKernOsrelease) return write_sysctl_str(oldp, oldlenp, "24.5.0");
         if (name[1] == kKernHostname) return write_sysctl_str(oldp, oldlenp, "machlator");
+        if (name[1] == kKernMemorystatusLevel && namelen == 2) {
+            return write_sysctl_val<uint32_t>(oldp, oldlenp, available_memory_percent());
+        }
         // KERN_BOOTTIME (21): struct timeval of the boot (Darwin arm64: i64 tv_sec, i32 tv_usec, 4 bytes padding).
         // Disco Elysium's IL2CPP runtime asks it (0.1.92 log 001730) and threw a managed exception right after the
         // unanswered call. Wall clock now minus the time since boot (CLOCK_BOOTTIME counts the time asleep, as the
@@ -526,6 +561,55 @@ extern "C" int darwin_sysctl(
     MLR_LOGW(kTag, "Unhandled sysctl MIB [%d, %d] (len=%u)", name[0], name[1], namelen);
     *darwin_errno_ptr() = kDarwinENOENT;
     return -1;
+}
+
+extern "C" int darwin_sysctlnametomib(const char* name, int* mibp, size_t* sizep) {
+    if (!name || !sizep) {
+        *darwin_errno_ptr() = kDarwinEINVAL;
+        return -1;
+    }
+    struct Entry {
+        const char* name;
+        int mib[3];
+        size_t len;
+    };
+    static constexpr Entry kNames[] = {
+        {"kern.memorystatus_level", {kCtlKern, kKernMemorystatusLevel}, 2},
+        {"kern.osrelease", {kCtlKern, kKernOsrelease}, 2},
+        {"kern.hostname", {kCtlKern, kKernHostname}, 2},
+        {"kern.boottime", {kCtlKern, 21}, 2},
+        {"hw.machine", {kCtlHw, kHwMachine}, 2},
+        {"hw.model", {kCtlHw, kHwModel}, 2},
+        {"hw.ncpu", {kCtlHw, kHwNcpu}, 2},
+        {"hw.pagesize", {kCtlHw, kHwPagesize}, 2},
+        {"hw.memsize", {kCtlHw, kHwMemsize}, 2},
+        {"hw.availcpu", {kCtlHw, kHwAvailcpu}, 2},
+    };
+    const Entry* found = nullptr;
+    for (const Entry& e : kNames) {
+        if (std::strcmp(name, e.name) == 0) {
+            found = &e;
+            break;
+        }
+    }
+    if (!found) {
+        std::string key = std::string("sysctlnametomib:") + name;
+        if (log_first_time(key.c_str())) MLR_LOGW(kTag, "sysctlnametomib('%s'): unknown name (ENOENT)", name);
+        *darwin_errno_ptr() = kDarwinENOENT;
+        return -1;
+    }
+    if (!mibp) {
+        *sizep = found->len;
+        return 0;
+    }
+    if (*sizep < found->len) {
+        *sizep = found->len;
+        *darwin_errno_ptr() = kDarwinENOMEM;
+        return -1;
+    }
+    std::memcpy(mibp, found->mib, found->len * sizeof(int));
+    *sizep = found->len;
+    return 0;
 }
 
 extern "C" long darwin_sysconf(int name) {
@@ -927,6 +1011,93 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     MLR_LOGI(kTag, "dlopen(%s) -> %p (%s)", path, static_cast<void*>(loaded), loaded ? file.c_str() : err.c_str());
     if (!loaded) t_dl_error = std::string("dlopen(") + path + "): " + err;
     return loaded;
+}
+
+namespace {
+// Host Android ICU, opened on first use. CoreCLR on macOS sees one libicucore.dylib; on Android the same ICU C API is
+// split between libicuuc.so (common) and libicui18n.so (i18n, collation, dates, numbers), whose exported names carry
+// the ICU major version as a suffix (u_strlen_75) on platform builds, or none in some releases. .NET for Android
+// probes the suffix the same way; here the unversioned names CoreCLR asks for are mapped to what the host exports.
+struct HostIcu {
+    std::once_flag once;
+    void* uc = nullptr;
+    void* i18n = nullptr;
+    std::string uc_suffix;
+    std::string i18n_suffix;
+};
+HostIcu& host_icu() {
+    static HostIcu s;
+    return s;
+}
+void* open_first_icu(const char* const* names, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        void* h = ::dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h) return h;
+    }
+    return nullptr;
+}
+// The suffix after the symbol name, e.g. "_75", or "" when the library exports unversioned names.
+std::string detect_icu_suffix(void* lib) {
+    if (!lib) return {};
+    if (::dlsym(lib, "u_strlen")) return {};
+    for (int major = 50; major <= 255; ++major) {
+        const std::string probe = "u_strlen_" + std::to_string(major);
+        if (::dlsym(lib, probe.c_str())) return "_" + std::to_string(major);
+    }
+    return {};
+}
+void open_host_icu(HostIcu& h) {
+    // The public.libraries entries on Android expose the APEX's ICU libraries under these names; the full paths are
+    // fallbacks for images whose linker namespace has no public.libraries link for them.
+    static const char* const kUc[] = {"libicuuc.so", "/apex/com.android.i18n/lib64/libicuuc.so",
+                                      "/system/lib64/libicuuc.so"};
+    static const char* const kI18n[] = {"libicui18n.so", "/apex/com.android.i18n/lib64/libicui18n.so",
+                                        "/system/lib64/libicui18n.so"};
+    h.uc = open_first_icu(kUc, sizeof(kUc) / sizeof(kUc[0]));
+    h.i18n = open_first_icu(kI18n, sizeof(kI18n) / sizeof(kI18n[0]));
+    h.uc_suffix = detect_icu_suffix(h.uc);
+    h.i18n_suffix = detect_icu_suffix(h.i18n);
+    if (!h.uc || !h.i18n) {
+        MLR_LOGW(kTag, "host ICU: libicuuc.so %s, libicui18n.so %s: globalization of CoreCLR games cannot load ICU",
+                 h.uc ? "opened" : "refused", h.i18n ? "opened" : "refused");
+    } else {
+        MLR_LOGI(kTag, "host ICU: libicuuc.so (symbols%s), libicui18n.so (symbols%s) opened for /usr/lib/libicucore.dylib",
+                 h.uc_suffix.empty() ? "" : h.uc_suffix.c_str(),
+                 h.i18n_suffix.empty() ? "" : h.i18n_suffix.c_str());
+    }
+}
+void* icu_lookup_in(void* lib, const std::string& suffix, const char* symbol) {
+    if (!lib) return nullptr;
+    if (void* p = ::dlsym(lib, symbol)) return p;
+    if (!suffix.empty()) {
+        const std::string versioned = std::string(symbol) + suffix;
+        if (void* p = ::dlsym(lib, versioned.c_str())) return p;
+    }
+    return nullptr;
+}
+// u_charsToUChars is part of ICU's C API but not exported by every Android ICU build (it is the first symbol
+// System.Globalization.Native asks for). It widens each invariant (Latin-1) byte to a UTF-16 code unit:
+//   for (i = 0; i < length; i++) us[i] = (UChar)(uint8_t)cs[i];
+void icu_chars_to_uchars_shim(const char* cs, uint16_t* us, int32_t length) {
+    if (!cs || !us || length <= 0) return;
+    for (int32_t i = 0; i < length; ++i) us[i] = static_cast<uint16_t>(static_cast<uint8_t>(cs[i]));
+}
+// Same for the inverse conversion of invariant characters, which other .NET globalization code may look up.
+void icu_uchars_to_chars_shim(const uint16_t* us, char* cs, int32_t length) {
+    if (!us || !cs || length <= 0) return;
+    for (int32_t i = 0; i < length; ++i) cs[i] = static_cast<char>(us[i] & 0xff);
+}
+}  // namespace
+
+void* icu_host_dlsym(const char* symbol) {
+    if (!symbol || !*symbol) return nullptr;
+    HostIcu& h = host_icu();
+    std::call_once(h.once, [&h] { open_host_icu(h); });
+    if (void* p = icu_lookup_in(h.uc, h.uc_suffix, symbol)) return p;
+    if (void* p = icu_lookup_in(h.i18n, h.i18n_suffix, symbol)) return p;
+    if (std::strcmp(symbol, "u_charsToUChars") == 0) return reinterpret_cast<void*>(&icu_chars_to_uchars_shim);
+    if (std::strcmp(symbol, "u_UCharsToChars") == 0) return reinterpret_cast<void*>(&icu_uchars_to_chars_shim);
+    return nullptr;
 }
 
 extern "C" void* darwin_dlsym(void* handle, const char* symbol) {

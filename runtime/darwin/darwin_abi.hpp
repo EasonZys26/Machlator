@@ -366,6 +366,11 @@ void set_dlsym_hook(const std::string& image_basename, DlsymHookFn fn);
 // (discord_stub.cpp: Discord_* functions an SDK newer than the stub's table has). Before the game starts.
 void set_dlsym_fallback(DlsymOverrideFn fn);
 
+// CoreCLR (Godot Mono games) opens macOS's /usr/lib/libicucore.dylib for globalization. Android's system ICU is split
+// across libicuuc.so and libicui18n.so (the same pair .NET itself opens on Android); this looks a symbol up in both and
+// returns null when neither has it. Registered with set_dlsym_fallback.
+void* icu_host_dlsym(const char* symbol);
+
 // File I/O journal (darwin_errno_fs.cpp): failed and short reads of the game's files, and the files it opened last.
 // write_file_io_report: one summary line ("File reads: N failed, M short in K file(s)"); with `details` (a crash on
 // the game's own check) also the last read problems, the files opened last and a conclusion. Async-signal-tolerant:
