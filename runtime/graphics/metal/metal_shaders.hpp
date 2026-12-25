@@ -219,6 +219,11 @@ bool aligned_word_loads();
 // before the first shader is translated.
 void set_const_hoist(bool on);
 bool const_hoist();
+// Counted loops end at or past their count, not only at it (air_loop_exits.hpp): a counter that a driver's compiler got wrong
+// once makes one more turn instead of millions. Same results. On for Arm Mali, where Resident Evil Village's light loop ran on;
+// a cache variant of its own (_q1048576). Set before the first shader is translated.
+void set_loop_exit_bounds(bool on);
+bool loop_exit_bounds();
 // The same shader written another way, for a driver whose compiler refused the usual one: constants are loaded where they are
 // used, and helper pixels are kept behind each texture read by itself, so far fewer values live from one end of the shader to
 // the other. For the translations this thread makes while the object lives; a cache variant of its own (_f1).

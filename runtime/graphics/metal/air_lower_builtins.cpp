@@ -7,6 +7,7 @@
 
 #include "air_lower.hpp"
 
+#include <iterator>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -104,9 +105,13 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.simd_is_first", &AirLowering::call_simd_is_first},
     {"llvm.abs.", &AirLowering::call_llvm_abs},
     {"llvm.usub.sat., llvm.uadd.sat.", &AirLowering::call_llvm_usat},
+    {"llvm.ssub.sat., llvm.sadd.sat.", &AirLowering::call_llvm_ssat},
+    {"llvm.bswap.", &AirLowering::call_llvm_bswap},
+    {"llvm.uadd.with.overflow., llvm.usub.with.overflow., llvm.umul.with.overflow., llvm.sadd.with.overflow., "
+     "llvm.ssub.with.overflow., llvm.smul.with.overflow.", &AirLowering::call_with_overflow},
     {"air.popcount.", &AirLowering::call_popcount},
     {"llvm.bitreverse.", &AirLowering::call_llvm_bitreverse},
-    {"air.clz.", &AirLowering::call_clz},
+    {"air.clz., llvm.ctlz.", &AirLowering::call_clz},
     {"air.extract_bits.", &AirLowering::call_extract_bits},
     {"air.insert_bits.", &AirLowering::call_insert_bits},
     {"air.unpack., air.pack.", &AirLowering::call_pack_unpack},
@@ -610,8 +615,8 @@ bool AirLowering::call_ray_query(const AirInst& inst, const std::string& cname) 
     }
     // Ray tracing (air_rt_link.cpp). A function "pointer" is the function's id as a u64, 0 = none.
     auto set = [&](uint32_t id, uint32_t type) {
-        mod.values[inst.val_idx].spv_id = id;
-        mod.values[inst.val_idx].spv_type = type;
+        result_of(inst).spv_id = id;
+        result_of(inst).spv_type = type;
     };
     auto op = [&](uint16_t opcode, uint32_t type, std::vector<uint32_t> operands) -> uint32_t {
         const uint32_t id = spv.alloc_id();
@@ -710,8 +715,8 @@ bool AirLowering::call_ray_query(const AirInst& inst, const std::string& cname) 
 bool AirLowering::call_fabs(const AirInst& inst, const std::string& cname) {
     if (!(cname.rfind("@air.fast_fabs", 0) == 0 || cname.rfind("air.fast_fabs", 0) == 0 || cname.rfind("air.fabs", 0) == 0)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 4 /* FAbs */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 4 /* FAbs */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -720,8 +725,8 @@ bool AirLowering::call_fabs(const AirInst& inst, const std::string& cname) {
 bool AirLowering::call_fast_floor(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_floor") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 8 /* Floor */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 8 /* Floor */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -730,8 +735,8 @@ bool AirLowering::call_fast_floor(const AirInst& inst, const std::string& cname)
 bool AirLowering::call_fast_ceil(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_ceil") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 9 /* Ceil */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 9 /* Ceil */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -740,9 +745,9 @@ bool AirLowering::call_fast_ceil(const AirInst& inst, const std::string& cname) 
 bool AirLowering::call_fast_rint(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_rint") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 2 /* RoundEven: rint is round-half-to-even, Round leaves the half to the driver */,
+        result_of(inst).spv_id = glsl1(inst, 2 /* RoundEven: rint is round-half-to-even, Round leaves the half to the driver */,
                                                get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -753,8 +758,8 @@ bool AirLowering::call_fast_clamp(const AirInst& inst, const std::string& cname)
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 43 /* FClamp */, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -764,8 +769,8 @@ bool AirLowering::call_min_s(const AirInst& inst, const std::string& cname) {
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 39 /* SMin */, get_val(inst.args[0]), get_val(inst.args[1])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -775,8 +780,8 @@ bool AirLowering::call_min_u(const AirInst& inst, const std::string& cname) {
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 38 /* UMin */, get_val(inst.args[0]), get_val(inst.args[1])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -786,8 +791,8 @@ bool AirLowering::call_max_s(const AirInst& inst, const std::string& cname) {
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 42 /* SMax */, get_val(inst.args[0]), get_val(inst.args[1])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -797,8 +802,8 @@ bool AirLowering::call_max_u(const AirInst& inst, const std::string& cname) {
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 41 /* UMax */, get_val(inst.args[0]), get_val(inst.args[1])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -825,8 +830,8 @@ void AirLowering::lower_derivative(const AirInst& inst, uint16_t op) {
         spv.emit_op(115 /* OpFConvert */, {rt, narrow, res});
         res = narrow;
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
 }
 
 // air.dfdx
@@ -862,8 +867,8 @@ bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname
             g = cv.elems[0];
         }
         const bool defined = mod.fc_defined.count(g) != 0;
-        mod.values[inst.val_idx].spv_id = spv.const_bool(defined);
-        mod.values[inst.val_idx].spv_type = t_bool;
+        result_of(inst).spv_id = spv.const_bool(defined);
+        result_of(inst).spv_type = t_bool;
     } else {
         uint32_t n = spv.const_u32(1);
         if (is_ms_call(cname) && !inst.args.empty()) {
@@ -872,8 +877,8 @@ bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname
             n = spv.alloc_id();
             spv.emit_op(107 /* OpImageQuerySamples */, {t_u32, n, img});
         }
-        mod.values[inst.val_idx].spv_id = n;
-        mod.values[inst.val_idx].spv_type = t_u32;
+        result_of(inst).spv_id = n;
+        result_of(inst).spv_type = t_u32;
     }
     return true;
 }
@@ -930,8 +935,8 @@ bool AirLowering::call_get_sample_position(const AirInst& inst, const std::strin
     } else if (!(translator_ab() & kTranslatorAbSingleSample)) {
         MLR_LOGW("AIR2SPV", "%s: position of a sample in a shader that has no [[sample_id]]: the pixel's centre", fn.name.c_str());
     }
-    mod.values[inst.val_idx].spv_id = result;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = result;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -939,8 +944,8 @@ bool AirLowering::call_get_sample_position(const AirInst& inst, const std::strin
 bool AirLowering::call_fast_sqrt(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_sqrt") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 31 /* Sqrt */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 31 /* Sqrt */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -949,8 +954,8 @@ bool AirLowering::call_fast_sqrt(const AirInst& inst, const std::string& cname) 
 bool AirLowering::call_fast_rsqrt(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_rsqrt") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 32 /* InverseSqrt */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 32 /* InverseSqrt */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -959,8 +964,8 @@ bool AirLowering::call_fast_rsqrt(const AirInst& inst, const std::string& cname)
 bool AirLowering::call_fast_sin(const AirInst& inst, const std::string& cname) {
     if (!is_builtin_name(cname, "air.fast_sin")) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 13 /* Sin */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 13 /* Sin */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -969,8 +974,8 @@ bool AirLowering::call_fast_sin(const AirInst& inst, const std::string& cname) {
 bool AirLowering::call_fast_cos(const AirInst& inst, const std::string& cname) {
     if (!is_builtin_name(cname, "air.fast_cos")) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 14 /* Cos */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 14 /* Cos */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -979,8 +984,8 @@ bool AirLowering::call_fast_cos(const AirInst& inst, const std::string& cname) {
 bool AirLowering::call_fast_exp2(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_exp2") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 29 /* Exp2 */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 29 /* Exp2 */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -989,8 +994,8 @@ bool AirLowering::call_fast_exp2(const AirInst& inst, const std::string& cname) 
 bool AirLowering::call_fast_log2(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_log2") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 30 /* Log2 */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 30 /* Log2 */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -999,8 +1004,8 @@ bool AirLowering::call_fast_log2(const AirInst& inst, const std::string& cname) 
 bool AirLowering::call_fast_fract(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_fract") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 10 /* Fract */, get_val(inst.args[0]));
-        mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+        result_of(inst).spv_id = glsl1(inst, 10 /* Fract */, get_val(inst.args[0]));
+        result_of(inst).spv_type = map_type(inst.explicit_type);
     }
     return true;
 }
@@ -1011,8 +1016,8 @@ bool AirLowering::call_fast_fmin(const AirInst& inst, const std::string& cname) 
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 37 /* FMin */, get_val(inst.args[0]), get_val(inst.args[1])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -1022,8 +1027,8 @@ bool AirLowering::call_fast_fmax(const AirInst& inst, const std::string& cname) 
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 40 /* FMax */, get_val(inst.args[0]), get_val(inst.args[1])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -1033,8 +1038,8 @@ bool AirLowering::call_fma(const AirInst& inst, const std::string& cname) {
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(12, {rt, res, glsl_ext, 50 /* Fma */, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -1059,8 +1064,8 @@ bool AirLowering::call_fast_saturate(const AirInst& inst, const std::string& cna
         hi = s1;
     }
     spv.emit_op(12, {rt, res, glsl_ext, 43 /* FClamp */, get_val(inst.args[0]), lo, hi});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -1070,8 +1075,8 @@ bool AirLowering::call_dot(const AirInst& inst, const std::string& cname) {
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(148 /* OpDot */, {rt, res, get_val(inst.args[0]), get_val(inst.args[1])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -1103,8 +1108,8 @@ bool AirLowering::call_convert_f(const AirInst& inst, const std::string& cname) 
         res = spv.alloc_id();
         spv.emit_op(opc, {rt, res, a});
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -1185,8 +1190,8 @@ bool AirLowering::call_convert_int(const AirInst& inst, const std::string& cname
         fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
         return true;
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -1211,8 +1216,8 @@ bool AirLowering::call_any_all(const AirInst& inst, const std::string& cname) {
         res = spv.alloc_id();
         spv.emit_op(any ? 154 /* OpAny */ : 155 /* OpAll */, {t_bool, res, a});
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_bool;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_bool;
     return true;
 }
 
@@ -1923,8 +1928,8 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
     };
     const uint32_t rt = map_type(inst.explicit_type);
     auto finish = [&](uint32_t id) {
-        mod.values[inst.val_idx].spv_id = id;
-        mod.values[inst.val_idx].spv_type = rt;
+        result_of(inst).spv_id = id;
+        result_of(inst).spv_type = rt;
         return true;
     };
     auto ext = [&](uint32_t op, std::initializer_list<uint32_t> args) {
@@ -2319,8 +2324,8 @@ bool AirLowering::call_simd_broadcast_first(const AirInst& inst, const std::stri
         }
         res = val;
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -2333,8 +2338,8 @@ bool AirLowering::call_simd_is_helper_thread(const AirInst& inst, const std::str
         h = spv.alloc_id();
         spv.emit_op(5381 /* OpIsHelperInvocationEXT */, {t_bool, h});
     }
-    mod.values[inst.val_idx].spv_id = h;
-    mod.values[inst.val_idx].spv_type = t_bool;
+    result_of(inst).spv_id = h;
+    result_of(inst).spv_type = t_bool;
     return true;
 }
 
@@ -2419,8 +2424,8 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
         const uint32_t addr = store_addr_of(pvi), val = get_val(inst.args[1]);
         const uint32_t res = spv.alloc_id();
         spv.emit_op(57 /* OpFunctionCall */, {t_f32, res, f, addr, val});
-        mod.values[inst.val_idx].spv_id = res;
-        mod.values[inst.val_idx].spv_type = t_f32;
+        result_of(inst).spv_id = res;
+        result_of(inst).spv_type = t_f32;
         return true;
     }
     if (op == 0 || (local_ptrs.count(pvi) && !wg_ptr) || (is_float && op != 229)) {
@@ -2441,8 +2446,8 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
         if (wg_ptr) val = wg_atomic_operand(op, rt, val);
         uint32_t res = spv.alloc_id();
         spv.emit_op(op, {rt, res, ptr_id, spv.const_u32(scope), spv.const_u32(0), val});
-        mod.values[inst.val_idx].spv_id = res;
-        mod.values[inst.val_idx].spv_type = rt;
+        result_of(inst).spv_id = res;
+        result_of(inst).spv_type = rt;
     }
     return true;
 }
@@ -2536,8 +2541,8 @@ bool AirLowering::atomic_load_store(const AirInst& inst, const std::string& cnam
     }
     const uint32_t res = spv.alloc_id();
     spv.emit_op(227 /* OpAtomicLoad */, {rt, res, ptr_id, spv.const_u32(scope), spv.const_u32(0)});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -2573,8 +2578,8 @@ bool AirLowering::atomic_cmpxchg(const AirInst& inst, const std::string& cname) 
     uint32_t old = emit_compare_exchange(inst.args[0], cmp, get_val(inst.args[2]));
     if (old == 0) return true;
     if (inst.val_idx != ~0u) {
-        mod.values[inst.val_idx].spv_id = old;
-        mod.values[inst.val_idx].spv_type = t_u32;
+        result_of(inst).spv_id = old;
+        result_of(inst).spv_type = t_u32;
     }
     if (pt != t_u32) {
         const uint32_t bc = spv.alloc_id();
@@ -2594,8 +2599,8 @@ bool AirLowering::call_inverse_trig(const AirInst& inst, const std::string& cnam
         return false;
     }
     uint32_t ext = cname.find("atan") != std::string::npos ? 18u : (cname.find("acos") != std::string::npos ? 17u : 16u);
-    mod.values[inst.val_idx].spv_id = glsl1(inst, ext, get_val(inst.args[0]));
-    mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+    result_of(inst).spv_id = glsl1(inst, ext, get_val(inst.args[0]));
+    result_of(inst).spv_type = map_type(inst.explicit_type);
     return true;
 }
 
@@ -2612,8 +2617,8 @@ bool AirLowering::call_tan(const AirInst& inst, const std::string& cname) {
         inst.val_idx != ~0u)) {
         return false;
     }
-    mod.values[inst.val_idx].spv_id = glsl1(inst, 15 /* Tan */, get_val(inst.args[0]));
-    mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+    result_of(inst).spv_id = glsl1(inst, 15 /* Tan */, get_val(inst.args[0]));
+    result_of(inst).spv_type = map_type(inst.explicit_type);
     return true;
 }
 
@@ -2683,8 +2688,8 @@ void AirLowering::lower_bit_op(const AirInst& inst, const std::string& cname, bo
         fail_reason = "Unsupported operand type: " + cname;
         res = spv.const_null(rt);
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
 }
 
 // air.simd_or., air.simd_and., air.simd_xor., air.simd_max., air.simd_min., air.simd_sum., air.simd_any, air.simd_all
@@ -2701,8 +2706,8 @@ bool AirLowering::call_simd_reduce_vertex(const AirInst& inst, const std::string
     // vertex uses (vs:087fa3ce9f79 / vs:6b4f3350ece4) are scalarization loops,
     // `m = simd_or(own); while (m) { i = ctz(m); m &= m - 1; if (own & (1 << i)) ... }`, whose
     // result does not depend on the SIMD-group width (docs/workarounds.md section 10).
-    mod.values[inst.val_idx].spv_id = get_val(inst.args[0]);
-    mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+    result_of(inst).spv_id = get_val(inst.args[0]);
+    result_of(inst).spv_type = map_type(inst.explicit_type);
     return true;
 }
 
@@ -2800,8 +2805,8 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
         spv.emit_op(op, {rt, r1, spv.const_u32(3 /* Subgroup */), 0 /* Reduce */, m1});
         spv.emit_op(169 /* OpSelect */, {rt, res, in0, r0, r1});
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -2857,8 +2862,8 @@ bool AirLowering::call_simd_ballot(const AirInst& inst, const std::string& cname
     } else if (rt != t_u32) {
         fail_reason = "Unsupported simd_ballot result type";
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -2917,12 +2922,12 @@ bool AirLowering::call_ctz(const AirInst& inst, const std::string& cname) {
         const uint32_t is0 = equal(bvec, a, zero);
         const uint32_t c32 = spv.const_composite(rt, std::vector<uint32_t>(count, spv.const_u32(32)));
         res = select(rt, is0, c32, lsb);
-    } else if (bits == 16 && count == 1) {
+    } else if (bits > 1 && bits < 32 && count == 1) {
         const uint32_t a32 = convert(t_u32, a);
         const uint32_t lsb = find_lsb(t_u32, a32);
         const uint32_t zero = spv.const_u32(0);
         const uint32_t is0 = equal(t_bool, a32, zero);
-        const uint32_t c16 = spv.const_u32(16);
+        const uint32_t c16 = spv.const_u32(bits);
         res = convert(rt, select(t_u32, is0, c16, lsb));
     } else if (bits == 64 && count == 1) {
         const uint32_t lo = convert(t_u32, a);
@@ -2943,8 +2948,8 @@ bool AirLowering::call_ctz(const AirInst& inst, const std::string& cname) {
         fail_reason = "Unsupported ctz operand type: " + cname;
         res = find_lsb(rt, a);
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -2964,16 +2969,16 @@ bool AirLowering::call_simd_is_first(const AirInst& inst, const std::string& cna
     // Lowest active lane of the 32-lane SIMD-group.
     uint32_t res = spv.alloc_id();
     spv.emit_op(170 /* OpIEqual */, {t_bool, res, sg_wave_lane(), sg_first_lane()});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_bool;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_bool;
     return true;
 }
 
 // llvm.abs.
 bool AirLowering::call_llvm_abs(const AirInst& inst, const std::string& cname) {
     if (!(cname.rfind("llvm.abs.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
-    mod.values[inst.val_idx].spv_id = glsl1(inst, 5 /* SAbs */, get_val(inst.args[0]));
-    mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
+    result_of(inst).spv_id = glsl1(inst, 5 /* SAbs */, get_val(inst.args[0]));
+    result_of(inst).spv_type = map_type(inst.explicit_type);
     return true;
 }
 
@@ -2995,8 +3000,136 @@ bool AirLowering::call_llvm_usat(const AirInst& inst, const std::string& cname) 
     spv.emit_op(12, {rt, m, glsl_ext, sub ? 41u /* UMax */ : 38u /* UMin */, a, bound});
     const uint32_t res = spv.alloc_id();
     spv.emit_op(sub ? 130 /* OpISub */ : 128 /* OpIAdd */, {rt, res, m, b});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
+    return true;
+}
+
+// llvm.sadd.sat., llvm.ssub.sat. (scalars and vectors): signed, held at the ends of the type. The result left the type when
+// it has another sign than both terms of a sum, or than what is subtracted from, that not having the other's sign.
+bool AirLowering::call_llvm_ssat(const AirInst& inst, const std::string& cname) {
+    const bool sub = cname.rfind("llvm.ssub.sat.", 0) == 0;
+    if (!((sub || cname.rfind("llvm.sadd.sat.", 0) == 0) && inst.args.size() >= 2 && inst.val_idx != ~0u)) return false;
+    const uint32_t ty = inst.explicit_type, rt = map_type(ty);
+    const AirType& t = mod.types[ty];
+    const bool vec = t.kind == AirType::Vector && !t.elems.empty() && t.elems[0] < mod.types.size();
+    const uint32_t bits = vec ? mod.types[t.elems[0]].bits : t.bits;
+    if (odd_width(ty) != 0 || bits < 8 || bits > 64) {
+        fail_reason = "Unsupported operand type: " + cname;
+        return true;
+    }
+    auto bin = [&](uint16_t op, uint32_t type, uint32_t x, uint32_t y) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(op, {type, r, x, y});
+        return r;
+    };
+    const uint32_t a = get_val(inst.args[0]), b = get_val(inst.args[1]);
+    const uint32_t r = bin(sub ? 130 /* OpISub */ : 128 /* OpIAdd */, rt, a, b);
+    const uint32_t x = bin(198 /* OpBitwiseXor */, rt, r, a);
+    const uint32_t y = bin(198, rt, sub ? a : r, b);
+    const uint32_t both = bin(199 /* OpBitwiseAnd */, rt, x, y);
+    const uint32_t bt = vec ? spv.type_vector(t_bool, std::max(2u, t.count)) : t_bool;
+    const uint32_t over = bin(177 /* OpSLessThan */, bt, both, spv.const_null(rt));
+    // The end on the side of the first term: 0x7F.. for a positive one, 0x80.. for a negative one.
+    const uint32_t sign = bin(195 /* OpShiftRightArithmetic */, rt, a, int_const(ty, bits - 1));
+    const uint32_t end = bin(198, rt, sign, int_const(ty, ~uint64_t{0} >> (65 - bits)));
+    const uint32_t res = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {rt, res, over, end, r});
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
+    return true;
+}
+
+// llvm.bswap.i16 / .i32 / .i64 and vectors of the first two: the bytes in the other order.
+bool AirLowering::call_llvm_bswap(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("llvm.bswap.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
+    const uint32_t ty = inst.explicit_type, rt = map_type(ty);
+    const AirType& t = mod.types[ty];
+    const bool vec = t.kind == AirType::Vector && !t.elems.empty() && t.elems[0] < mod.types.size();
+    const uint32_t bits = vec ? mod.types[t.elems[0]].bits : t.bits;
+    auto bin = [&](uint16_t op, uint32_t type, uint32_t x, uint32_t y) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(op, {type, r, x, y});
+        return r;
+    };
+    // The 16-bit halves change places, then the bytes of each. `c` makes a constant of the type.
+    auto swap32 = [&](uint32_t type, uint32_t v, auto&& c) {
+        const uint32_t hi = bin(194 /* OpShiftRightLogical */, type, v, c(16)), lo = bin(196 /* OpShiftLeftLogical */, type, v, c(16));
+        const uint32_t h = bin(197 /* OpBitwiseOr */, type, hi, lo);
+        const uint32_t down = bin(199 /* OpBitwiseAnd */, type, bin(194, type, h, c(8)), c(0x00FF00FFu));
+        const uint32_t up = bin(196, type, bin(199, type, h, c(0x00FF00FFu)), c(8));
+        return bin(197, type, down, up);
+    };
+    const uint32_t a = get_val(inst.args[0]);
+    uint32_t res = 0;
+    if (bits == 32) {
+        res = swap32(rt, a, [&](uint32_t v) { return int_const(ty, v); });
+    } else if (bits == 16) {
+        const uint32_t down = bin(194, rt, a, int_const(ty, 8)), up = bin(196, rt, a, int_const(ty, 8));
+        res = bin(197, rt, down, up);
+    } else if (bits == 64 && !vec) {
+        uint32_t lo = 0, hi = 0;
+        split_u64(a, lo, hi);
+        auto c = [&](uint32_t v) { return spv.const_u32(v); };
+        const uint32_t new_lo = swap32(t_u32, hi, c), new_hi = swap32(t_u32, lo, c);
+        const uint32_t v2 = spv.alloc_id();
+        spv.emit_op(80 /* OpCompositeConstruct */, {t_v2u32, v2, new_lo, new_hi});
+        res = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u64, res, v2});
+    } else {
+        fail_reason = "Unsupported operand type: " + cname;
+        return true;
+    }
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
+    return true;
+}
+
+// llvm.<u|s><add|sub|mul>.with.overflow.<iN>: { the result, whether it left the type }. LLVM makes the product of
+// `uint((ulong(a) * b) >> 32) != 0`.
+bool AirLowering::call_with_overflow(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("llvm.", 0) == 0 && cname.size() > 24 && cname.compare(10, 14, "with.overflow.") == 0 &&
+          inst.args.size() >= 2 && inst.val_idx != ~0u)) {
+        return false;
+    }
+    const uint32_t ty = mod.values[inst.args[0]].type_id;
+    const uint32_t bits = ty < mod.types.size() && mod.types[ty].kind == AirType::Int ? mod.types[ty].bits : 0;
+    const bool is_signed = cname[5] == 's';
+    const std::string op = cname.substr(6, 3);
+    if ((op != "add" && op != "sub" && op != "mul") || (bits != 32 && bits != 64 && bits != 16 && bits != 8) ||
+        (op == "mul" && bits != 32)) {
+        fail_reason = "Unsupported call " + cname;
+        return true;
+    }
+    auto bin = [&](uint16_t opcode, uint32_t type, uint32_t x, uint32_t y) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(opcode, {type, r, x, y});
+        return r;
+    };
+    const uint32_t t = map_type(ty), a = get_val(inst.args[0]), b = get_val(inst.args[1]);
+    uint32_t r = 0, over = 0;
+    if (op == "mul") {
+        const uint32_t pair = bin(is_signed ? 152 /* OpSMulExtended */ : 151 /* OpUMulExtended */, spv.type_struct({t_u32, t_u32}), a, b);
+        r = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, r, pair, 0});
+        const uint32_t hi = spv.alloc_id();
+        spv.emit_op(81, {t_u32, hi, pair, 1});
+        const uint32_t fits = is_signed ? bin(195 /* OpShiftRightArithmetic */, t_u32, r, spv.const_u32(31)) : spv.const_u32(0);
+        over = bin(171 /* OpINotEqual */, t_bool, hi, fits);
+    } else {
+        const bool sub = op == "sub";
+        r = bin(sub ? 130 /* OpISub */ : 128 /* OpIAdd */, t, a, b);
+        if (is_signed) {
+            const uint32_t x = bin(198 /* OpBitwiseXor */, t, r, a), y = bin(198, t, sub ? a : r, b);
+            over = bin(177 /* OpSLessThan */, t_bool, bin(199 /* OpBitwiseAnd */, t, x, y), spv.const_null(t));
+        } else {
+            over = sub ? bin(176 /* OpULessThan */, t_bool, a, b) : bin(176, t_bool, r, a);
+        }
+    }
+    const uint32_t rt = map_type(inst.explicit_type), res = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {rt, res, r, over});
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -3014,9 +3147,11 @@ bool AirLowering::call_llvm_bitreverse(const AirInst& inst, const std::string& c
     return true;
 }
 
-// air.clz.
+// air.clz., llvm.ctlz.
 bool AirLowering::call_clz(const AirInst& inst, const std::string& cname) {
-    if (!(cname.rfind("air.clz.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
+    if (!((cname.rfind("air.clz.", 0) == 0 || cname.rfind("llvm.ctlz.", 0) == 0) && !inst.args.empty() && inst.val_idx != ~0u)) {
+        return false;
+    }
     // 32-bit scalars and vectors (air.clz.v2i32 ... in Palworld's global library: 33 compute shaders fell back).
     const uint32_t rt = map_type(inst.explicit_type);
     uint32_t c31 = 0;
@@ -3028,14 +3163,51 @@ bool AirLowering::call_clz(const AirInst& inst, const std::string& cname) {
             c31 = spv.const_composite(rt, std::vector<uint32_t>(std::max(2u, t.count), spv.const_u32(31)));
         }
     }
-    if (c31 == 0) return false;
+    const uint32_t bits = inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Int
+                              ? mod.types[inst.explicit_type].bits : 32;
+    if (c31 == 0 || bits < 32) {
+        // Narrower scalars through uint, of 64 bits through the two words.
+        if (bits < 2 || bits == 32 || bits > 64) return false;
+        auto msb_from = [&](uint32_t from, uint32_t x) {  // from - FindUMsb(x)
+            const uint32_t msb = spv.alloc_id(), r = spv.alloc_id();
+            spv.emit_op(12 /* OpExtInst */, {t_u32, msb, glsl_ext, 75 /* FindUMsb */, x});
+            spv.emit_op(130 /* OpISub */, {t_u32, r, spv.const_u32(from), msb});
+            return r;
+        };
+        const uint32_t a = get_val(inst.args[0]);
+        uint32_t n = 0;
+        if (bits < 32) {
+            uint32_t w = a;
+            if (rt != t_u32) {
+                w = spv.alloc_id();
+                spv.emit_op(113 /* OpUConvert */, {t_u32, w, a});
+            }
+            n = msb_from(bits - 1, w);
+        } else {
+            uint32_t lo = 0, hi = 0;
+            split_u64(a, lo, hi);
+            const uint32_t in_hi = msb_from(bits - 33, hi), in_lo = msb_from(bits - 1, lo);
+            const uint32_t none = spv.alloc_id();
+            spv.emit_op(170 /* OpIEqual */, {t_bool, none, hi, spv.const_u32(0)});
+            n = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_u32, n, none, in_lo, in_hi});
+        }
+        uint32_t res = n;
+        if (rt != t_u32) {
+            res = spv.alloc_id();
+            spv.emit_op(113 /* OpUConvert */, {rt, res, n});
+        }
+        result_of(inst).spv_id = res;
+        result_of(inst).spv_type = rt;
+        return true;
+    }
     // clz(x) = 31 - FindUMsb(x); FindUMsb(0) == -1 gives clz(0) == 32 as Metal requires.
     uint32_t msb = spv.alloc_id();
     spv.emit_op(12 /* OpExtInst */, {rt, msb, glsl_ext, 75 /* FindUMsb */, get_val(inst.args[0])});
     uint32_t res = spv.alloc_id();
     spv.emit_op(130 /* OpISub */, {rt, res, c31, msb});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -3050,8 +3222,8 @@ bool AirLowering::call_extract_bits(const AirInst& inst, const std::string& cnam
     uint32_t res = spv.alloc_id();
     spv.emit_op(is_signed ? 202 /* OpBitFieldSExtract */ : 203 /* OpBitFieldUExtract */,
                 {t_u32, res, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_u32;
     return true;
 }
 
@@ -3092,8 +3264,8 @@ bool AirLowering::call_insert_bits(const AirInst& inst, const std::string& cname
     const uint32_t res = spv.alloc_id();
     spv.emit_op(201 /* OpBitFieldInsert */,
                 {rt, res, as_rt(inst.args[0]), as_rt(inst.args[1]), as_int32(inst.args[2]), as_int32(inst.args[3])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -3213,8 +3385,8 @@ bool AirLowering::call_pack_unpack(const AirInst& inst, const std::string& cname
             }
         }
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = res_t;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = res_t;
     return true;
 }
 
@@ -3236,8 +3408,8 @@ bool AirLowering::call_spv_find_msb(const AirInst& inst, const std::string& cnam
     uint32_t res = spv.alloc_id();
     spv.emit_op(12 /* OpExtInst */, {rt, res, glsl_ext, u ? 75u /* FindUMsb */ : 74u /* FindSMsb */,
                                      get_val(inst.args[0])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -3275,12 +3447,12 @@ bool AirLowering::call_simd_prefix_exclusive_sum(const AirInst& inst, const std:
     if (narrow) {
         const uint32_t cut = spv.alloc_id();
         spv.emit_op(113 /* OpUConvert */, {t_i16, cut, res});
-        mod.values[inst.val_idx].spv_id = cut;
-        mod.values[inst.val_idx].spv_type = t_i16;
+        result_of(inst).spv_id = cut;
+        result_of(inst).spv_type = t_i16;
         return true;
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -3301,8 +3473,8 @@ bool AirLowering::call_simd_any_all(const AirInst& inst, const std::string& cnam
     uint32_t w = sg_ballot_word(p);
     uint32_t res = spv.alloc_id();
     spv.emit_op(any ? 171 /* OpINotEqual */ : 170 /* OpIEqual */, {t_bool, res, w, spv.const_u32(0)});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_bool;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_bool;
     return true;
 }
 
@@ -3333,8 +3505,8 @@ bool AirLowering::call_funnel_shift(const AirInst& inst, const std::string& cnam
         spv.emit_op(196 /* OpShiftLeftLogical */, {t_u32, hi, t1, inv});
     }
     spv.emit_op(197 /* OpBitwiseOr */, {t_u32, res, hi, lo});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_u32;
     return true;
 }
 
@@ -3359,8 +3531,8 @@ bool AirLowering::call_load_coherent(const AirInst& inst, const std::string& cna
                                             guard_addr(get_val(inst.args[0]))});
     uint32_t res = spv.alloc_id();
     spv.emit_op(227 /* OpAtomicLoad */, {t_u32, res, ptr_id, spv.const_u32(1 /* Device */), spv.const_u32(0)});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_u32;
     return true;
 }
 
@@ -3526,8 +3698,8 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
         uint32_t m = (op == 346) ? sg_and(lane, 31u) : lane;
         res = sg_xfer(op, get_val(inst.args[0]), rt, inst.explicit_type, m);
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -3567,8 +3739,8 @@ bool AirLowering::call_quad_broadcast(const AirInst& inst, const std::string& cn
             res = pick;
         }
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
     return true;
 }
 
@@ -3577,8 +3749,17 @@ bool AirLowering::call_quad_broadcast(const AirInst& inst, const std::string& cn
 void AirLowering::lower_call(const AirInst& inst) {
     if (inst.callee_val_idx >= mod.values.size()) return;
     const std::string& cname = mod.values[inst.callee_val_idx].name;
-    for (const Builtin& b : kBuiltins) {
-        if ((this->*b.lower)(inst, cname)) return;
+    // Whether an entry takes a call hangs on the function's name, its signature and the stage: what took the last call of a
+    // function takes the next one. A kernel of Resident Evil Village went through this table 40 entries deep for every call.
+    if (taken_by.size() < mod.values.size()) taken_by.resize(mod.values.size(), 0);
+    const uint8_t last = taken_by[inst.callee_val_idx];
+    if (last != 0 && (this->*kBuiltins[last - 1].lower)(inst, cname)) return;
+    static_assert(std::size(kBuiltins) < 255);
+    for (size_t i = 0; i < std::size(kBuiltins); ++i) {
+        if ((this->*kBuiltins[i].lower)(inst, cname)) {
+            taken_by[inst.callee_val_idx] = static_cast<uint8_t>(i + 1);
+            return;
+        }
     }
     {
         std::string sig;

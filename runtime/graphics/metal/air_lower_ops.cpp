@@ -16,6 +16,56 @@
 
 namespace machlator::gfx::metal::air {
 
+// LLVM makes integers of widths no machine has: i33 for the sum a loop adds up to, i2 and i7 for bits of a word. Such a value
+// lies in the next larger SPIR-V integer with zeros above it: whatever may leave something there clears it, and an
+// operation that looks at the sign first repeats it through the bits above.
+//
+// The width of the integer or vector of integers `air_type`, 0 for the usual ones and other types.
+uint32_t AirLowering::odd_width(uint32_t air_type) const {
+    if (air_type >= mod.types.size()) return 0;
+    const AirType* t = &mod.types[air_type];
+    if (t->kind == AirType::Vector && !t->elems.empty() && t->elems[0] < mod.types.size()) t = &mod.types[t->elems[0]];
+    if (t->kind != AirType::Int || t->bits < 2 || t->bits >= 64 || t->bits == 8 || t->bits == 16 || t->bits == 32) return 0;
+    return t->bits;
+}
+
+// `v` as a constant of an integer type (every lane of a vector), without the bits past its width.
+uint32_t AirLowering::int_const(uint32_t air_type, uint64_t v) {
+    const AirType& t = mod.types[air_type];
+    const bool vec = t.kind == AirType::Vector && !t.elems.empty() && t.elems[0] < mod.types.size();
+    const uint32_t bits = vec ? mod.types[t.elems[0]].bits : t.bits;
+    if (bits < 64) v &= (uint64_t{1} << bits) - 1;
+    const uint32_t c = bits <= 8    ? spv.const_u8(static_cast<uint8_t>(v))
+                       : bits <= 16 ? spv.const_u16(static_cast<uint16_t>(v))
+                       : bits <= 32 ? spv.const_u32(static_cast<uint32_t>(v))
+                                    : spv.const_u64(v);
+    return vec ? spv.const_composite(map_type(air_type), std::vector<uint32_t>(std::max(2u, t.count), c)) : c;
+}
+
+uint32_t AirLowering::clear_above(uint32_t v, uint32_t air_type) {
+    if (odd_width(air_type) == 0) return v;
+    const uint32_t rt = map_type(air_type), mask = int_const(air_type, ~uint64_t{0}), r = spv.alloc_id();
+    spv.emit_op(199 /* OpBitwiseAnd */, {rt, r, v, mask});
+    return r;
+}
+
+uint32_t AirLowering::extend_sign(uint32_t v, uint32_t air_type) {
+    const uint32_t bits = odd_width(air_type);
+    if (bits == 0) return v;
+    const uint32_t rt = map_type(air_type);
+    // As numbers of the whole type: int_const would cut a shift of 24 down to the width of an i4.
+    const uint32_t whole = bits <= 8 ? 8 : bits <= 16 ? 16 : bits <= 32 ? 32 : 64, by = whole - bits;
+    const uint32_t c = whole == 8 ? spv.const_u8(static_cast<uint8_t>(by)) : whole == 16 ? spv.const_u16(static_cast<uint16_t>(by))
+                       : whole == 32 ? spv.const_u32(by) : spv.const_u64(by);
+    const AirType& t = mod.types[air_type];
+    const uint32_t n = t.kind == AirType::Vector
+                           ? spv.const_composite(rt, std::vector<uint32_t>(std::max(2u, t.count), c)) : c;
+    const uint32_t up = spv.alloc_id(), r = spv.alloc_id();
+    spv.emit_op(196 /* OpShiftLeftLogical */, {rt, up, v, n});
+    spv.emit_op(195 /* OpShiftRightArithmetic */, {rt, r, up, n});
+    return r;
+}
+
 void AirLowering::lower_binop(const AirInst& inst) {
     if (inst.args.size() < 2) return;
     uint32_t a = get_val(inst.args[0]);
@@ -149,6 +199,10 @@ void AirLowering::lower_binop(const AirInst& inst) {
         };
         if (a_spv != rt) a = fit(a, a_spv);
         if (b_spv != rt) b = fit(b, b_spv);
+        if (signed_op && odd_width(inst.explicit_type) != 0) {
+            a = extend_sign(a, inst.explicit_type);
+            if (inst.op_kind != 9) b = extend_sign(b, inst.explicit_type);
+        }
     }
     uint16_t spv_op = 0;
     // LLVM BINOP codes: 0=ADD, 1=SUB, 2=MUL, 3=UDIV, 4=SDIV, 5=UREM, 6=SREM, 7=SHL, 8=LSHR, 9=ASHR, 10=AND, 11=OR, 12=XOR
@@ -191,6 +245,9 @@ void AirLowering::lower_binop(const AirInst& inst) {
         } else {
             uint32_t res = spv.alloc_id();
             spv.emit_op(spv_op, {rt, res, a, b});
+            // What two clean operands may leave above an odd width.
+            const uint32_t k = inst.op_kind;
+            if (k <= 2 || k == 4 || k == 6 || k == 7 || k == 9) res = clear_above(res, inst.explicit_type);
             mod.values[inst.val_idx].spv_id = res;
             mod.values[inst.val_idx].spv_type = rt;
         }
@@ -290,14 +347,24 @@ void AirLowering::lower_cast(const AirInst& inst) {
     };
     // Integer constant `v` of SPIR-V type `ty` (lanes x bits), splat for vectors.
     auto int_splat = [&](uint32_t ty, uint32_t lanes, uint32_t bits, uint64_t v) -> uint32_t {
-        const uint32_t s = bits == 64 ? spv.const_u64(v)
-                           : bits == 16 ? spv.const_u16(static_cast<uint16_t>(v))
-                           : bits == 8 ? spv.const_u8(static_cast<uint8_t>(v))
-                                       : spv.const_u32(static_cast<uint32_t>(v));
+        if (bits > 1 && bits < 64) v &= (uint64_t{1} << bits) - 1;
+        const uint32_t s = bits > 32 ? spv.const_u64(v)
+                           : bits > 16 || bits < 2 ? spv.const_u32(static_cast<uint32_t>(v))
+                           : bits > 8 ? spv.const_u16(static_cast<uint16_t>(v))
+                                      : spv.const_u8(static_cast<uint8_t>(v));
         return lanes > 1 ? spv.const_composite(ty, std::vector<uint32_t>(lanes, s)) : s;
     };
     uint32_t dst_lanes = 1, dst_bits = 0;
     lanes_bits(inst.explicit_type, dst_lanes, dst_bits);
+    if (inst.op_kind <= 6) {
+        uint32_t sl = 1, sb = 0;
+        lanes_bits(mod.values[src_vi].type_id, sl, sb);
+        if (dst_bits > 64 || sb > 64) {  // both ends would be cut to 64 bits
+            fail_reason = "An integer of " + std::to_string(std::max(dst_bits, sb)) + " bits";
+            return;
+        }
+        if (inst.op_kind == 2 /* SEXT */ || inst.op_kind == 6 /* SITOFP */) a = res = extend_sign(a, mod.values[src_vi].type_id);
+    }
     // LLVM CAST codes: 0=TRUNC, 1=ZEXT, 2=SEXT, 3=FPTOUI, 4=FPTOSI, 5=UITOFP, 6=SITOFP, 7=FPTRUNC, 8=FPEXT, 9=PTRTOINT, 10=INTTOPTR, 11=BITCAST
     switch (inst.op_kind) {
         case 0: /* TRUNC */ {
@@ -484,6 +551,8 @@ void AirLowering::lower_cast(const AirInst& inst) {
         }
         default: break;
     }
+    // Truncated to, widened by the sign to or converted from a float to an odd width.
+    if (inst.op_kind == 0 || (inst.op_kind >= 2 && inst.op_kind <= 4)) res = clear_above(res, inst.explicit_type);
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
 }
@@ -577,8 +646,16 @@ void AirLowering::lower_cmp(const AirInst& inst) {
             case 41: spv_op = 179; break; // ICMP_SLE
             default: break;
         }
+        if (pred >= 38 && pred <= 41 && odd_width(mod.values[inst.args[0]].type_id) != 0) {
+            a = extend_sign(a, mod.values[inst.args[0]].type_id);
+            b = extend_sign(b, mod.values[inst.args[0]].type_id);
+        }
         if (spv_op != 0) {
             res = cmp_op(spv_op, {a, b});
+            if (inst.exit_bound != 0) {  // air_loop_exits.hpp: b is never more than this
+                const uint32_t at_bound = cmp_op(spv_op, {a, spv.const_u32(inst.exit_bound)});
+                res = cmp_op(pred == 36 /* ICMP_ULT */ ? 167 /* OpLogicalAnd */ : 166 /* OpLogicalOr */, {res, at_bound});
+            }
         } else if (pred == 0 /* FCMP_FALSE */ || pred == 15 /* FCMP_TRUE */) {
             const uint32_t c = spv.const_bool(pred == 15);
             res = rt == t_bool ? c

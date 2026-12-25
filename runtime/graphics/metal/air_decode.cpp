@@ -31,8 +31,69 @@ uint64_t decode_signed_vbr(uint64_t v) {
 }
 
 std::string read_strtab(const std::string& st, uint64_t off, uint64_t len) {
-    if (off + len > st.size()) return {};
+    if (off > st.size() || len > st.size() - off) return {};  // a damaged file may give any two numbers
     return st.substr(static_cast<size_t>(off), static_cast<size_t>(len));
+}
+
+// Whether types and constants are made of others to a sensible depth. In a damaged file one may be a part of itself, and what
+// goes through the parts of a type never came back. A pointer to a type is not made of it.
+template <typename Parts>
+bool parts_end(size_t count, const Parts& parts_of) {
+    constexpr size_t kDeepest = 200;
+    enum : uint8_t { kNew, kOpen, kDone };
+    std::vector<uint8_t> state(count, kNew);
+    std::vector<std::pair<uint32_t, size_t>> open;  // what is being gone through, and its next part
+    for (uint32_t i = 0; i < count; ++i) {
+        const std::vector<uint32_t>* first = state[i] == kNew ? parts_of(i) : nullptr;
+        if (!first || first->empty()) continue;
+        state[i] = kOpen;
+        open.assign(1, {i, 0});
+        while (!open.empty()) {
+            const uint32_t at = open.back().first;
+            const std::vector<uint32_t>* parts = parts_of(at);
+            if (!parts || open.back().second >= parts->size()) {
+                state[at] = kDone;
+                open.pop_back();
+                continue;
+            }
+            const uint32_t part = (*parts)[open.back().second++];
+            if (part >= count || state[part] == kDone) continue;
+            if (state[part] == kOpen || open.size() >= kDeepest) return false;
+            state[part] = kOpen;
+            open.emplace_back(part, 0);
+        }
+    }
+    return true;
+}
+
+bool types_and_constants_end(const AirModule& mod) {
+    return parts_end(mod.types.size(), [&](uint32_t i) {
+               const AirType& t = mod.types[i];
+               return t.kind == AirType::Struct || t.kind == AirType::Array || t.kind == AirType::Vector ? &t.elems : nullptr;
+           }) &&
+           parts_end(mod.values.size(), [&](uint32_t i) { return mod.values[i].kind == AirValue::Const ? &mod.values[i].elems : nullptr; });
+}
+
+// Every block number the code names is one the function declares, and there are no more blocks than instructions (each ends in
+// one). The passes that move blocks about go by these numbers; a file with a wrong one made them write past their tables, and
+// one that declares four billion blocks filled the memory.
+bool blocks_in_range(const AirModule& mod) {
+    const uint32_t n = mod.num_bbs;
+    if (n > mod.insts.size()) return false;
+    for (const AirInst& in : mod.insts) {
+        if (in.bb_idx >= n) return false;
+        for (size_t k = 0; k < in.args.size(); ++k) {
+            const bool only_target = in.rec_code == 11 /* BR */ && in.args.size() == 1;
+            if ((only_target || in.names_block(k)) && in.args[k] >= n) return false;
+        }
+        for (const auto& c : in.switch_cases) {
+            if (c.second >= n) return false;
+        }
+        for (const auto& p : in.phi_incoming) {
+            if (p.second >= n) return false;
+        }
+    }
+    return true;
 }
 
 // Relative operand id as LLVM's writer emits it: (InstID - ValID) in 32-bit unsigned arithmetic, so a forward
@@ -692,7 +753,6 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
     uint32_t inline_bb_base = 0;        // callee block j > 0 becomes block inline_bb_base + j - 1
     uint32_t inline_value_base = 0;     // mod.values index of the callee's first own value
     bool inlining = false;
-    bool skip_func = false;             // inside a body that is not the requested one (body_fn)
 
     std::vector<uint32_t> block_stack;
     std::string record_error;  // first record the decoder cannot represent faithfully (fails the translation)
@@ -725,8 +785,9 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         return;
                     }
                     if (body_fn != ~0u && body_fn != kNoBody && this_fn != body_fn) {
-                        skip_func = true;
                         in_func = false;
+                        *ev.skip_block = true;  // another function's body: not even read
+                        block_stack.pop_back();
                         return;
                     }
                     if (body_fn != ~0u && body_fn != kNoBody) cur_fn_idx = body_fn;
@@ -776,16 +837,15 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             ++cur_fn_idx;
                         }
                     }
+                    if (!in_func) {  // the body of a function that is called: inline_module_functions reads it by itself
+                        *ev.skip_block = true;
+                        block_stack.pop_back();
+                    }
                 }
                 return;
             }
             if (ev.kind == BitcodeRecord::Kind::EndBlock) {
                 if (!block_stack.empty()) {
-                    if (block_stack.back() == 12 && skip_func) {
-                        skip_func = false;
-                        block_stack.pop_back();
-                        return;
-                    }
                     if (block_stack.back() == 12 && capturing_init) {
                         // The static initializer's body is set aside; its local values go (the entry function numbers
                         // its own from the module's value count again).
@@ -820,6 +880,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             bool is_internal_twin = false;
                             if (callee != mod.entry_fn_val_idx &&
                                 std::find(defined_fns.begin(), defined_fns.end(), callee) != defined_fns.end() &&
+                                callee < mod.values.size() && mod.values[callee].type_id < mod.types.size() &&
                                 mod.types[mod.values[callee].type_id].elems.size() == call.args.size() + 1) {
                                 // Pre-v2 modules name them in the module's VALUE_SYMTAB, also at the end.
                                 std::string strtab = mod.strtab, ignored, entry_vst, callee_vst;
@@ -877,7 +938,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                 }
                 return;
             }
-            if (!ev.ops || block_stack.empty() || skip_func) return;
+            if (!ev.ops || block_stack.empty()) return;
             uint32_t bid = ev.block_id;
             const auto& ops = *ev.ops;
             uint32_t rc = ev.rec_code;
@@ -1404,8 +1465,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                             inst.explicit_type = static_cast<uint32_t>(ops[0]);
                             inst.phi_incoming.reserve(ops.size() / 2);
                             for (size_t i = 1; i + 1 < ops.size(); i += 2) {
-                                int64_t rel = static_cast<int64_t>(decode_signed_vbr(ops[i]));
-                                int64_t target = static_cast<int64_t>(cur_id) - rel;
+                                int64_t target = static_cast<int64_t>(cur_id - decode_signed_vbr(ops[i]));
                                 if (inlining && target >= 0) target = xl(static_cast<uint32_t>(target));
                                 inst.phi_incoming.emplace_back(target, xbb(static_cast<uint32_t>(ops[i + 1])));
                             }
@@ -1426,6 +1486,13 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         }
                         if (elem == kUnknown && record_error.empty()) {
                             record_error = "Record 19: an alloca without its element type";
+                        }
+                        // The number of elements is a value's absolute id. Metal's compiler writes an array type instead.
+                        if (ops.size() >= 4 && !inlining && ops[2] < mod.values.size()) {
+                            const AirValue& n = mod.values[ops[2]];
+                            if ((n.kind != AirValue::Const || n.is_null || n.u_val != 1) && record_error.empty()) {
+                                record_error = "Record 19: an alloca of a number of elements";
+                            }
                         }
                         inst.op_kind = elem;
                         break;
@@ -1695,6 +1762,14 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
         out_error = record_error;
         return false;
     }
+    if (!types_and_constants_end(mod)) {
+        out_error = "Damaged module: a type or a constant that is a part of itself";
+        return false;
+    }
+    if (body_fn != kNoBody && !blocks_in_range(mod)) {
+        out_error = "Damaged module: a block number out of range";
+        return false;
+    }
 
     // Resolve symbol names from STRTAB_BLOCK (which typically appears at the end of the module).
     if (!mod.strtab.empty()) {
@@ -1736,6 +1811,19 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
     auto mit = mod.named_md.find(stage_md_name);
     if (mit != mod.named_md.end() && !mit->second.empty()) {
         uint32_t root_idx = mit->second[0];  // NAMED_NODE stores 0-based metadata node indices
+        if (root_idx < mod.md_nodes.size() && body_fn == ~0u && !mod.md_nodes[root_idx].elems.empty()) {
+            // The metadata says which function is the stage's. It is the first one defined in every module Apple's compilers
+            // wrote (113 of 113 with more than one); in another the body read above belongs to a helper.
+            const uint32_t named = mod.md_nodes[root_idx].elems[0];
+            if (named > 0 && named <= mod.md_nodes.size() && mod.md_nodes[named - 1].is_val) {
+                const uint32_t entry = mod.md_nodes[named - 1].val_idx;
+                if (entry != mod.entry_fn_val_idx &&
+                    std::find(defined_fns.begin(), defined_fns.end(), entry) != defined_fns.end()) {
+                    MLR_LOGW("AIR2SPV", "%s: the stage's function is not the first of its module", fn.name.c_str());
+                    return decode_air_module(fn_in, mod, out_error, entry);
+                }
+            }
+        }
         if (root_idx < mod.md_nodes.size()) {
             const auto& root = mod.md_nodes[root_idx];
             // root.elems: [entry_fn_md, outputs_node, inputs_node, function attributes...]

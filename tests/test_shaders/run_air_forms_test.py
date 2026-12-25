@@ -10,6 +10,7 @@
 """
 import math
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -259,6 +260,168 @@ def atomic64_kernel() -> Kernel:
     return k
 
 
+def widths_kernel() -> Kernel:
+    """Integers of widths no machine has, which LLVM makes of fields of a word (i2, i7) and of the sums of loops (i33)."""
+    k = Kernel()
+
+    def step(text: str) -> str:
+        v = k.name()
+        k.body.append(f"  {v} = {text}")
+        return v
+
+    def word(x: int) -> str:
+        return k.load("i32", struct.pack("<I", x & 0xFFFFFFFF))
+
+    def out(what: str, ty: str, v: str, want: int):
+        k.store("i32", v if ty == "i32" else step(f"zext {ty} {v} to i32"), what, "I", [want & 0xFFFFFFFF])
+
+    out("a field of two bits", "i2", step(f"trunc i32 {word(0x2F)} to i2"), 3)
+    a, b, c = (step(f"trunc i32 {word(x)} to i7") for x in (100, 96, 0x1F85))  # 100, -32, 5
+    m7 = 127
+    for op, x, y, want in [("add", a, a, 200), ("sub", c, a, 5 - 100), ("mul", a, c, 500), ("shl", c, "5", 160), ("udiv", b, c, 19),
+                           ("urem", b, c, 1), ("sdiv", b, c, -6), ("srem", b, c, -2), ("lshr", b, "2", 24), ("ashr", b, "2", -8),
+                           ("xor", c, "-1", ~5), ("and", b, "-32", 96), ("or", c, "-64", 69)]:
+        out(f"{op} of 7 bits", "i7", step(f"{op} i7 {x}, {y}"), want & m7)
+    for pred, want in [("slt", 1), ("sgt", 0), ("ult", 0), ("ugt", 1), ("ne", 1)]:
+        out(f"icmp {pred} of 7 bits", "i1", step(f"icmp {pred} i7 {b}, {c}"), want)
+    out("sext of 7 bits", "i32", step(f"sext i7 {b} to i32"), -32)
+    out("sext of 7 bits to 11", "i11", step(f"sext i7 {b} to i11"), -32 & 2047)
+    k.store("float", step(f"sitofp i7 {b} to float"), "sitofp of 7 bits", "f", [-32.0])
+    k.store("float", step(f"uitofp i7 {b} to float"), "uitofp of 7 bits", "f", [96.0])
+    x, y = (step(f"zext i32 {word(v)} to i33") for v in (0xFFFFFFFF, 0xFFFFFFFE))
+    prod = step(f"mul i33 {x}, {y}")
+    full = 0xFFFFFFFF * 0xFFFFFFFE
+    out("half of a product of 33 bits", "i32", step(f"trunc i33 {step(f'lshr i33 {prod}, 1')} to i32"), full >> 1)
+    out("the last of 33 bits", "i32", step(f"trunc i33 {step(f'lshr i33 {prod}, 32')} to i32"), full >> 32 & 1)
+    out("a sum past 33 bits", "i1", step(f"icmp eq i33 {step(f'add i33 {prod}, {prod}')}, {(2 * full) % (1 << 33) - (1 << 33 if (2 * full) >> 32 & 1 else 0)}"), 1)
+    yes = step(f"icmp ne i32 {word(5)}, 0")
+    out("zext of i1 to 33 bits", "i32", step(f"trunc i33 {step(f'zext i1 {yes} to i33')} to i32"), 1)
+    out("sext of i1 to 33 bits", "i32", step(f"trunc i33 {step(f'lshr i33 {step(f"sext i1 {yes} to i33")}, 3')} to i32"), 0x3FFFFFFF)
+    out("33 bits to i1", "i1", step(f"trunc i33 {x} to i1"), 1)
+    v = k.load("<3 x i32>", struct.pack("<3I", 100, 0x1F85, 96))
+    v7 = step(f"trunc <3 x i32> {v} to <3 x i7>")
+    k.store("<3 x i32>", step(f"zext <3 x i7> {step(f'add <3 x i7> {v7}, <i7 50, i7 -1, i7 32>')} to <3 x i32>"), "add of <3 x i7>", "I", [22, 4, 0])
+    k.store("<3 x i32>", step(f"sext <3 x i7> {v7} to <3 x i32>"), "sext of <3 x i7>", "I", [0xFFFFFFE4, 5, 0xFFFFFFE0])
+    # `switch ((word >> 2) & 3)` with the next field of the word filled: the branch is that of the field alone.
+    s2 = step(f"trunc i32 {step(f'lshr i32 {word(0x6D)}, 2')} to i2")
+    k.body += f"""  switch i2 {s2}, label %other [
+    i2 1, label %one
+    i2 -2, label %two
+    i2 -1, label %three
+  ]
+one:
+  br label %met
+two:
+  br label %met
+three:
+  br label %met
+other:
+  br label %met
+met:
+  %arm = phi i32 [ 1, %one ], [ 2, %two ], [ 3, %three ], [ 9, %other ]""".splitlines()
+    out("a switch over a field of two bits", "i32", "%arm", 3)
+    return k
+
+
+def bits_kernel() -> Kernel:
+    """Counts, byte orders and ends of integers of every width, and results with a flag beside them."""
+    k = Kernel()
+    fmt = {8: "B", 16: "H", 32: "I", 64: "Q"}
+
+    def given(bits: int, x: int) -> str:
+        return k.load(f"i{bits}", struct.pack("<" + fmt[bits], x & (1 << bits) - 1))
+
+    def value(bits: int, v: str, what: str, want: int):
+        k.store(f"i{bits}", v, what, fmt[bits], [want & (1 << bits) - 1])
+
+    for bits in (8, 16, 32, 64):
+        for x in (0, 1, 1 << bits - 1, 0x35, 0x35 << bits - 8):
+            v, high, low = given(bits, x), bits - x.bit_length(), (x & -x).bit_length() - 1 if x else bits
+            value(bits, k.call(f"air.clz.i{bits}", f"i{bits}", [v], [f"i{bits}"]), f"air.clz.i{bits} of {x:#x}", high)
+            value(bits, k.call(f"llvm.ctlz.i{bits}", f"i{bits}", [v, "false"], [f"i{bits}", "i1"]), f"llvm.ctlz.i{bits} of {x:#x}", high)
+            value(bits, k.call(f"air.ctz.i{bits}", f"i{bits}", [v], [f"i{bits}"]), f"air.ctz.i{bits} of {x:#x}", low)
+    for bits, x in ((16, 0x1234), (32, 0x12345678), (64, 0x123456789ABCDEF0)):
+        r = k.call(f"llvm.bswap.i{bits}", f"i{bits}", [given(bits, x)], [f"i{bits}"])
+        value(bits, r, f"llvm.bswap.i{bits}", int.from_bytes(x.to_bytes(bits // 8, "little"), "big"))
+    v = k.load("<3 x i32>", struct.pack("<3I", 0x01020304, 0xFF, 0x80000000))
+    k.store("<3 x i32>", k.call("llvm.bswap.v3i32", "<3 x i32>", [v], ["<3 x i32>"]), "llvm.bswap.v3i32", "I", [0x04030201, 0xFF000000, 0x80])
+    for bits in (16, 32, 64):
+        top, t = 1 << bits - 1, f"i{bits}"
+        hold = lambda x: max(-top, min(top - 1, x))
+        for x, y in ((top - 1, 1), (-top, -1), (5, -9), (-top, top - 1), (top - 1, -top), (0, -top)):
+            a, b = given(bits, x), given(bits, y)
+            value(bits, k.call(f"llvm.sadd.sat.{t}", t, [a, b], [t, t]), f"llvm.sadd.sat.{t}({x}, {y})", hold(x + y))
+            value(bits, k.call(f"llvm.ssub.sat.{t}", t, [a, b], [t, t]), f"llvm.ssub.sat.{t}({x}, {y})", hold(x - y))
+    big = 0x7FFFFFFF
+    a = k.load("<3 x i32>", struct.pack("<3i", big, -big - 1, 7))
+    b = k.load("<3 x i32>", struct.pack("<3i", 2, 3, -4))
+    v3 = ["<3 x i32>"] * 2
+    k.store("<3 x i32>", k.call("llvm.sadd.sat.v3i32", v3[0], [a, b], v3), "llvm.sadd.sat.v3i32", "I", [big, 0x80000003, 3])
+    k.store("<3 x i32>", k.call("llvm.ssub.sat.v3i32", v3[0], [a, b], v3), "llvm.ssub.sat.v3i32", "I", [big - 2, 0x80000000, 11])
+    pairs = [(0, 0), (0xFFFFFFFF, 1), (0x80000000, 0x80000000), (0x10000, 0x10000), (7, 9), (0x7FFFFFFF, 2), (3, 0xFFFFFFFB)]
+    for op, fn in (("add", lambda x, y: x + y), ("sub", lambda x, y: x - y), ("mul", lambda x, y: x * y)):
+        for sign in "us":
+            for x, y in pairs:
+                see = signed if sign == "s" else lambda z: z
+                exact = fn(see(x), see(y))
+                low, high = (-(1 << 31), (1 << 31) - 1) if sign == "s" else (0, 0xFFFFFFFF)
+                name = f"llvm.{sign}{op}.with.overflow.i32"
+                r = k.call(name, "{ i32, i1 }", [given(32, x), given(32, y)], ["i32", "i32"])
+                n, o, w = k.name(), k.name(), k.name()
+                k.body += [f"  {n} = extractvalue {{ i32, i1 }} {r}, 0", f"  {o} = extractvalue {{ i32, i1 }} {r}, 1", f"  {w} = zext i1 {o} to i32"]
+                value(32, n, f"{name}({x:#x}, {y:#x})", exact)
+                value(32, w, f"{name}({x:#x}, {y:#x}): left the type", int(not low <= exact <= high))
+    return k
+
+
+def nil_kernel() -> Kernel:
+    """Writes through a null pointer go nowhere, also at an index only known at run time: what is read there stays zero."""
+    k = Kernel()
+    nil, other = k.load("ptr addrspace(1)", bytes(8)), k.load("ptr addrspace(1)", bytes(8))
+    for elem, index, size in (("i8", 40, 1), ("i8", 300000, 1), ("i32", 21, 4), ("i32", 5000000, 4)):
+        n, n64, p, q, back = (k.name() for _ in range(5))
+        i = k.load("i32", struct.pack("<I", index))
+        k.body += [f"  {n64} = zext i32 {i} to i64", f"  {p} = getelementptr {elem}, ptr addrspace(1) {nil}, i64 {n64}",
+                   f"  store {elem} 77, ptr addrspace(1) {p}, align {size}",
+                   f"  {q} = getelementptr i8, ptr addrspace(1) {other}, i64 {index * size & ~3}",
+                   f"  {back} = load i32, ptr addrspace(1) {q}, align 4"]
+        k.store("i32", back, f"null + {index} x {elem} after a write there", "I", [0])
+    return k
+
+
+def loops_kernel() -> Kernel:
+    """Loops that end when their counter is equal to a count: the same results whether that test is written as "equal" or, for
+    drivers that lose the exact number (MLR_CORPUS_LOOP_EXITS), as "reached or passed"."""
+    k = Kernel()
+    for i, (count, mask, step) in enumerate([(1, 255, 3), (17, 255, 1), (0x105, 255, 2), (40, 63, 5)]):
+        n = k.load("i32", struct.pack("<I", count))
+        times = count & mask
+        k.body += f"""  %n{i} = and i32 {n}, {mask}
+  br label %loop{i}
+loop{i}:
+  %i{i} = phi i32 [ 0, %{"entry" if i == 0 else f"end{i - 1}"} ], [ %j{i}, %loop{i} ]
+  %s{i} = phi i32 [ 0, %{"entry" if i == 0 else f"end{i - 1}"} ], [ %t{i}, %loop{i} ]
+  %m{i} = mul i32 %i{i}, {step}
+  %t{i} = add i32 %s{i}, %m{i}
+  %j{i} = add nuw nsw i32 %i{i}, 1
+  %c{i} = icmp eq i32 %j{i}, %n{i}
+  br i1 %c{i}, label %end{i}, label %loop{i}
+end{i}:""".splitlines()
+        k.store("i32", f"%t{i}", f"a loop of {times} turns", "I", [step * times * (times - 1) // 2])
+    return k
+
+
+def second_kernel() -> Kernel:
+    """The entry function is the one the metadata names, not the first one of the file."""
+    k = Kernel()
+    k.globals = "define i32 @first(i32 %x) {\n  %r = mul i32 %x, 3\n  ret i32 %r\n}\n"
+    x = k.load("i32", struct.pack("<I", 41))
+    y = k.name()
+    k.body.append(f"  {y} = add i32 {x}, 1")
+    k.store("i32", y, "the entry function behind another one", "I", [42])
+    return k
+
+
 class GroupArgument(Kernel):
     """`threadgroup Rec* tg [[threadgroup(0)]]` beside a device buffer 0, as SPIRV-Cross writes a hull kernel's gl_in: each
     thread leaves a record there, and after the barrier reads its neighbour's, the first one, and buffer 0, which nobody wrote."""
@@ -318,7 +481,9 @@ entry:
 """
 
 RUN = {"math_float": math_kernel(False), "math_half": math_kernel(True), "integers": int_kernel(), "memory": memory_kernel(),
-       "static_init": static_init_kernel(), "atomics_64": atomic64_kernel(), "group_argument": GroupArgument()}
+       "static_init": static_init_kernel(), "atomics_64": atomic64_kernel(), "group_argument": GroupArgument(),
+       "widths": widths_kernel(), "bits": bits_kernel(), "nil": nil_kernel(), "loops": loops_kernel(),
+       "entry_second": second_kernel()}
 
 # --- modules that must be valid / refused --------------------------------------------------------------------------
 BUF = r'''
@@ -479,7 +644,29 @@ out:
 }
 
 
-def translate(work: Path, modules: dict) -> tuple[dict, Path]:
+def damaged(work: Path, module: bytes, count: int = 400) -> str:
+    """Files with a few bits turned over or their end missing: each is translated or refused, and the translator goes on.
+    What went wrong, "" when nothing did."""
+    in_dir, out_dir = work / "in", work / "out"
+    for d in (in_dir, out_dir):
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.iterdir():
+            old.unlink()
+    dice = random.Random(17)
+    for i in range(count):
+        b = bytearray(module)
+        for _ in range(dice.randint(1, 4)):
+            at = dice.randrange(20, len(b))
+            b[at] ^= 1 << dice.randrange(8)
+        if i % 8 == 0:
+            del b[dice.randrange(24, len(b)):]
+        (in_dir / f"{i:04}_cs_damaged_cs_{i:016x}.air.bc").write_bytes(b)
+    res = subprocess.run([str(corpus.build()), str(in_dir), str(out_dir)], capture_output=True, text=True, errors="replace", timeout=120)
+    lines = sum(1 for x in res.stdout.splitlines() if x.count("\t") >= 2)
+    return "" if res.returncode == 0 and lines == count else f"exit {res.returncode} after {lines} of {count} damaged files"
+
+
+def translate(work: Path, modules: dict, env: dict | None = None) -> tuple[dict, Path]:
     """Every module through the translator: {case: (translated, reason)} and the folder of the SPIR-V."""
     llvm_as = toolchain.find().ndk_tool("llvm-as")
     in_dir, out_dir = work / "in", work / "out"
@@ -492,7 +679,7 @@ def translate(work: Path, modules: dict) -> tuple[dict, Path]:
         ll.write_text(ir, encoding="utf-8")
         subprocess.run([str(llvm_as), str(ll), "-o", str(bc)], check=True)
         (in_dir / f"0000_{stage}_{case}_{stage}_abcdef0123456789.air.bc").write_bytes(wrap_bitcode(bc.read_bytes()))
-    res = subprocess.run([str(corpus.build()), str(in_dir), str(out_dir)], capture_output=True, text=True)
+    res = subprocess.run([str(corpus.build()), str(in_dir), str(out_dir)], capture_output=True, text=True, env={**os.environ, **(env or {})})
     lines = {x.split("\t")[0]: x.split("\t") for x in res.stdout.splitlines() if "\t" in x}
     got = {}
     for case, (stage, _) in modules.items():
@@ -563,6 +750,22 @@ def main() -> int:
             else:
                 ran += len(RUN[case].want)
                 bad += [f"{case}: {w}" for w in wrong]
+    # Counted loops that end at or past their count, for Mali: another shader with the same results.
+    got, exits_dir = translate(work / "exits", {"loops": ("cs", RUN["loops"].ir())}, {"MLR_CORPUS_LOOP_EXITS": "1"})
+    name = "0000_cs_loops_cs_abcdef0123456789.spv"
+    if not got["loops"][0]:
+        bad.append(f"loops that end past their count: translation failed: {got['loops'][1]}")
+    else:
+        spv = exits_dir / name
+        chk = subprocess.run([str(val), "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
+        if chk.returncode:
+            bad.append(f"loops that end past their count: invalid SPIR-V: {(chk.stderr or chk.stdout).strip()}")
+        elif spv.read_bytes() == (out_dir / name).read_bytes():
+            bad.append("loops that end past their count: the shader is the usual one")
+        elif exe:
+            bad += [f"loops that end past their count: {w}" for w in run_kernel(exe, work, spv, RUN["loops"]) or []]
+    if why := damaged(work / "damaged", wrap_bitcode((work / "memory.bc").read_bytes())):
+        bad.append(why)
     for b in bad:
         print("FAILED", b)
     print(f"AIR forms: {len(modules)} modules, {ran} results compared{'' if exe else ' (no graphics card or gpu_exec.c: not run)'}: "

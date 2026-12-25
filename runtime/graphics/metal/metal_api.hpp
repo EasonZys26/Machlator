@@ -418,7 +418,7 @@ void set_render_pipelines_no_wait(bool on);
 
 // For an engine whose shaders write indirect draws of 0 vertices with a huge instance count (Turnip hangs on them): the
 // GPU leaves out indirect draws without vertices. An engine module calls it before the first indirect draw
-// (skip_empty_indirect, metal_runtime_rec_draw_dispatch.inl; MACHLATOR_INDIRECT_PLAIN=1 overrules it).
+// (skip_empty_indirect, metal_runtime_rec_draw_dispatch.inl).
 void leave_out_empty_indirect_draws();
 bool render_pipelines_no_wait();  // also asked by mvk/mvk_direct.cpp, for a game that calls Vulkan itself
 

@@ -1065,7 +1065,9 @@ bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::stri
     };
     if (std::none_of(k.insts.begin(), k.insts.end(), is_own_call)) return true;
 
-    constexpr size_t kMaxValues = 1u << 20;  // a module that inlines without end (a function that calls itself)
+    // A module that inlines without end (a function that calls itself). A value takes about a kilobyte by the end of a
+    // translation; the largest real function has 2014 instructions with its calls inlined (496 functions of six games).
+    constexpr size_t kMaxValues = 1u << 18;
     std::unordered_map<uint32_t, RtCallable> bodies;  // by function value
     std::unordered_map<uint32_t, uint32_t> renamed;   // value of an inlined call -> the value it returned
     const std::vector<RtCallable> no_linked;

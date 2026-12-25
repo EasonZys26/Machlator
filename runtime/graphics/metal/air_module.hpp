@@ -111,6 +111,8 @@ struct AirInst {
     // BINOP: LLVM's optional flags operand, low byte (add / sub / mul / shl: 1 = nuw, 2 = nsw; div / shr: 1 = exact;
     // float ops: fast-math bits). 0 when the record has none. lower_binop's (x * C) / C fold needs nsw / nuw here.
     uint8_t binop_flags = 0;
+    // CMP2, unsigned < or >= on i32: the most the right side can be (bound_loop_exits); the test is made against it too. 0: none.
+    uint32_t exit_bound = 0;
     SmallVec<uint32_t, 4> args;
     SmallVec<uint32_t, 2> indices;  // extractval/insertval
     std::vector<std::pair<int64_t, uint32_t>> phi_incoming;  // (signed val/rel, bb)
@@ -208,6 +210,18 @@ struct AirMdNode {
 };
 
 struct AirModule {
+    // Alignment and size of the types asked about so far (air_layout.cpp), by type, 0 = not worked out. Only of a module that
+    // one translation has to itself, once it is read: keep_layouts. No pass changes a type that is there; new ones are added.
+    struct Layouts {
+        bool on = false;
+        std::vector<uint32_t> align, size;
+    };
+    mutable Layouts layouts;
+    void keep_layouts() const {
+        layouts.on = true;
+        layouts.align.clear();
+        layouts.size.clear();
+    }
     uint32_t version = 2;
     std::string strtab;
     std::vector<AirType> types;

@@ -48,12 +48,39 @@ uint64_t air_vector_bits(const AirModule& mod, const AirType& t) {
     return std::max<uint64_t>(8, air_scalar_bits(mod, t.elems.empty() ? 0 : t.elems[0])) * t.count;
 }
 
-// ABI alignment in bytes.
+uint64_t align_of_type(const AirModule& mod, uint32_t tid, int depth);
+uint64_t size_of_type(const AirModule& mod, uint32_t tid, int depth);
+
+// The kept answer for a type, or `work_out`'s. Half of all the work of finding constant reads was the same few types walked
+// again and again (2026-12-25: 3.5 million calls for 496 functions).
+template <typename F>
+uint64_t kept(const AirModule& mod, std::vector<uint32_t>& answers, uint32_t tid, int depth, F work_out) {
+    if (!mod.layouts.on) return work_out(mod, tid, depth);
+    if (answers.size() < mod.types.size()) answers.resize(mod.types.size(), 0);
+    if (answers[tid] != 0) return answers[tid];
+    const uint64_t v = work_out(mod, tid, depth);
+    // Deep inside another type the answer may be cut short (the limit on the depth): only what was asked for itself is kept.
+    if (depth == 0 && v < UINT32_MAX) answers[tid] = static_cast<uint32_t>(v);
+    return v;
+}
 
 }  // namespace
 
+// ABI alignment in bytes.
 uint64_t air_type_align(const AirModule& mod, uint32_t tid, int depth) {
     if (tid >= mod.types.size() || depth > 32) return 4;
+    return kept(mod, mod.layouts.align, tid, depth, align_of_type);
+}
+
+// Alloc size in bytes (GEP stride, PhysicalStorageBuffer offsets).
+uint64_t air_type_byte_size(const AirModule& mod, uint32_t tid, int depth) {
+    if (tid >= mod.types.size() || depth > 32) return 4;
+    return kept(mod, mod.layouts.size, tid, depth, size_of_type);
+}
+
+namespace {
+
+uint64_t align_of_type(const AirModule& mod, uint32_t tid, int depth) {
     const auto& t = mod.types[tid];
     switch (t.kind) {
         case AirType::Bool:
@@ -79,9 +106,7 @@ uint64_t air_type_align(const AirModule& mod, uint32_t tid, int depth) {
     }
 }
 
-// Alloc size in bytes (GEP stride, PhysicalStorageBuffer offsets).
-uint64_t air_type_byte_size(const AirModule& mod, uint32_t tid, int depth) {
-    if (tid >= mod.types.size() || depth > 32) return 4;
+uint64_t size_of_type(const AirModule& mod, uint32_t tid, int depth) {
     const auto& t = mod.types[tid];
     const auto round_up = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
     switch (t.kind) {
@@ -108,6 +133,8 @@ uint64_t air_type_byte_size(const AirModule& mod, uint32_t tid, int depth) {
         default: return 8;
     }
 }
+
+}  // namespace
 
 uint64_t air_struct_field_offset(const AirModule& mod, uint32_t tid, uint32_t field_idx) {
     if (tid >= mod.types.size()) return 0;

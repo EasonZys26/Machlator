@@ -316,6 +316,8 @@ int main(int argc, char** argv) {
     if (std::getenv("MLR_CORPUS_ALIGNED_LOADS")) machlator::gfx::metal::set_aligned_word_loads(true);
     // MLR_CORPUS_NO_HOIST=1: constant loads stay where they are used (set_const_hoist, PanVK).
     if (std::getenv("MLR_CORPUS_NO_HOIST")) machlator::gfx::metal::set_const_hoist(false);
+    // MLR_CORPUS_LOOP_EXITS=1: counted loops end when the count is reached or passed (Mali).
+    if (std::getenv("MLR_CORPUS_LOOP_EXITS")) machlator::gfx::metal::set_loop_exit_bounds(true);
     // MLR_CORPUS_AB=<mask>: translator A/B bits (kTranslatorAb*, marker machlator_translator_ab), e.g. 16 =
     // legacy_root_load.
     if (const char* ab = std::getenv("MLR_CORPUS_AB")) {

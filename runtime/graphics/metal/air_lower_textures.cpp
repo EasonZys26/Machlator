@@ -313,8 +313,8 @@ void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
             }
         }
         spv.emit_op(80 /* OpCompositeConstruct */, fields);
-        mod.values[inst.val_idx].spv_id = fields[1];
-        mod.values[inst.val_idx].spv_type = ret_st;
+        result_of(inst).spv_id = fields[1];
+        result_of(inst).spv_type = ret_st;
         return;
     }
     uint32_t out = c_v4f;
@@ -329,8 +329,8 @@ void AirLowering::pack_v4_result(const AirInst& inst, uint32_t c_v4f) {
             spv.emit_op(e && e->kind == AirType::Half ? 115 /* OpFConvert */ : 124 /* OpBitcast */, {ret_st, out, c_v4f});
         }
     }
-    mod.values[inst.val_idx].spv_id = out;
-    mod.values[inst.val_idx].spv_type = ret_st;
+    result_of(inst).spv_id = out;
+    result_of(inst).spv_type = ret_st;
 }
 
 // air.sample_texture_3d, air.sample_texture_cube, air.read_texture_3d
@@ -490,8 +490,8 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
         }
         uint32_t pack = fields[1];
         spv.emit_op(80 /* OpCompositeConstruct */, fields);
-        mod.values[inst.val_idx].spv_id = pack;
-        mod.values[inst.val_idx].spv_type = ret_st;
+        result_of(inst).spv_id = pack;
+        result_of(inst).spv_type = ret_st;
     } else {
         set_tex_vector_result(inst, col);
     }
@@ -602,11 +602,11 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
                 fields.push_back(m_val);
             }
             spv.emit_op(80 /* OpCompositeConstruct */, fields);
-            mod.values[inst.val_idx].spv_id = fields[1];
-            mod.values[inst.val_idx].spv_type = ret_st;
+            result_of(inst).spv_id = fields[1];
+            result_of(inst).spv_type = ret_st;
         } else {
-            mod.values[inst.val_idx].spv_id = res;
-            mod.values[inst.val_idx].spv_type = t_f32;
+            result_of(inst).spv_id = res;
+            result_of(inst).spv_type = t_f32;
         }
     } else {
         fail_reason = "Unsupported sample_compare_depth argument layout: " + cname;
@@ -812,11 +812,11 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
             fields.push_back(m_val);
         }
         spv.emit_op(80 /* OpCompositeConstruct */, fields);
-        mod.values[inst.val_idx].spv_id = fields[1];
-        mod.values[inst.val_idx].spv_type = ret_st;
+        result_of(inst).spv_id = fields[1];
+        result_of(inst).spv_type = ret_st;
     } else {
-        mod.values[inst.val_idx].spv_id = res;
-        mod.values[inst.val_idx].spv_type = t_f32;
+        result_of(inst).spv_id = res;
+        result_of(inst).spv_type = t_f32;
     }
     return true;
 }
@@ -950,8 +950,8 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
             }
             uint32_t pack = fields[1];
             spv.emit_op(80 /* OpCompositeConstruct */, fields);
-            mod.values[inst.val_idx].spv_id = pack;
-            mod.values[inst.val_idx].spv_type = ret_st;
+            result_of(inst).spv_id = pack;
+            result_of(inst).spv_type = ret_st;
         } else {
             set_tex_vector_result(inst, c_v4f);
         }
@@ -1011,20 +1011,20 @@ bool AirLowering::call_calculate_lod(const AirInst& inst, const std::string& cna
                 fields.push_back(m_val);
             }
             spv.emit_op(80 /* OpCompositeConstruct */, fields);
-            mod.values[inst.val_idx].spv_id = fields[1];
-            mod.values[inst.val_idx].spv_type = ret_st;
+            result_of(inst).spv_id = fields[1];
+            result_of(inst).spv_type = ret_st;
             return;
         }
         const uint32_t rt = map_type(inst.explicit_type);
         if (rt != t_f32 && inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Half) {
             const uint32_t h = spv.alloc_id();
             spv.emit_op(115 /* OpFConvert */, {rt, h, lod_f32});
-            mod.values[inst.val_idx].spv_id = h;
-            mod.values[inst.val_idx].spv_type = rt;
+            result_of(inst).spv_id = h;
+            result_of(inst).spv_type = rt;
             return;
         }
-        mod.values[inst.val_idx].spv_id = lod_f32;
-        mod.values[inst.val_idx].spv_type = t_f32;
+        result_of(inst).spv_id = lod_f32;
+        result_of(inst).spv_type = t_f32;
     };
 
     if (fn.stage != ShaderStage::Fragment) {
@@ -1173,8 +1173,8 @@ void AirLowering::set_tex_vector_result(const AirInst& inst, uint32_t c_v4f) {
             type = t_v4f32;
         }
     }
-    mod.values[inst.val_idx].spv_id = id;
-    mod.values[inst.val_idx].spv_type = type;
+    result_of(inst).spv_id = id;
+    result_of(inst).spv_type = type;
 }
 
 bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& cname) {
@@ -1302,8 +1302,8 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
             }
             uint32_t pack = fields[1];
             spv.emit_op(80 /* OpCompositeConstruct */, fields);
-            mod.values[inst.val_idx].spv_id = pack;
-            mod.values[inst.val_idx].spv_type = ret_st;
+            result_of(inst).spv_id = pack;
+            result_of(inst).spv_type = ret_st;
         } else {
             set_tex_vector_result(inst, c_v4f);
         }
@@ -1478,8 +1478,8 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
         fields.push_back(c0);
         for (size_t mi = 1; mi < st.elems.size(); ++mi) fields.push_back(spv.const_null(map_type(st.elems[mi])));
         spv.emit_op(80 /* OpCompositeConstruct */, fields);
-        mod.values[inst.val_idx].spv_id = fields[1];
-        mod.values[inst.val_idx].spv_type = ret_st;
+        result_of(inst).spv_id = fields[1];
+        result_of(inst).spv_type = ret_st;
     } else {
         set_tex_vector_result(inst, col);
     }
@@ -1512,8 +1512,8 @@ bool AirLowering::call_texture_levels_2d(const AirInst& inst, const std::string&
     nonuniform(tex_obj, tid32);
     uint32_t res = spv.alloc_id();
     spv.emit_op(106 /* OpImageQueryLevels */, {t_u32, res, tex_obj});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_u32;
     return true;
 }
 
@@ -1550,8 +1550,8 @@ bool AirLowering::call_texture_size_2d(const AirInst& inst, const std::string& c
     uint32_t comp = cname.find("get_width") != std::string::npos ? 0u : (cname.find("get_height") != std::string::npos ? 1u : 2u);
     uint32_t res = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, res, sz, comp});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_u32;
     return true;
 }
 
@@ -1588,8 +1588,8 @@ bool AirLowering::call_texture_size_3d(const AirInst& inst, const std::string& c
     uint32_t comp = cname.find("get_width") != std::string::npos ? 0u : (cname.find("get_height") != std::string::npos ? 1u : 2u);
     uint32_t res = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, res, sz, comp});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_u32;
     return true;
 }
 
@@ -1611,8 +1611,8 @@ bool AirLowering::call_texture_levels_3d(const AirInst& inst, const std::string&
     nonuniform(tex_obj, tid32);
     uint32_t res = spv.alloc_id();
     spv.emit_op(106 /* OpImageQueryLevels */, {t_u32, res, tex_obj});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_u32;
     return true;
 }
 
@@ -1742,8 +1742,8 @@ bool AirLowering::call_texture_atomic64_2d(const AirInst& inst, const std::strin
     spv.emit_op(op, {t_u64, old, texel, spv.const_u32(1 /* Device */), spv.const_u32(0), v});
     if (inst.val_idx != ~0u) {
         // atomic_fetch_*: the old value, as the call's type (ulong, or a <4 x i64> texel with it first).
-        const uint32_t rt = map_type(mod.values[inst.val_idx].type_id);
-        const uint32_t rk = mod.values[inst.val_idx].type_id;
+        const uint32_t rt = map_type(result_of(inst).type_id);
+        const uint32_t rk = result_of(inst).type_id;
         uint32_t res = old;
         if (rk < mod.types.size() && mod.types[rk].kind == AirType::Vector) {
             const uint32_t z = spv.const_u64(0);
@@ -1755,8 +1755,8 @@ bool AirLowering::call_texture_atomic64_2d(const AirInst& inst, const std::strin
             fail_reason = "64-bit texture atomic with an unexpected result type: " + cname;
             return true;
         }
-        mod.values[inst.val_idx].spv_id = res;
-        mod.values[inst.val_idx].spv_type = rt;
+        result_of(inst).spv_id = res;
+        result_of(inst).spv_type = rt;
     }
     return true;
 }
@@ -1785,13 +1785,13 @@ bool AirLowering::call_texture_buffer_width(const AirInst& inst, const std::stri
     // The table has an entry for every slot the mask lets through: no wild-address guard (as for the reads).
     const uint32_t elems = emit_stage_args_load(t_u32, 4, at);
     uint32_t res = elems;
-    const uint32_t rt = map_type(mod.values[inst.val_idx].type_id);
+    const uint32_t rt = map_type(result_of(inst).type_id);
     if (rt != 0 && rt != t_u32) {
         res = spv.alloc_id();
         spv.emit_op(113 /* OpUConvert */, {rt, res, elems});
     }
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt != 0 ? rt : t_u32;
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt != 0 ? rt : t_u32;
     return true;
 }
 
@@ -2527,11 +2527,20 @@ void AirLowering::emit_tb_write_fn() {
         uint32_t nmask = spv.alloc_id();
         spv.emit_op(200 /* OpNot */, {t_u32, nmask, bmask});
         uint32_t is_sub = op2(166, t_bool, is_byte, is_half);
-        uint32_t and_m = sel(is_sub, nmask, u32c(0));
-        uint32_t or_v = sel(is_sub, op2(196, t_u32, sel(is_half, half_v, byte_v), sh), word_v);
+        const uint32_t part_v = op2(196, t_u32, sel(is_half, half_v, byte_v), sh);
+        // A part of a word goes in without touching its neighbours; a whole one is a plain store, as the words after it.
+        const uint32_t l_part = spv.alloc_id(), l_whole = spv.alloc_id(), l_done = spv.alloc_id();
+        spv.emit_op(247 /* OpSelectionMerge */, {l_done, 0});
+        spv.emit_op(250 /* OpBranchConditional */, {is_sub, l_part, l_whole});
+        spv.add_label_id(l_part);
         uint32_t r1 = spv.alloc_id(), r2 = spv.alloc_id();
-        spv.emit_op(240 /* OpAtomicAnd */, {t_u32, r1, ptr, u32c(1 /* Device */), u32c(0), and_m});
-        spv.emit_op(241 /* OpAtomicOr */, {t_u32, r2, ptr, u32c(1 /* Device */), u32c(0), or_v});
+        spv.emit_op(240 /* OpAtomicAnd */, {t_u32, r1, ptr, u32c(1 /* Device */), u32c(0), nmask});
+        spv.emit_op(241 /* OpAtomicOr */, {t_u32, r2, ptr, u32c(1 /* Device */), u32c(0), part_v});
+        spv.emit_op(249 /* OpBranch */, {l_done});
+        spv.add_label_id(l_whole);
+        spv.emit_op(62 /* OpStore */, {ptr, word_v, 0x2 /* Aligned */, 4});
+        spv.emit_op(249 /* OpBranch */, {l_done});
+        spv.add_label_id(l_done);
     }
     spv.emit_op(249 /* OpBranch */, {l_merge});
     spv.add_label_id(l_merge);

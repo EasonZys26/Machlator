@@ -113,7 +113,7 @@ struct BitReader {
             uint32_t take = std::min(n, 8u - bit_off);
             uint32_t mask = (1u << take) - 1u;
             uint64_t chunk = (static_cast<uint64_t>(data[byte_idx]) >> bit_off) & mask;
-            out |= (chunk << shift);
+            if (shift < 64) out |= (chunk << shift);  // a damaged file may name any width
             bit_pos += take;
             shift += take;
             n -= take;
@@ -122,6 +122,17 @@ struct BitReader {
     }
 
     uint64_t read_vbr(uint32_t width) {
+        // Nearly every number fits its first piece.
+        const size_t at = bit_pos >> 3;
+        if (width - 1 < 32 && at + 8 <= byte_len) {
+            uint64_t v = 0;
+            std::memcpy(&v, data + at, 8);
+            v = (v >> (bit_pos & 7u)) & ((uint64_t{1} << width) - 1);
+            if ((v >> (width - 1)) == 0) {
+                bit_pos += width;
+                return v;
+            }
+        }
         uint64_t result = 0;
         uint32_t shift = 0;
         while (true) {
@@ -189,7 +200,8 @@ void decode_abbrev_record(
         if (op.kind == AbbrevOp::Array && i + 1 < def.size()) {
             uint64_t len = r.read_vbr(6);
             const auto& elem_op = def[i + 1];
-            // A damaged stream can give any length; past its end every element reads as 0.
+            // A damaged stream can give any length; past its end every element reads as 0. Each element takes at least one bit
+            // (read_define_abbrev), so there are no more of them than the file has bits.
             for (uint64_t j = 0; j < len && !r.at_end(); ++j) put(read_abbrev_scalar(r, elem_op));
             break;
         } else if (op.kind == AbbrevOp::Blob) {
@@ -207,7 +219,8 @@ void decode_abbrev_record(
     }
 }
 
-AbbrevDef read_define_abbrev(BitReader& r) {
+// `damaged`: a definition LLVM's own reader refuses as well.
+AbbrevDef read_define_abbrev(BitReader& r, bool& damaged) {
     uint64_t num_ops = r.read_vbr(5);
     AbbrevDef def;
     def.reserve(static_cast<size_t>(std::min<uint64_t>(num_ops, 64)));  // a damaged file may give any number
@@ -217,12 +230,25 @@ AbbrevDef read_define_abbrev(BitReader& r) {
             def.push_back({AbbrevOp::Literal, r.read_vbr(8)});
         } else {
             uint64_t enc = r.read_bits(3);
-            if (enc == 1) def.push_back({AbbrevOp::Fixed, r.read_vbr(5)});
-            else if (enc == 2) def.push_back({AbbrevOp::VBR, r.read_vbr(5)});
+            if (enc == 1 || enc == 2) {
+                const uint64_t width = r.read_vbr(5);
+                if (width > 64) damaged = true;
+                // A field without bits is a 0 that is not in the file.
+                if (width == 0) def.push_back({AbbrevOp::Literal, 0});
+                else def.push_back({enc == 1 ? AbbrevOp::Fixed : AbbrevOp::VBR, width});
+            }
             else if (enc == 3) def.push_back({AbbrevOp::Array, 0});
             else if (enc == 4) def.push_back({AbbrevOp::Char6, 0});
             else if (enc == 5) def.push_back({AbbrevOp::Blob, 0});
+            else damaged = true;
         }
+    }
+    // An array is the last but one, and its elements are fields with bits of their own: a length of 2^60 of elements that take
+    // none would never meet the end of the file.
+    for (size_t i = 0; i < def.size(); ++i) {
+        if (def[i].kind != AbbrevOp::Array) continue;
+        damaged = damaged || i + 2 != def.size() || def[i + 1].kind == AbbrevOp::Literal ||
+                  def[i + 1].kind == AbbrevOp::Array || def[i + 1].kind == AbbrevOp::Blob;
     }
     return def;
 }
@@ -343,12 +369,16 @@ bool walk_llvm_bitcode(
     struct BlockScope {
         uint32_t block_id = 0;
         uint32_t abbrev_len = 2;
+        // The definitions BLOCKINFO gives every block of this kind come first (as many as there were when the block began),
+        // then the block's own.
+        const std::vector<AbbrevDef>* shared = nullptr;
+        size_t shared_count = 0;
         std::vector<AbbrevDef> local_abbrevs;
     };
 
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs;
     std::vector<BlockScope> stack;
-    stack.push_back({0, 2, {}});
+    stack.push_back({0, 2, nullptr, 0, {}});
 
     BitReader r{stream + 4, stream_len - 4, 0};
     uint32_t active_blockinfo_target = 0;
@@ -372,9 +402,14 @@ bool walk_llvm_bitcode(
             uint32_t new_abbrev_len = static_cast<uint32_t>(r.read_vbr(4));
             r.align32();
             const uint32_t num_words = static_cast<uint32_t>(r.read_bits(32));
-            BlockScope sub{sub_id, new_abbrev_len, {}};
+            if (new_abbrev_len == 0 || new_abbrev_len > 32) {
+                out_error = "Damaged bitcode: width of a block's abbreviation ids";
+                return false;
+            }
+            BlockScope sub{sub_id, new_abbrev_len, nullptr, 0, {}};
             if (auto it = blockinfo_abbrevs.find(sub_id); it != blockinfo_abbrevs.end()) {
-                sub.local_abbrevs = it->second;
+                sub.shared = &it->second;
+                sub.shared_count = it->second.size();
             }
             stack.push_back(std::move(sub));
             if (visitor) {
@@ -390,7 +425,12 @@ bool walk_llvm_bitcode(
                 }
             }
         } else if (abbrev_id == 2) {
-            AbbrevDef def = read_define_abbrev(r);
+            bool damaged = false;
+            AbbrevDef def = read_define_abbrev(r, damaged);
+            if (damaged) {
+                out_error = "Damaged bitcode: definition of an abbreviation";
+                return false;
+            }
             if (stack.back().block_id == 0 /* BLOCKINFO */) {
                 blockinfo_abbrevs[active_blockinfo_target].push_back(std::move(def));
             } else {
@@ -408,12 +448,14 @@ bool walk_llvm_bitcode(
                     ops.push_back(r.read_vbr(6));
                 }
             } else {
-                uint32_t idx = abbrev_id - 4;
-                if (idx >= stack.back().local_abbrevs.size()) {
+                const BlockScope& scope = stack.back();
+                const size_t idx = abbrev_id - 4;
+                if (idx >= scope.shared_count + scope.local_abbrevs.size()) {
                     out_error = "Invalid bitcode abbrev id";
                     return false;
                 }
-                decode_abbrev_record(r, stack.back().local_abbrevs[idx], rec_code, ops, blob);
+                decode_abbrev_record(r, idx < scope.shared_count ? (*scope.shared)[idx] : scope.local_abbrevs[idx - scope.shared_count],
+                                     rec_code, ops, blob);
             }
             uint32_t bid = stack.back().block_id;
             if (bid == 0 && rec_code == 1 && !ops.empty()) {
@@ -1275,6 +1317,7 @@ std::atomic<bool> g_ubo_cbuffers_exact{false};
 std::atomic<bool> g_clip_emulated{false};
 std::atomic<bool> g_aligned_word_loads{false};
 std::atomic<bool> g_const_hoist{true};  // set_const_hoist
+std::atomic<bool> g_loop_exit_bounds{false};  // set_loop_exit_bounds
 std::atomic<bool> g_texel_views{true};
 std::atomic<bool> g_texel_views_complete{true};
 std::atomic<bool> g_texel_writes{true};
@@ -1301,7 +1344,8 @@ std::string disk_cache_variant_suffix() {
     // through texel reads (helper_texel_reads, Turnip on Adreno 8xx, 2026-12-21), 32768 = the blocks of 16 bound at the
     // buffer's own address (ubo_cbuffers_exact, Mali, 2026-12-22), 131072 = no 64-bit atomics on buffers
     // (buffer_atomic64, 2026-12-23), 262144 = constant loads stay where they are used (const_hoist, PanVK, 2026-12-23), 524288 = no
-    // barycentric fragment inputs (fragment_barycentric).
+    // barycentric fragment inputs (fragment_barycentric), 1048576 = counted loops end past their count (loop_exit_bounds, Mali,
+    // 2026-12-25).
     // No suffix = none of them (Turnip on Adreno 6xx / 7xx).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
@@ -1322,15 +1366,20 @@ std::string disk_cache_variant_suffix() {
                        (helper_texel_reads() ? 65536 : 0) |
                        (buffer_atomic64() ? 0 : 131072) |
                        (const_hoist() ? 0 : 262144) |
-                       (fragment_barycentric() ? 0 : 524288);
+                       (fragment_barycentric() ? 0 : 524288) |
+                       (loop_exit_bounds() ? 1048576 : 0);
     // "_a<mask>": translator A/B switches (kTranslatorAb*, marker machlator_translator_ab).
     const uint32_t env = translator_env_switches();
     const uint32_t ab = translator_ab() & kTranslatorAbCacheBits;
-    char suffix[40] = "";
+    char suffix[80] = "";
     int n = 0;
     if (quirks != 0) n = std::snprintf(suffix, sizeof(suffix), "_q%d", quirks);
     if (env != 0) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_e%u", env);
     if (ab != 0) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_a%u", ab);
+    // The widths the honest not-a-number is declared for: two drivers may differ in nothing but that.
+    if ((ab & kTranslatorAbHonestNan) != 0) {
+        n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "p%u", float_controls_preserve());
+    }
     // MLR_ADDR_BEGIN
     if (high_buffer_addresses()) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_h%u", kHighAddressForm);
     // MLR_ADDR_END
@@ -1850,6 +1899,10 @@ bool aligned_word_loads() { return g_aligned_word_loads.load(std::memory_order_r
 void set_const_hoist(bool on) { g_const_hoist.store(on, std::memory_order_relaxed); }
 
 bool const_hoist() { return g_const_hoist.load(std::memory_order_relaxed) && !other_shader_form(); }
+
+void set_loop_exit_bounds(bool on) { g_loop_exit_bounds.store(on, std::memory_order_relaxed); }
+
+bool loop_exit_bounds() { return g_loop_exit_bounds.load(std::memory_order_relaxed); }
 
 namespace {
 thread_local bool t_other_form = false;

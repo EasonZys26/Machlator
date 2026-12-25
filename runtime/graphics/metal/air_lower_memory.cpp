@@ -2440,31 +2440,52 @@ void AirLowering::lower_gep(const AirInst& inst) {
             dst_v.is_physical_ptr = true;
             return;
         }
+        const uint32_t const_limit = bv.guarded_dyn != 0 ? kMaxGuardedOffsetDyn : kMaxGuardedOffset;
+        const bool near_root = !has_dynamic && base_has_guard && const_delta >= 0 &&
+                               static_cast<uint64_t>(bv.guarded_off) + static_cast<uint64_t>(const_delta) <= const_limit;
+        // The base may stand for nil: then it is an address in the null buffer, and an offset of any size would leave the zeros
+        // there for the bytes behind them, or for memory that is not there at all. Such a base keeps its place, the offset
+        // counts for a real one only.
+        const bool may_be_nil = !near_root && base_has_guard && bv.guard_mask != 0;
+        uint32_t offset = 0;
+        const auto add = [&](uint32_t term) {
+            uint32_t& sum = may_be_nil ? offset : addr;
+            if (sum == 0) {
+                sum = term;
+                return;
+            }
+            const uint32_t nxt = spv.alloc_id();
+            spv.emit_op(128 /* OpIAdd */, {t_u64, nxt, sum, term});
+            sum = nxt;
+        };
         // Generic path: the index values as written (peeled constant addends are not used here).
         for (const auto& [idx_vid, stride] : dyn_terms) {
             uint32_t iv64 = gep_index_u64(idx_vid);
             uint32_t mul_id = spv.alloc_id();
             spv.emit_op(132 /* OpIMul */, {t_u64, mul_id, iv64, spv.const_u64(stride)});
-            uint32_t nxt = spv.alloc_id();
-            spv.emit_op(128 /* OpIAdd */, {t_u64, nxt, addr, mul_id});
-            addr = nxt;
+            add(mul_id);
         }
         for (const auto& [c32, stride] : clamped_terms) {
             const uint32_t mul_id = spv.alloc_id();
             spv.emit_op(132 /* OpIMul */, {t_u64, mul_id, zext_u64(c32), spv.const_u64(stride)});
-            const uint32_t nxt = spv.alloc_id();
-            spv.emit_op(128 /* OpIAdd */, {t_u64, nxt, addr, mul_id});
-            addr = nxt;
+            add(mul_id);
         }
-        if (const_delta != 0) {
+        if (const_delta != 0 && !may_be_nil) {
             uint32_t nxt = spv.alloc_id();
             spv.emit_op(128 /* OpIAdd */, {t_u64, nxt, addr, spv.const_u64(static_cast<uint64_t>(const_delta))});
             addr = nxt;
+        } else if (const_delta != 0) {
+            add(spv.const_u64(static_cast<uint64_t>(const_delta)));
+        }
+        if (offset != 0) {
+            const uint32_t is_real = spv.alloc_id(), kept = spv.alloc_id(), nxt = spv.alloc_id();
+            spv.emit_op(170 /* OpIEqual */, {t_bool, is_real, bv.guard_mask, spv.const_u32(0xFFFFFFFFu)});
+            spv.emit_op(169 /* OpSelect */, {t_u64, kept, is_real, offset, spv.const_u64(0)});
+            spv.emit_op(128 /* OpIAdd */, {t_u64, nxt, addr, kept});
+            addr = nxt;
         }
         auto& dst_v = mod.values[inst.val_idx];
-        const uint32_t const_limit = bv.guarded_dyn != 0 ? kMaxGuardedOffsetDyn : kMaxGuardedOffset;
-        if (!has_dynamic && base_has_guard && const_delta >= 0 &&
-            static_cast<uint64_t>(bv.guarded_off) + static_cast<uint64_t>(const_delta) <= const_limit) {
+        if (near_root) {
             dst_v.spv_id = addr;
             dst_v.guarded_spv_id = addr;
             dst_v.guarded_off = bv.guarded_off + static_cast<uint32_t>(const_delta);
@@ -2479,7 +2500,14 @@ void AirLowering::lower_gep(const AirInst& inst) {
             dst_v.guarded_dyn_signed = false;
             dst_v.guarded_dyn_vec4_reach = UINT32_MAX;
             dst_v.guarded_dyn_base = 0;
-            uint32_t gaddr = guard_addr(addr, &dst_v.guard_mask);
+            uint32_t mask = 0;
+            const uint32_t gaddr = guard_addr(addr, &mask);
+            if (may_be_nil) {  // a place in the null buffer passes for a real address: what the base was still counts, for writes
+                const uint32_t both = spv.alloc_id();
+                spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, both, mask, bv.guard_mask});
+                mask = both;
+            }
+            dst_v.guard_mask = mask;
             dst_v.spv_id = gaddr;
             dst_v.guarded_spv_id = gaddr;
             dst_v.guarded_off = 0;

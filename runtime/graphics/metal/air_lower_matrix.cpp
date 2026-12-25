@@ -52,6 +52,7 @@ std::string AirLowering::matrix_call(const AirInst& inst) const {
 // map_type of a matrix: the forms decide its type.
 void AirLowering::plan_matrices() {
     mat_used = false;
+    type_ids.clear();
     for (const AirInst& in : mod.insts) {
         if (!matrix_call(in).empty()) {
             mat_used = true;
