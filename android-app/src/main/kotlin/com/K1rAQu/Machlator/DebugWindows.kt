@@ -108,6 +108,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ARGS_RING_LEAN", "1", str(R.string.switch_args_ring_lean)),
             RuntimeSwitch("MACHLATOR_MEMORY_TWICE", "0", str(R.string.switch_memory_twice), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MEM_RESERVE_MIB", "1024", str(R.string.switch_mem_reserve)),
+            RuntimeSwitch("MACHLATOR_SPARSE_PLAIN", "1", str(R.string.switch_sparse_plain)),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", str(R.string.every_30_s_logs_how_much)),
             forCronos("MACHLATOR_KEEP_MEMORY", "1", str(R.string.switch_keep_memory)),
             // The profile asks for as much memory as here (cronos_profile.cpp).

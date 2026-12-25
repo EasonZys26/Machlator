@@ -1177,6 +1177,49 @@ void memory_watch_main() {
 namespace batch_counts {
 void log();  // metal_runtime_rec_render_encoder.inl
 }
+// The parts of the 10 s report that take milliseconds and need nothing of the thread that presents: the device's state
+// (files of sysfs and the thermal service), the heaps' statistics (every heap and chunk, under the heaps' lock) and the
+// objects by class. They ran on the presenting thread, between a frame's present and the game's next one: Assassin's
+// Creed Shadows waited 5 - 7 ms there (median, up to 117 with diagnostics), other games 5 - 13 ms without them; the
+// heaps' part alone is 3 ms in that game and the device's 1 - 2 in every second window (logs of 2026-12-24). Now a
+// thread of their own does them, one window after the other, so their lines come a little behind "Frame pacing" and
+// not in one piece with it. Each of the three keeps its own "last time" numbers and takes its own locks; nothing else
+// calls them.
+namespace report_parts {
+struct Window {
+    double secs = 0.0;
+    uint64_t frames = 0;
+};
+std::mutex g_mtx;
+std::condition_variable g_cv;
+bool g_asked = false;  // g_mtx
+Window g_window;       // g_mtx
+void thread_main() {
+    ::pthread_setname_np(::pthread_self(), "mlr-report");
+    for (;;) {
+        Window w;
+        {
+            std::unique_lock lock(g_mtx);
+            g_cv.wait(lock, [] { return g_asked; });
+            g_asked = false;
+            w = g_window;
+        }
+        log_device_thermal_state();
+        heapmem::log_stats(w.secs);
+        objc::log_object_stats(w.secs, w.frames);
+    }
+}
+void ask(double secs, uint64_t frames) {
+    static std::once_flag s_started;
+    std::call_once(s_started, [] { std::thread(thread_main).detach(); });
+    {
+        std::lock_guard lock(g_mtx);
+        g_window = {secs, frames};
+        g_asked = true;
+    }
+    g_cv.notify_one();
+}
+}  // namespace report_parts
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
 // present_after_commit).
 void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
@@ -1229,7 +1272,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.h - prev.h), static_cast<unsigned long long>(cur.sh - prev.sh),
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),
              static_cast<unsigned long long>(cur.sig - prev.sig));
-    log_device_thermal_state();
+    report_parts::ask(secs, df);  // the device's state, the heaps, the objects by class: on a thread of their own
     log_swap_depth_state(secs);
     bool census = false;
     {
@@ -1243,7 +1286,6 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         if (census) s_census_bytes = images;
     }
     stage0::log_window(secs, df, census);
-    heapmem::log_stats(secs);
     texmem::log_stats(secs);
     alloc_log::log_window(secs, df);
     log_vk_call_window(secs, df);
@@ -1426,9 +1468,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(dev_max_working_set(nullptr, nullptr) / mib),
                  static_cast<unsigned long long>(heap_use::g_outside.load(std::memory_order_relaxed) / mib), pb, pt, ph);
     }
-    // Host objects by class and autorelease pool activity (audit 3, A1): a class whose live count grows by its
-    // creation rate is leaking.
-    objc::log_object_stats(secs, df);
+    // Host objects by class and autorelease pool activity (audit 3, A1: a class whose live count grows by its creation
+    // rate is leaking): objc::log_object_stats, in report_parts.
     {
         // Process memory from /proc/self/status (kB) next to what the runtime dropped or avoided: shader sources
         // released after module creation (A2) and the TLV thunk's slow-path entries (A3; the fast path is uncounted).

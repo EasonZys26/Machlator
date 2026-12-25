@@ -31,6 +31,7 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "../../core/thread_annotations.hpp"
+#include "image_requirements.hpp"
 #include "gpu_addresses.hpp"
 #include "gpu_allocator.hpp"
 #include "gpu_turbo.hpp"
@@ -2861,6 +2862,23 @@ bool VkContext::create_buffer(
         bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                     VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
     }
+    // A speed test, off by default (MACHLATOR_SPARSE_PLAIN=1): such a buffer without the residency flag. For a buffer made
+    // with it Turnip maps its zero page over the whole range at once (tu_buffer.cc, TU_SPARSE_VMA_MAP_ZERO), and that is
+    // what vkCreateBuffer of a heap's buffer takes 85 - 151 us for on an Adreno 840 where an image, made without the flag,
+    // takes 2 - 7 (Assassin's Creed Shadows, 2026-12-24: 0.2 - 0.25 ms a frame while it streams). The price is what the
+    // flag is there for: where such a buffer has no memory yet, the GPU's read is a GPU fault and no longer zeros.
+    if (sparse) {
+        static const bool s_plain = [] {
+            const char* v = std::getenv("MACHLATOR_SPARSE_PLAIN");
+            const bool on = v && std::strcmp(v, "1") == 0;
+            if (on) {
+                MLR_LOGW(kTag, "Sparse heap buffers are made without the residency flag: the GPU faults where one has no memory "
+                         "yet (MACHLATOR_SPARSE_PLAIN=1)");
+            }
+            return on;
+        }();
+        if (s_plain) bci.flags &= ~static_cast<VkBufferCreateFlags>(VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
+    }
 
     if (vkCreateBuffer(device_, &bci, nullptr, &out_buf.buffer) != VK_SUCCESS) {
         if (!sparse) return false;
@@ -4164,6 +4182,8 @@ bool VkContext::uncompressed_image_requirements(VkImageType type, VkFormat forma
                                                 VkImageUsageFlags usage, VkImageCreateFlags flags,
                                                 VkMemoryRequirements& out) {
     if (device_ == VK_NULL_HANDLE || format == VK_FORMAT_UNDEFINED) return false;
+    // Asked of the driver once a shape (image_requirements.hpp): a texture a program places in a heap came here twice.
+    static ImageRequirements s_known;
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.flags = flags;
     ici.imageType = type;
@@ -4180,10 +4200,23 @@ bool VkContext::uncompressed_image_requirements(VkImageType type, VkFormat forma
         icc.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
         ici.pNext = &icc;
     }
+    const ImageShape shape{reinterpret_cast<uint64_t>(device_), static_cast<uint32_t>(ici.imageType),
+                           static_cast<uint32_t>(ici.format), ici.extent.width, ici.extent.height, ici.extent.depth,
+                           ici.mipLevels, ici.arrayLayers, static_cast<uint32_t>(ici.samples), static_cast<uint32_t>(ici.usage),
+                           static_cast<uint32_t>(ici.flags), has_img_compression_query_ ? 1u : 0u};
+    ImageNeeds needs;
+    if (s_known.find(shape, needs)) {
+        out = {};
+        out.size = needs.size;
+        out.alignment = needs.alignment;
+        out.memoryTypeBits = needs.memory_types;
+        return true;
+    }
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(device_, &ici, nullptr, &img) != VK_SUCCESS) return false;
     vkGetImageMemoryRequirements(device_, img, &out);
     vkDestroyImage(device_, img, nullptr);
+    s_known.keep(shape, {out.size, out.alignment, out.memoryTypeBits});
     return true;
 }
 

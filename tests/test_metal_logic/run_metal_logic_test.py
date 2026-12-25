@@ -79,6 +79,7 @@ TESTS = {
     "device_readings": ["tests/test_metal_logic/device_readings_test.cpp"],
     "buffer_cover": ["tests/test_metal_logic/buffer_cover_test.cpp"],
     "xfer_ranges": ["tests/test_metal_logic/xfer_ranges_test.cpp"],
+    "image_requirements": ["tests/test_metal_logic/image_requirements_test.cpp"],  # the Vulkan context's
 }
 # A folder for each checkout: tests of several worktrees may run at the same time.
 OUT = "/tmp/mlr_metal_logic_test_" + hashlib.sha1(str(ROOT).lower().encode()).hexdigest()[:8]
