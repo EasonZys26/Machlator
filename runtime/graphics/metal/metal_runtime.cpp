@@ -262,7 +262,7 @@ vk::VkContext* g_vk = nullptr;
 // Scheduled shader-input watch a game profile sets up (DIAGWATCH lines): metal_runtime_diag_watch.inl
 #include "metal_runtime_diag_watch.inl"
 
-// Interface audit (UIAUDIT lines; on by itself on Adreno 840, marker machlator_ui_audit): metal_runtime_diag_ui_audit.inl
+// Interface audit (UIAUDIT lines; only with the marker machlator_ui_audit): metal_runtime_diag_ui_audit.inl
 #include "metal_runtime_diag_ui_audit.inl"
 
 // Vertex work of a pass beside the fragment work of the one before (Mali): metal_runtime_rec_pass_overlap.inl
