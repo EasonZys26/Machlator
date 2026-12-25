@@ -585,6 +585,7 @@ MediaInfo probe(const MediaLocation& where, const std::shared_ptr<std::atomic<bo
     info.video_fourcc = fourcc_for_mime(info.video_mime);
 
     // A decoder for it.
+    MLR_LOG_STEP(kTag, "movie: is there a decoder for %s?", info.video_mime.c_str());
     AMediaCodec* dec = AMediaCodec_createDecoderByType(info.video_mime.c_str());
     if (!dec) {
         info.error = "no decoder for " + info.video_mime;
@@ -867,6 +868,7 @@ void Playback::video_thread() {
         MLR_LOGE(kTag, "movie '%s': video track not opened (%s): no pictures", path_.c_str(), err.c_str());
         return idle();
     }
+    MLR_LOG_STEP(kTag, "movie: a decoder for %s is made and set up", info_.video_mime.c_str());
     AMediaCodec* codec = AMediaCodec_createDecoderByType(info_.video_mime.c_str());
     // To an AImageReader first (YUV_420_888 hands out any decoder's layout through its plane strides); decoders that
     // cannot draw into one decode to byte buffers.
@@ -888,6 +890,7 @@ void Playback::video_thread() {
             codec = nullptr;
         }
     }
+    MLR_LOG_STEP(kTag, "movie: the video decoder starts");
     if (!codec || AMediaCodec_start(codec) != AMEDIA_OK) {
         MLR_LOGE(kTag, "movie '%s': the %s decoder did not start: no pictures", path_.c_str(), info_.video_mime.c_str());
         if (codec) AMediaCodec_delete(codec);
@@ -1083,7 +1086,8 @@ void Playback::audio_thread() {
         AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
         AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MOVIE);
-        const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &stream);
+        MLR_LOG_STEP(kTag, "movie: its sound stream is opened");
+    const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &stream);
         AAudioStreamBuilder_delete(b);
         if (r != AAUDIO_OK) {
             MLR_LOGW(kTag, "movie: sound stream not opened (%s)", AAudio_convertResultToText(r));

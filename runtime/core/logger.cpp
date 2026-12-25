@@ -141,6 +141,19 @@ constexpr size_t kQueueSyncBytes = 4 * 1024 * 1024;    // producers drain themse
 // seconds after that; not without new lines.
 std::atomic<bool> g_unsynced{false};
 constexpr std::chrono::seconds kSyncEvery{1}, kSyncEveryLater{10}, kSyncOftenFor{180};
+std::atomic<bool> g_closely{false};  // keep_log_closely()
+
+// No lock of the logger is held meanwhile: the storage may take long, and the crash handler does not wait for one.
+void sync_file() {
+    int fd = -1;
+    {
+        std::lock_guard wlock(g_write_mtx);  // the file is not closed meanwhile
+        if (const int log = g_log_fd.load(std::memory_order_acquire); log >= 0) fd = ::fcntl(log, F_DUPFD_CLOEXEC, 0);
+    }
+    if (fd < 0) return;
+    ::fdatasync(fd);
+    ::close(fd);
+}
 
 void write_batch(const std::string& file, const std::string& logcat, int fd) {
     if (fd >= 0 && !file.empty()) {
@@ -186,31 +199,23 @@ void writer_main() {
     const auto queued = []() -> size_t { return g_q_file.size() + g_q_logcat.size(); };
     const Clock::time_point start = Clock::now();
     Clock::time_point next_sync = start;
-    // No lock of the logger is held meanwhile: the storage may take long, and the crash handler does not wait for one.
+    const auto closely = [&] { return g_closely.load(std::memory_order_relaxed) && Clock::now() - start < kSyncOftenFor; };
     const auto sync_if_due = [&] {
         const Clock::time_point now = Clock::now();
-        if (now < next_sync || !g_unsynced.exchange(false, std::memory_order_relaxed)) return;
-        int fd = -1;
-        {
-            std::lock_guard wlock(g_write_mtx);  // the file is not closed meanwhile
-            if (const int log = g_log_fd.load(std::memory_order_acquire); log >= 0) fd = ::fcntl(log, F_DUPFD_CLOEXEC, 0);
-        }
-        if (fd >= 0) {
-            ::fdatasync(fd);
-            ::close(fd);
-        }
+        if ((now < next_sync && !closely()) || !g_unsynced.exchange(false, std::memory_order_relaxed)) return;
+        sync_file();
         next_sync = Clock::now() + (now - start < kSyncOftenFor ? kSyncEvery : kSyncEveryLater);
     };
     for (;;) {
         {
             std::unique_lock lock(g_q_mtx);
-            cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return queued() >= kQueueWakeBytes; });
+            cv.wait_for(lock, std::chrono::milliseconds(closely() ? 10 : 100), [&] { return queued() >= kQueueWakeBytes; });
             if (queued() == 0) {
                 g_writer_idle = true;
                 const auto woken = [] { return !g_writer_idle; };
                 if (!g_unsynced.load(std::memory_order_relaxed)) {
                     cv.wait(lock, woken);
-                } else if (!cv.wait_until(lock, next_sync, woken)) {
+                } else if (closely() || !cv.wait_until(lock, next_sync, woken)) {
                     g_writer_idle = false;
                     lock.unlock();
                     sync_if_due();
@@ -233,6 +238,16 @@ void start_writer() {
 }  // namespace
 
 void flush_log() { drain_queue(); }
+
+void keep_log_closely() { g_closely.store(true, std::memory_order_relaxed); }
+
+bool log_kept_closely() { return g_closely.load(std::memory_order_relaxed); }
+
+void store_log() {
+    drain_queue();
+    g_unsynced.store(false, std::memory_order_relaxed);
+    sync_file();
+}
 
 void flush_log_from_crash() {
     // The crashed thread may hold a logger lock (fault inside the logger): never block on one. A batch the writer

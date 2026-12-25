@@ -627,6 +627,8 @@ object MachlatorJni {
     // 1 = the game's own value multiplied by `value`. Set / Get return false while the variable is not available.
     /** One line into the runtime's log file (results of on-screen measurements). */
     external fun nativeLogLine(text: String)
+    /** The phone restarted during the last game ([PhoneRestart]): this game's log goes to the storage line by line. */
+    external fun nativePhoneRestarted(text: String)
     external fun nativeGameVarsReady(): Boolean
     external fun nativeGameVarSet(group: String, name: String, type: Int, mode: Int, value: Float): Boolean
     external fun nativeGameVarReset(group: String, name: String): Boolean

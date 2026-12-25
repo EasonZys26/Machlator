@@ -464,9 +464,10 @@ void cb_record_present_locked(MlrMTLCommandBuffer* cb, fg_present::Frame& fg_fra
     } else if (cb->pending_present) {
         present_sync = "same-cmdbuf render pass";
     }
-    if (cb->pending_present || cb->swap_passes > 0) {
+    const bool closely = log_kept_closely();  // the phone restarted during the last game: which submission was the last?
+    if (cb->pending_present || cb->swap_passes > 0 || closely) {
         static std::atomic<uint32_t> s_commit_logs{0};
-        if (s_commit_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
+        if (s_commit_logs.fetch_add(1, std::memory_order_relaxed) < (closely ? 4000 : 12)) {
             MLR_LOGI(kTag, "Commit cmdbuf=%p swap_passes=%u present=%d image=%d acquire_wait=%d sync=%s",
                      static_cast<void*>(cb), cb->swap_passes, cb->pending_present ? 1 : 0,
                      cb->pending_present ? static_cast<int>(cb->pending_present->image_index) : -1,

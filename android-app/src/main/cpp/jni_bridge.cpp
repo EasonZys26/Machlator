@@ -3,6 +3,7 @@
 #include <jni.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -1360,6 +1361,20 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeGetStartupProgress(JNIEnv* env, jcl
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeLogLine(JNIEnv* env, jclass /*clazz*/, jstring text) {
     MLR_LOGI("MLR_UI", "%s", jstring_to_std(env, text).c_str());
+}
+
+// The phone restarted during the last game (PhoneRestart): this one's log goes to the storage at once, and begins with the
+// reason the phone's firmware and Android give, where an app may read it.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativePhoneRestarted(JNIEnv* env, jclass /*clazz*/, jstring text) {
+    machlator::keep_log_closely();
+    std::string reasons;
+    for (const char* name : {"ro.boot.bootreason", "sys.boot.reason", "sys.boot.reason.last"}) {
+        char value[PROP_VALUE_MAX] = {};
+        if (__system_property_get(name, value) > 0) reasons += std::string(reasons.empty() ? "" : ", ") + name + " = " + value;
+    }
+    MLR_LOGW("MLR_UI", "%s | the phone's reason: %s | this log is kept line by line", jstring_to_std(env, text).c_str(),
+             reasons.empty() ? "not readable" : reasons.c_str());
 }
 
 // The game's config variables, through the active game profile (runtime/game/game_profile.hpp; without a profile

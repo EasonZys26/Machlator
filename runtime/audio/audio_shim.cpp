@@ -370,6 +370,7 @@ aaudio_result_t au_open_stream_locked(AUGraphInstance* g) {
     AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setDataCallback(builder, aaudio_callback, g);
     AAudioStreamBuilder_setErrorCallback(builder, au_aaudio_error_callback, g);
+    MLR_LOG_STEP(kTag, "AAudio: the game's sound stream is opened and started");
     rc = AAudioStreamBuilder_openStream(builder, &g->stream);
     AAudioStreamBuilder_delete(builder);
     if (rc != AAUDIO_OK || !g->stream) {

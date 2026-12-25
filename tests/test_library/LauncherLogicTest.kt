@@ -21,6 +21,7 @@ import com.K1rAQu.Machlator.NpuFiles
 import com.K1rAQu.Machlator.NpuPacks
 import com.K1rAQu.Machlator.PadGeometry
 import com.K1rAQu.Machlator.ProcessEnd
+import com.K1rAQu.Machlator.RunRecord
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
 import com.K1rAQu.Machlator.RuntimeVars
@@ -806,8 +807,22 @@ private fun processEndTests() {
     eq("process end: nothing to read", ProcessEnd.leaving("", ""), false)
 }
 
+/** Did the phone restart while a game ran (PhoneRestart)? */
+private fun runRecordTests() {
+    val started = RunRecord.text(41, 5000L)
+    eq("phone restart: cut by it", RunRecord.cutByRestart(started, 42, 0L), 5000L)
+    eq("phone restart: an older game's end does not count", RunRecord.cutByRestart(started, 43, 4999L), 5000L)
+    eq("phone restart: the game had ended before", RunRecord.cutByRestart(started, 42, 5001L), null)
+    eq("phone restart: the phone runs on", RunRecord.cutByRestart(started, 41, 0L), null)
+    eq("phone restart: reset to the factory state", RunRecord.cutByRestart(started, 2, 0L), null)
+    eq("phone restart: no game yet", RunRecord.cutByRestart(null, 42, 0L), null)
+    eq("phone restart: not a record", RunRecord.cutByRestart("41", 42, 0L), null)
+    eq("phone restart: the phone does not count its starts", RunRecord.cutByRestart(RunRecord.text(0, 5000L), 0, 0L), null)
+}
+
 fun main() {
     processEndTests()
+    runRecordTests()
     gameOptionsTests()
     driverCachesTests()
     npuFilesTests()

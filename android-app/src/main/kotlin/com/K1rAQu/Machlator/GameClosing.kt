@@ -32,10 +32,10 @@ object GameClosing {
     }
 
     /** A game said less than [WINDOW_MS] ago that it is closing. */
-    fun recent(ctx: Context): Boolean {
-        val at = runCatching { file(ctx).readText().trim().toLong() }.getOrNull() ?: return false
-        return System.currentTimeMillis() - at in 0..WINDOW_MS
-    }
+    fun recent(ctx: Context): Boolean = System.currentTimeMillis() - lastAt(ctx) in 0..WINDOW_MS
+
+    /** When a game last said that it is closing, 0 for never. */
+    fun lastAt(ctx: Context): Long = runCatching { file(ctx).readText().trim().toLong() }.getOrNull() ?: 0L
 
     /** The game's process, 0 when there is none. */
     private fun pid(ctx: Context): Int = runCatching {
