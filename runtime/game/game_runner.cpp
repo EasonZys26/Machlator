@@ -359,6 +359,16 @@ bool crash_probe_text(uintptr_t p, char* out, size_t out_size) {
     return false;
 }
 
+// Where the private value begins in a text that holds one of the store's arguments about the player: the one-time sign-in
+// code, the name and the number of the account (players attach their logs to public issues). Null: none in it.
+// Async-signal-safe.
+const char* private_value(const char* text) {
+    for (const char* key : {"PASSWORD=", "epicusername=", "epicuserid="}) {
+        if (const char* at = std::strstr(text, key)) return at + std::strlen(key);
+    }
+    return nullptr;
+}
+
 // Memory behind the general registers that hold readable pointers: 8 words each, and for every word that points into
 // a Mach-O image (a vtable: the object's class) or at a text (an object's name) what it points at. A null field
 // dereferenced by the game (Frostpunk 2, 0.1.78: SIGSEGV at 0x58 reading [x2 + 0x58] with x2 = [x1 + 0x30] in the
@@ -386,7 +396,7 @@ void dump_register_memory(const ucontext_t* uc) {
         char line[320];
         {
             char own[64];
-            if (crash_probe_text(v, own, sizeof(own)) && std::strstr(own, "PASSWORD=")) {
+            if (crash_probe_text(v, own, sizeof(own)) && private_value(own)) {
                 std::snprintf(line, sizeof(line), "  [x%d] 0x%llx: (a text with a secret, not shown)\n", r,
                               static_cast<unsigned long long>(v));
                 emit_crash_line(line);
@@ -416,8 +426,8 @@ void dump_register_memory(const ucontext_t* uc) {
             if (crash_probe_text(w, text, sizeof(text))) {
                 // Secrets among the game's arguments (the store's one-time sign-in code, -AUTH_PASSWORD=...: the
                 // 0.1.87 crash report showed it through argv) stay out of the log.
-                if (const char* eq = std::strstr(text, "PASSWORD=")) {
-                    const size_t at = static_cast<size_t>(eq - text) + 9;
+                if (const char* value = private_value(text)) {
+                    const size_t at = static_cast<size_t>(value - text);
                     std::snprintf(text + at, sizeof(text) - at, "<hidden>");
                 }
                 std::snprintf(line, sizeof(line), "      +0x%02x -> \"%s\"\n", i * 8, text);
@@ -500,7 +510,7 @@ void dump_register_texts(const ucontext_t* uc) {
         }
         if (chars < 8) continue;  // a few bytes that happen to be printable
         line[n] = '\0';
-        if (std::strstr(line, "PASSWORD=")) continue;  // the store's sign-in secret stays out of the log
+        if (private_value(line)) continue;  // the store's sign-in secret and the player's name stay out of the log
         if (!header) {
             emit_crash_line("  Texts at the registers (a game's assert message is usually among them):\n");
             header = true;
@@ -2874,9 +2884,12 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
         std::vector<std::string> store_args = take_store_args();
         const bool exchange = std::find(store_args.begin(), store_args.end(), "-AUTH_TYPE=exchangecode") != store_args.end();
         for (std::string& a : store_args) {
-            // The one-time sign-in code is a secret for a few minutes: not in the log.
+            // The one-time sign-in code is a secret for a few minutes, the account's name and number for good: not in the
+            // log.
             const bool secret = a.rfind("-AUTH_PASSWORD=", 0) == 0;
-            MLR_LOGI(kTag, "Game argument from the store: %s", secret ? "-AUTH_PASSWORD=<hidden>" : a.c_str());
+            const char* const value = private_value(a.c_str());
+            MLR_LOGI(kTag, "Game argument from the store: %s",
+                     value ? (a.substr(0, static_cast<size_t>(value - a.c_str())) + "<hidden>").c_str() : a.c_str());
             // Also for EOS games that do not read the argument themselves (darwin_sysctl_env.cpp, eos_login).
             if (secret && exchange) darwin_set_epic_exchange_code(a.c_str() + std::strlen("-AUTH_PASSWORD="));
             args.push_back(std::move(a));

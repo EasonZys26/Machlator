@@ -904,6 +904,10 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
 #define AM(cls, sel, ...) add_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 #define ACM(cls, sel, ...) add_class_method(cls, sel, reinterpret_cast<IMP>(__VA_ARGS__))
 
+    resolver.register_host_symbol("_NSStringFromClass", reinterpret_cast<void*>(+[](ObjcClass* c) -> void* {
+        return c ? new_text(c->name ? c->name : "") : nullptr;
+    }));
+
     // --- NSObject ------------------------------------------------------------------------------------------------
     AM(nsobj, "performSelector:withObject:withObject:", +[](ObjcObject* self, SEL, SEL sel, void* a, void* b) -> void* {
         return self && sel ? reinterpret_cast<void* (*)(void*, SEL, void*, void*)>(objc::mlr_objc_msgSend)(self, sel, a, b) : nullptr;
@@ -2173,6 +2177,55 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         AM(g_cls_nsurl, "initWithString:", +[](void* self, SEL, void* s) -> void* {
             release_any(self);
             return retain_any(fw_msg(g_cls_nsurl, "URLWithString:", s));
+        });
+        // An address read against another one (RFC 3986, 5.2, without the "." and ".." of a path, which opening it resolves).
+        // Sniper Elite 4 makes the names of its files so (issue 137). A file URL is a path here, and one that names a folder
+        // has no "/" at its end, so what stands there on the drive decides.
+        static std::string (*const against)(std::string, const void*, bool) = +[](std::string t, const void* base, bool coded) -> std::string {
+            const std::string b = base ? cf_string_utf8(base) : std::string();
+            if (b.empty() || (coded && (t.find("://") != std::string::npos || t.rfind("file:", 0) == 0))) return t;
+            const size_t scheme = b.find("://");
+            if (scheme == std::string::npos) {
+                if (coded) {
+                    if (void* plain = fw_msg(make_nsstring(t), "stringByRemovingPercentEncoding")) t = cf_string_utf8(plain);
+                }
+                if (t.empty() || t[0] == '/') return t.empty() ? b : t;
+                struct stat st {};
+                if (b.back() == '/') return b + t;
+                if (::stat(b.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return b + "/" + t;
+                const size_t cut = b.rfind('/');
+                return cut == std::string::npos ? t : b.substr(0, cut + 1) + t;
+            }
+            if (t.empty()) return b.substr(0, b.find('#'));
+            if (t.rfind("//", 0) == 0) return b.substr(0, scheme + 1) + t;
+            const size_t path = std::min(b.find_first_of("/?#", scheme + 3), b.size());
+            if (t[0] == '/') return b.substr(0, path) + t;
+            const size_t end = std::min(b.find_first_of(t[0] == '#' ? "#" : "?#", path), b.size());
+            if (t[0] == '?' || t[0] == '#') return b.substr(0, end) + t;
+            const size_t cut = end > path ? b.rfind('/', end - 1) : std::string::npos;
+            return (cut == std::string::npos || cut < path ? b.substr(0, path) + "/" : b.substr(0, cut + 1)) + t;
+        };
+        ACM(g_cls_nsurl, "URLWithString:relativeToURL:", +[](ObjcClass*, SEL, void* s, void* base) -> void* {
+            return s ? objc::autorelease_object(static_cast<ObjcObject*>(fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(against(cf_string_utf8(s), base, true)))))
+                     : nullptr;
+        });
+        AM(g_cls_nsurl, "initWithString:relativeToURL:", +[](void* self, SEL, void* s, void* base) -> void* {
+            release_any(self);
+            return s ? fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(against(cf_string_utf8(s), base, true))) : nullptr;
+        });
+        ACM(g_cls_nsurl, "fileURLWithPath:relativeToURL:", +[](ObjcClass*, SEL, void* p, void* base) -> void* {
+            return p ? objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(
+                           g_cls_nsurl, nullptr, make_nsstring(against(cf_string_utf8(p), base, false))))) : nullptr;
+        });
+        ACM(g_cls_nsurl, "fileURLWithPath:isDirectory:relativeToURL:", +[](ObjcClass*, SEL, void* p, bool, void* base) -> void* {
+            return fw_msg(g_cls_nsurl, "fileURLWithPath:relativeToURL:", p, base);
+        });
+        AM(g_cls_nsurl, "initFileURLWithPath:relativeToURL:", +[](void* self, SEL, void* p, void* base) -> void* {
+            release_any(self);
+            return p ? nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(against(cf_string_utf8(p), base, false))) : nullptr;
+        });
+        AM(g_cls_nsurl, "initFileURLWithPath:isDirectory:relativeToURL:", +[](void* self, SEL, void* p, bool, void* base) -> void* {
+            return fw_msg(self, "initFileURLWithPath:relativeToURL:", p, base);
         });
         // The parts of a web address (an NSURL of +URLWithString:; file URLs are paths).
         static std::string (*const url_part)(const void*, int) = +[](const void* self, int part) -> std::string {

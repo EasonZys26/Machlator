@@ -2253,18 +2253,24 @@ bool nsapp_setActivationPolicy(objc::ObjcObject*, objc::SEL, int64_t) { return t
 void nsapp_activateIgnoringOtherApps(objc::ObjcObject*, objc::SEL, bool) {}
 void nsapp_finishLaunching(objc::ObjcObject*, objc::SEL) {
     if (g_app_delegate) {
+        // Both get the notification of that name, whose object is the application (Sniper Elite 4 asks it for that).
+        const auto tell = [](objc::SEL sel, const char* name) {
+            NSNotificationObj* n = make_notification(framework_string_constant(name), g_shared_app, nullptr);
+            objc::mlr_objc_msgSend(g_app_delegate, sel, n);
+            objc::release_object(n);
+        };
         // NSApplicationDelegate methods are optional: AppKit only sends the ones the delegate implements
         // (GameApplicationDelegate has no applicationWillFinishLaunching:, which logged as unimplemented).
         objc::SEL will_sel = objc::register_selector("applicationWillFinishLaunching:");
         const bool has_will = reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
             g_app_delegate, objc::register_selector("respondsToSelector:"), will_sel);
-        if (has_will) objc::mlr_objc_msgSend(g_app_delegate, will_sel, g_shared_app);
+        if (has_will) tell(will_sel, "NSApplicationWillFinishLaunchingNotification");
         objc::SEL did_sel = objc::register_selector("applicationDidFinishLaunching:");
         const bool has_did = reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
             g_app_delegate, objc::register_selector("respondsToSelector:"), did_sel);
         if (!has_did) return;
         MLR_LOGI(kTag, "Invoking [delegate applicationDidFinishLaunching:]");
-        objc::mlr_objc_msgSend(g_app_delegate, did_sel, g_shared_app);
+        tell(did_sel, "NSApplicationDidFinishLaunchingNotification");
         MLR_LOGI(kTag, "Returned from [delegate applicationDidFinishLaunching:]");
     }
 }

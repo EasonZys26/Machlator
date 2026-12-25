@@ -2370,6 +2370,7 @@ void register_darwin_symbols(
     reg("_wcschr", +[](const wchar_t* s, wchar_t c) -> const wchar_t* { return std::wcschr(s, c); });
     reg("_wcsrchr", +[](const wchar_t* s, wchar_t c) -> const wchar_t* { return std::wcsrchr(s, c); });
     reg("_wcsstr", +[](const wchar_t* s, const wchar_t* f) -> const wchar_t* { return std::wcsstr(s, f); });
+    reg("_wcstok", +[](wchar_t* s, const wchar_t* sep, wchar_t** last) -> wchar_t* { return std::wcstok(s, sep, last); });
     reg("_wcspbrk", +[](const wchar_t* s, const wchar_t* a) -> const wchar_t* { return std::wcspbrk(s, a); });
     reg("_wcslcpy", +[](wchar_t* d, const wchar_t* s, size_t n) -> size_t { return wcslcpy(d, s, n); });
     reg("_wcsnlen", +[](const wchar_t* s, size_t n) -> size_t {

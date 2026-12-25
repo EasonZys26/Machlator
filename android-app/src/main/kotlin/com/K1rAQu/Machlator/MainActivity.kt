@@ -775,9 +775,12 @@ class MainActivity : Activity(), TurnedScreen {
             )
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
+                // Picked, then confirmed: two bare lines above a lone "Cancel" did not look like something to tap (issue 42).
+                var picked = 0
                 AlertDialog.Builder(this)
                     .setTitle(str(R.string.clear_the_shader_cache_the_game))
-                    .setItems(items) { _, which -> clearShaderCache(keepPsoLibrary = which == 0) }
+                    .setSingleChoiceItems(items, picked) { _, which -> picked = which }
+                    .setPositiveButton(str(R.string.clear)) { _, _ -> clearShaderCache(keepPsoLibrary = picked == 0) }
                     .setNegativeButton(str(R.string.cancel), null)
                     .show()
             }

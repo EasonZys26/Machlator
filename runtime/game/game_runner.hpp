@@ -222,7 +222,7 @@ void set_hdr_output_setting(bool on);
 
 // Arguments the launcher adds after machlator_game_args.txt for the next run_game: what the game's store gives a game
 // it starts (Epic: -AUTH_PASSWORD=<one-time code> -AUTH_TYPE=exchangecode -epicapp=...). Taken once; logged with the
-// values of -AUTH_PASSWORD hidden.
+// values of -AUTH_PASSWORD, -epicusername and -epicuserid hidden.
 void set_store_args(std::vector<std::string> args);
 
 // The player's own arguments (the launcher's "Launch options"): right after the executable, before the launch script's
