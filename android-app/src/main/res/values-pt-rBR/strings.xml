@@ -15,7 +15,6 @@
     <string name="close_the_game">Fechar o jogo</string>
     <string name="a_game_is_running_close_it">Um jogo está sendo executado. Feche primeiro.</string>
     <string name="a_game_protected_by_steam_s">Um jogo protegido pelo wrapper DRM da Steam será baixado, mas não iniciará; o wrapper não é removido.</string>
-    <string name="a_game_that_shows_its_frame">Um jogo que mostra seu quadro logo após entregá-lo ao chip gráfico volta a esperar o trabalho anterior do chip, como antes da 0.5.17. Apenas para comparar (jogos Unity, Lies of P).</string>
     <string name="a_game_thread_that_waits_for">Uma thread do jogo que espera o próximo quadro lendo o relógio sem parar mantém um núcleo ocupado, como antes; sem isto, ela dorme em intervalos curtos. Para comparar carga e fluidez.</string>
     <string name="a_large_game_takes_a_minute">Um jogo grande leva um ou dois minutos para começar.</string>
     <string name="a_reset_brings_them_back_if">Uma redefinição os traz de volta; se um shader realmente travar a GPU, ele será desativado de novo após duas falhas.\n%1$s</string>
@@ -26,9 +25,6 @@
     <string name="a_tap_puts_the_game_s">Um toque coloca o próximo layout do jogo na tela (a pé/dirigindo, gamepad/teclas).</string>
     <string name="a_tap_switches_what_a_finger">Um toque muda o que um dedo faz em um layout de teclado e mouse enquanto o jogo mostra seu cursor: o cursor está sob o dedo (toque) ou o dedo direciona um ponteiro, como no trackpad de um laptop (mouse).</string>
     <string name="a_test_for_games_that_end">Um teste para jogos que terminam porque o chip gráfico trava: o log então nomeia o objeto em que ele parou. Deixe \"Marcas de GPU\" desligado. Menos quadros por segundo.</string>
-    <string name="a_test_for_games_that_end_2">Um teste para jogos que terminam com um dispositivo gráfico perdido no Turnip: pipelines que o jogo não precisa mais nunca são destruídos, então o driver não coloca um novo código de shader em seu lugar. Consome mais memória quanto mais tempo o jogo dura.</string>
-    <string name="a_test_for_games_that_lose">Um teste para jogos que perdem o chip gráfico no Turnip: pixel shaders obtêm registros separados para o que entra e o que sai. Nossa cópia do driver é alterada apenas para esta execução. Nenhum efeito no driver da Qualcomm.</string>
-    <string name="a_test_for_games_that_lose_2">Um teste para jogos que perdem o chip gráfico no Turnip (Adreno 7xx/8xx): o compilador de shader mantém valores iguais para todo um grupo de pixels em registros comuns, e não nos compartilhados do grupo. Os shaders são compilados novamente em um cache próprio e podem ser executados mais lentamente. Nenhum efeito no driver da Qualcomm.</string>
     <string name="a_test_for_games_whose_frame">Um teste para jogos cuja taxa de quadros é limitada pela geometria (Unity): a GPU então lê as malhas sem passar pelos caches da CPU. Compare a taxa de quadros de um mesmo lugar com isto LIGADO e DESLIGADO e envie os dois logs. Um jogo que lê seus buffers de volta na CPU pode ficar mais lento.</string>
     <string name="a_user_ini_from_an_old">Foi encontrado um user.ini de uma versão antiga: ele é aplicado a cada inicialização e pode entrar em conflito com as predefinições.</string>
     <string name="a_windows_game_in_a_wrapper">Um jogo do Windows em um wrapper %1$s (eON, Cider ou Wine): Machlator não irá executá-lo.</string>
@@ -167,7 +163,6 @@
     <string name="switch_metal4_dlss">Jogos de Switch 2 empacotados pelo nxnative que usam DLSS: a imagem é ampliada pelo upscaler escolhido (FSR, SGSR). \"0\" = um esticamento simples, borrado mas mais barato.</string>
     <string name="switch_memory_twice">Jogos empacotados pelo nxnative: a mesma memória pode estar em dois lugares ao mesmo tempo, para o jogo e para o chip gráfico, sem cópias. Muitos jogos com texturas carregadas aos poucos precisam disso. \"0\" = esse pedido é recusado.</string>
     <string name="switch_mem_reserve">Para um jogo que fecha quando a memória acaba: ele deixa de receber memória gráfica assim que sobrariam menos MiB de RAM do que isto. Alguns jogos continuam então com menos texturas; a maioria fecha. Desligado por padrão: o Android abre espaço sozinho.</string>
-    <string name="switch_icb_unpack">Para comparar. Os lotes de desenhos que o próprio chip gráfico prepara (Assassin\'s Creed Shadows) passam por uma cópia do buffer de comandos do jogo, como até a 0.5.88, e não direto das tabelas do jogo.</string>
     <string name="switch_join_passes">Teste de velocidade: quando um jogo continua desenhando na mesma imagem em uma nova etapa, o chip gráfico segue na mesma passagem em vez de gravar a imagem na memória e lê-la de volta. Path of Exile 2 faz isso umas dez vezes por quadro. Compare o FPS no mesmo lugar com ele e sem ele e observe as bordas de fumaça, neblina e água.</string>
     <string name="switch_pass_overlap">Teste de velocidade para Mali da Arm: o chip gráfico processa as formas de uma passagem enquanto ainda preenche os pixels da anterior, onde nada do que elas precisam pode vir dela. Compare o FPS no mesmo lugar com ele e sem ele e veja se há formas piscando ou faltando. Não tem efeito em outros chips gráficos.</string>
     <string name="switch_compress_mips">Teste de velocidade para Adreno: o driver gráfico pode guardar comprimidas na memória as imagens que os shaders de computação do jogo gravam em vários tamanhos (brilho, reflexos, profundidade para esconder o que não se vê), como até a 0.4.35. Compare o FPS no mesmo lugar com ele e sem ele e veja se há blocos coloridos, brilho errado em volta das luzes ou objetos piscando ou faltando. Não tem efeito em Mali.</string>
@@ -177,7 +172,6 @@
     <string name="switch_checked_access">Ativado por padrão: os shaders de jogos feitos a partir de Direct3D (Assassin\'s Creed Shadows) leem uma só vez, no início, os números que são iguais para todo o desenho, embora cada um fique atrás da sua própria verificação do tamanho do buffer; e as escritas verificadas custam menos. Isso tira trabalho do chip gráfico. Sem a marcação os shaders são compilados como antes, de novo. Se objetos, luz ou efeitos parecerem errados, tente sem ela.</string>
     <string name="switch_grid_constant">Teste de velocidade. Um shader de computação deixa de perguntar em cada thread se está fora da grade da chamada quando a chamada não tem grade. Compare o FPS no mesmo lugar com ele e sem ele. Com ele cada shader de computação é compilado mais uma vez no primeiro uso, por isso os primeiros minutos engasgam, também nas próximas execuções; avalie o FPS depois disso.</string>
     <string name="switch_helper_end_swap">Teste de velocidade para o Turnip em Adreno 8xx. Os shaders de terreno que também escrevem em uma imagem mantêm os pixels auxiliares com uma operação no final, e não uma depois de cada leitura de textura. Compare o FPS no mesmo lugar com ele e sem ele. Se a imagem se desfizer ou o jogo terminar com erro gráfico, desmarque. A primeira execução com ele compila os shaders de novo.</string>
-    <string name="switch_sparse_plain">Somente com MACHLATOR_SPARSE_HEAPS, teste de velocidade para o Turnip: os buffers dos heaps são criados do jeito mais rápido, sem a página de zeros sob o que ainda não tem memória. Onde um buffer desses não tem memória, o chip gráfico então falha em vez de ler zeros: se a imagem piscar ou se desfizer, ou o jogo terminar com erro gráfico, desmarque.</string>
     <string name="switch_honest_nan">Teste para quadrados coloridos ou pretos na imagem. Os shaders tratam números impossíveis (uma divisão por zero, a raiz de um negativo) como o Metal manda, e não como é mais rápido para o driver. Reduz um pouco a velocidade. A primeira inicialização com ele cria os shaders de novo.</string>
     <string name="switch_honest_nan_on">Ativado sozinho nos jogos empacotados pelo nxnative: os shaders tratam números impossíveis (uma divisão por zero, a raiz de um negativo) como o console. Desmarque para comparar. A primeira inicialização após a mudança cria os shaders de novo.</string>
     <string name="switch_volumes_direct">Teste de velocidade. A luz na fumaça e no vidro é desenhada direto no seu volume, sem copiá-lo de um lado para o outro. Compare o FPS e a imagem no mesmo lugar com ele e sem ele: se o mundo escurecer, desative.</string>
@@ -928,7 +922,6 @@
     <string name="logs_and_diagnostics">Registros e diagnósticos</string>
     <string name="logs_every_fault_the_game_s">Registra cada falha capturada pelos manipuladores do próprio jogo (para jogos cujo manipulador de falhas trava).</string>
     <string name="logs_section_note">Registro do launcher, limpeza</string>
-    <string name="logs_the_shaders_static_initializers_the">Registra os inicializadores estáticos dos shaders que o tradutor avalia.</string>
     <string name="look">Aparência</string>
     <string name="look_before_a_game_starts">Verificar antes de iniciar um jogo</string>
     <string name="look_before_a_game_starts_note">Quando a Steam tem uma versão mais nova, o launcher pergunta se é para atualizar ou jogar. Nada é baixado sem o seu consentimento.</string>
@@ -1114,9 +1107,7 @@
     <string name="on_by_default_no_man_s_3">Ativado por padrão. No Man\'s Sky com limite de tamanho de textura: o jogo pinta e comprime suas texturas na GPU, e os tamanhos acima do limite ficam de fora, então os mundos carregam com travadas mais curtas. Desmarque se naves, criaturas ou construções tiverem texturas erradas e compare.</string>
     <string name="on_by_default_opengl_errors_go">Ativado por padrão: os erros do OpenGL vão para o log. Desmarque para ver se coletá-los custa velocidade.</string>
     <string name="on_by_default_our_fast_allocator">Ativado por padrão: nosso alocador rápido para os pequenos blocos de memória do Turnip, que cria shaders e pipelines mais rapidamente. Desmarque se o jogo fechar sozinho, para comparar. Nenhum efeito no driver da Qualcomm: ele sempre usa o do próprio Android.</string>
-    <string name="on_by_default_the_game_s">Ativado por padrão: antes de iniciar com a Steam, os saves do jogo são comparados com o Steam Cloud e os mais novos são usados; o que o jogo mudou vai para a nuvem quando ele termina. Desmarque para não mexer neles.</string>
     <string name="on_by_default_the_graphics_chip">Ativado por padrão: o chip gráfico informa ao jogo quais objetos estão escondidos atrás de outros, para que ele não os desenhe. Desmarque para comparar se o chip gráfico trava; o jogo então desenha mais e pode ficar mais lento.</string>
-    <string name="on_by_default_the_upload">Ativado por padrão: os saves alterados vão para o Steam Cloud. A cópia da nuvem é guardada no celular antes de ser substituída. Desmarque para apenas baixar.</string>
     <string name="on_by_default_turnip_adreno_8xx">Ativado por padrão (Turnip, Adreno 8xx): os pixel shaders mantêm seus pixels auxiliares até depois da última leitura de textura. O Turnip original os encerra mais cedo e o chip gráfico se perde nas leituras seguintes (novo jogo em Resident Evil Village). Desmarque para comparar. Os shaders são compilados novamente uma vez. Nenhum efeito no driver da Qualcomm.</string>
     <string name="on_by_default_unreal_engine_4">Ativado por padrão. Unreal Engine 4 e 5: os próprios objetos gráficos do mecanismo são liberados como em um Mac, para que ele saiba quanta memória suas texturas ocupam e as mantenha nítidas. Os jogos empacotados com nxnative liberam suas texturas antigas do mesmo modo. Desmarque se um jogo começar a travar e compare.</string>
     <string name="on_screen_controls">Controles na tela</string>
@@ -1415,6 +1406,8 @@
     <string name="steam_client_installed">Cliente Steam %1$s instalado</string>
     <string name="steam_client_not_downloaded">Cliente Steam não baixado</string>
     <string name="steam_client_offer">Saiu a versão %1$s, %2$s. Você tem a %3$s. Os jogos iniciados com a Steam funcionam por este cliente.</string>
+    <string name="steam_cloud_sync">Sincronizar dados salvos</string>
+    <string name="steam_cloud_sync_note">Antes de iniciar com a Steam, os saves mais novos são baixados do Steam Cloud; o que o jogo mudou volta para a nuvem quando ele termina. Se os dois mudaram, o Machlator pergunta quais manter. A cópia substituída fica no celular. Desativado: os saves não são alterados.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: quais dados salvos manter?</string>
     <string name="steam_did_not_answer_in_time">A Steam não respondeu a tempo. Tente novamente em um minuto.</string>
     <string name="steam_did_not_let_in">"A Steam recusou a entrada: "</string>
@@ -1656,7 +1649,6 @@
     <string name="the_steam_host_did_not_get">O host Steam não ficou pronto a tempo (último estado: %1$s).</string>
     <string name="the_steam_host_stopped">O host Steam parou.</string>
     <string name="the_store_has_no_files_of">A loja não tem arquivos Mac deste jogo.</string>
-    <string name="the_stricter_form_of_the_test">A forma mais rigorosa do teste acima, se o jogo ainda cair com ele: cada núcleo do chip gráfico trabalha em um grupo de pixels por vez. Pode ser muito mais lento.</string>
     <string name="the_swipe_turns_the_camera_with">O gesto de deslizar gira a câmera com</string>
     <string name="the_system_refused_some_requests_threads">%1$s: o sistema recusou algumas solicitações (%2$s threads, veja o log)</string>
     <string name="the_tail_of_the_log_appears">As últimas linhas do registro aparecem aqui depois que o jogo inicia.</string>
@@ -1771,9 +1763,7 @@
     <string name="turbo_button">Botão turbo</string>
     <string name="turbo_repeats_while_held">Turbo: repete enquanto estiver pressionado</string>
     <string name="turned_on_in_the_game_graphics">Ativado no jogo: Gráficos → Geração de quadros → MetalFX. Não está ativo agora.</string>
-    <string name="turnip_draws_whose_size_the_graphics">Turnip: os desenhos cujo tamanho o chip gráfico determina são dados a ele como estão, também os vazios. Todos os jogos fazem isso desde 0.5.29, exceto Assassin\'s Creed Shadows; apenas para comparar naquele jogo.</string>
     <string name="turnip_shaders_check_the_range_of">Turnip: os próprios shaders verificam o alcance de cada leitura de uma textura de buffer, como antes, embora o driver também faça isso. Mais devagar; se os modelos estiverem rasgados ou esticados, ligue-o para comparar. Os shaders são traduzidos novamente uma vez.</string>
-    <string name="turnip_the_graphics_chip_leaves_out">Turnip: o chip gráfico deixa de fora os vazios entre os desenhos cujo tamanho ele próprio calcula, como da 0.4.95 à 0.5.28. Um teste para jogos que terminam com o chip gráfico travado.</string>
     <string name="turns_off_turnip_s_lrz_an">Desliga o LRZ do Turnip (um teste de profundidade antecipado). Experimente se um jogo fechar porque o chip gráfico travou; ele pode ficar mais lento. Nenhum efeito no driver da Qualcomm.</string>
     <string name="type_this_code_in_the_machlator">Digite este código na janela do Machlator Host em %1$s. O código é a prova de que este telefone fala com aquele PC e com ninguém no meio.</string>
     <string name="unavailable_in_this_run_the_shader">Indisponível nesta execução: a preparação de shaders não mostra nenhum jogo.</string>

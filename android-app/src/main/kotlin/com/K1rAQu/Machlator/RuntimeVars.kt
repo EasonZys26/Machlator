@@ -9,6 +9,18 @@ object RuntimeVars {
     const val TURNIP_NOLRZ = "MACHLATOR_TURNIP_NOLRZ"
     const val PAD_XINPUT_ORDER = "MACHLATOR_PAD_XINPUT_ORDER"
 
+    /**
+     * Test switches that are gone, with what they turned on (0.6.15): the search for Resident Evil Village's lost GPU, solved
+     * in 0.5.44, guesses that did not hold, and old ways kept to compare with.
+     */
+    private val GONE = setOf("MACHLATOR_TURNIP_NO_OVERLAP", "MACHLATOR_TURNIP_ONE_WAVE", "MACHLATOR_TURNIP_NO_SCALAR_ALU",
+        "MACHLATOR_KEEP_PIPELINES", "MACHLATOR_INDIRECT_PLAIN", "MACHLATOR_INDIRECT_COUNT", "MACHLATOR_SCHEDULED_LATE",
+        "MACHLATOR_ICB_UNPACK", "MACHLATOR_SPARSE_PLAIN", "MACHLATOR_AIR_STATIC_INIT_TRACE")
+
+    /** [text] without the lines of switches that are [GONE]: no box shows them any more. */
+    fun withoutGone(text: String): String =
+        if (text.lines().none { nameOf(it) in GONE }) text else text.lines().filter { nameOf(it) !in GONE }.joinToString("\n")
+
     /** The texture quality setting: the longest side of a texture, 0 = as the game made it. */
     val TEXTURE_SIDES = listOf(0, 1024, 512, 256)
 

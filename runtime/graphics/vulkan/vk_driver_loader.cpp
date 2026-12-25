@@ -31,7 +31,6 @@
 #include "../../core/logger.hpp"
 #include "kgsl_state.hpp"
 #include "vk_context.hpp"
-#include "turnip_patch.hpp"
 #include "vk_driver_hook_abi.hpp"
 #include "vk_unique_dlopen.hpp"
 
@@ -274,12 +273,6 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
     params.caller_addr = g_api.caller;
     const char* own_heap = std::getenv("MACHLATOR_DRIVER_HEAP");  // "0": the player turned it off (launcher: Debug)
     params.driver_heap = own_heap && std::strcmp(own_heap, "0") == 0 ? 0u : 1u;
-    const auto is_on = [](const char* name) {
-        const char* v = std::getenv(name);
-        return v && std::strcmp(v, "1") == 0;
-    };
-    if (is_on("MACHLATOR_TURNIP_ONE_WAVE")) params.pixel_waves = static_cast<uint32_t>(turnip_patch::Waves::kOneWave);
-    else if (is_on("MACHLATOR_TURNIP_NO_OVERLAP")) params.pixel_waves = static_cast<uint32_t>(turnip_patch::Waves::kNoOverlap);
     if (init(&params) != 0) {
         MLR_LOGE(kTag, "mlr_vkhook_init rejected the parameters");
         return nullptr;

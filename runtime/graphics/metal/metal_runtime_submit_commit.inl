@@ -640,8 +640,8 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                      static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(g_pipelines_created.load(std::memory_order_relaxed)));
             const vk::PipelineDestroys gone = vk::pipeline_destroys();
-            MLR_LOGE(kTag, "Pipelines destroyed this run: %llu%s, the last one %.0f ms ago",
-                     static_cast<unsigned long long>(gone.count), gone.kept ? " (kept alive: MACHLATOR_KEEP_PIPELINES)" : "",
+            MLR_LOGE(kTag, "Pipelines destroyed this run: %llu, the last one %.0f ms ago",
+                     static_cast<unsigned long long>(gone.count),
                      gone.last_ns ? static_cast<double>(steady_now_ns() - gone.last_ns) * 1e-6 : 0.0);
             MLR_LOGE(kTag, "Refused: command buffer #%llu, part %zu of %zu", static_cast<unsigned long long>(cb->submit_seq),
                      parts_taken + 1, owned.prior_cmds.size() + 1);

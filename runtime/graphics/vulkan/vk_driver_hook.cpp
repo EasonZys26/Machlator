@@ -26,7 +26,6 @@
 #include <unistd.h>
 
 #include "driver_heap.hpp"
-#include "turnip_patch.hpp"
 #include "vk_driver_hook_abi.hpp"
 #include "vk_unique_dlopen.hpp"
 
@@ -451,20 +450,6 @@ void redirect_driver_heap(const DriverImage& im) {
          freeing < 0 ? "off, an import could not be redirected" : "on", done, slots);
 }
 
-// turnip_patch.hpp: how the pixel waves of this run share registers.
-void patch_driver_copy(unsigned char* buf, size_t size) {
-    const auto mode = static_cast<turnip_patch::Waves>(g_params.pixel_waves);
-    int seen = 0;
-    const int n = turnip_patch::apply(buf, size, mode, &seen);
-    if (n == 0) {
-        note(ANDROID_LOG_WARN, "pixel waves: as the driver has them, its code is not the expected one (%d places)", seen);
-        return;
-    }
-    note(ANDROID_LOG_INFO, "pixel waves: %s (%d of %d places)",
-         mode == turnip_patch::Waves::kOneWave ? "one at a time, no shared registers" : "no shared input and output registers",
-         n, seen);
-}
-
 void* load_custom_driver(const char* requested, int flags, android_namespace_t* parent) {
     android_namespace_t* driver_ns =
         g_params.create_namespace("mlr-vk-driver", g_driver_dir, g_hook_lib_dir, kNamespaceTypeShared,
@@ -486,7 +471,7 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
     snprintf(path, sizeof(path), "%s/%s", g_driver_dir, g_driver_lib);
     char err[512];
     void* h = unique_dlopen::load_private_copy(path, nullptr, "drv", driver_ns, flags, g_params.real_dlopen_ext,
-                                               err, sizeof(err), g_params.pixel_waves ? &patch_driver_copy : nullptr);
+                                               err, sizeof(err));
     if (!h) {
         note(ANDROID_LOG_ERROR, "custom HAL for '%s' failed: %s", requested, err);
         return nullptr;

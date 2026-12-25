@@ -80,7 +80,6 @@ TESTS = {
     "staging_pool": ["tests/test_metal_logic/staging_pool_test.cpp"],
     "vis_slots": ["tests/test_metal_logic/vis_slots_test.cpp"],
     "varying_link": ["tests/test_metal_logic/varying_link_test.cpp"],
-    "turnip_patch": ["tests/test_metal_logic/turnip_patch_test.cpp"],
     "gpu_profile": ["tests/test_metal_logic/gpu_profile_test.cpp"],
     "device_readings": ["tests/test_metal_logic/device_readings_test.cpp"],
     "buffer_cover": ["tests/test_metal_logic/buffer_cover_test.cpp"],

@@ -2903,24 +2903,6 @@ bool VkContext::create_buffer(
         bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                     VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
     }
-    // A speed test, off by default (MACHLATOR_SPARSE_PLAIN=1): such a buffer without the residency flag. For a buffer made
-    // with it Turnip maps its zero page over the whole range at once (tu_buffer.cc, TU_SPARSE_VMA_MAP_ZERO), and that is
-    // what vkCreateBuffer of a heap's buffer takes 85 - 151 us for on an Adreno 840 where an image, made without the flag,
-    // takes 2 - 7 (Assassin's Creed Shadows, 2026-12-24: 0.2 - 0.25 ms a frame while it streams). The price is what the
-    // flag is there for: where such a buffer has no memory yet, the GPU's read is a GPU fault and no longer zeros.
-    if (sparse) {
-        static const bool s_plain = [] {
-            const char* v = std::getenv("MACHLATOR_SPARSE_PLAIN");
-            const bool on = v && std::strcmp(v, "1") == 0;
-            if (on) {
-                MLR_LOGW(kTag, "Sparse heap buffers are made without the residency flag: the GPU faults where one has no memory "
-                         "yet (MACHLATOR_SPARSE_PLAIN=1)");
-            }
-            return on;
-        }();
-        if (s_plain) bci.flags &= ~static_cast<VkBufferCreateFlags>(VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
-    }
-
     if (vkCreateBuffer(device_, &bci, nullptr, &out_buf.buffer) != VK_SUCCESS) {
         if (!sparse) return false;
         sparse = false;  // as a plain buffer then

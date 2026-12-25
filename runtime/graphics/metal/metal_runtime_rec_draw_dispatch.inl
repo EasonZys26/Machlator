@@ -769,22 +769,15 @@ void enc_draw_indexed_impl(
 // (leave_out_empty_indirect_draws): Resident Evil Village ran for up to 14 minutes with plain indirect draws and lost
 // the GPU in an indexed indirect draw in every run with the counted ones that reached its world, with the same driver
 // file; whether the counted draw is the cause is not proven, but nobody else is known to need it.
-// MACHLATOR_INDIRECT_COUNT=1: counted for this game too; MACHLATOR_INDIRECT_PLAIN=1: plain for every game.
 std::atomic<bool> g_leave_out_empty_indirect{false};
 
 bool skip_empty_indirect() {
     static const bool s_on = [] {
-        const auto set = [](const char* name) {
-            const char* v = std::getenv(name);
-            return v && v[0] == '1';
-        };
-        const bool plain = set("MACHLATOR_INDIRECT_PLAIN");
-        const bool asked = g_leave_out_empty_indirect.load(std::memory_order_acquire) || set("MACHLATOR_INDIRECT_COUNT");
-        const bool on = asked && !plain && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
+        const bool asked = g_leave_out_empty_indirect.load(std::memory_order_acquire);
+        const bool on = asked && g_vk->is_mesa_turnip() && g_vk->has_draw_indirect_count();
         MLR_LOGI(kTag, "Indirect draws without vertices: %s",
                  on ? "left out by the GPU (the vertex count is the draw count)"
-                 : plain ? "drawn as they are (MACHLATOR_INDIRECT_PLAIN=1)"
-                 : !asked ? "drawn as they are (the usual way; MACHLATOR_INDIRECT_COUNT=1 leaves them out)"
+                 : !asked ? "drawn as they are (the usual way)"
                           : "drawn as they are (not Turnip, or no drawIndirectCount)");
         return on;
     }();

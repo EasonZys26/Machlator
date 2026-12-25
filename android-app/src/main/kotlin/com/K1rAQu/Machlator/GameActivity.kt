@@ -2343,9 +2343,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             android.system.Os.setenv("SteamClientService", SteamHost.SERVICE, true)
             android.system.Os.setenv("STEAM_SSL_CERT_FILE", File(SteamRuntime.root(this), "home/cacert.pem").path, true)
             // The game's Steam Cloud saves, brought together before it starts and uploaded when it ends (steam_cloud.cpp;
-            // the debug variables may still turn it off: they are set later, in the runtime).
-            if (intent.getBooleanExtra(EXTRA_STEAM_CLOUD_SAVES, false)) android.system.Os.setenv("MACHLATOR_CLOUD_SAVES", "sync", true)
-            else android.system.Os.unsetenv("MACHLATOR_CLOUD_SAVES")
+            // the debug variables may still turn it off: they are set later, in the runtime). "off" puts a line in the log.
+            val syncs = intent.getBooleanExtra(EXTRA_STEAM_CLOUD_SAVES, false)
+            android.system.Os.setenv("MACHLATOR_CLOUD_SAVES", if (syncs) "sync" else "off", true)
             // The add-ons the launcher installed with this game: Valve's client on the phone installed nothing and
             // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
             val addOns = SteamStore.installedAddOnIds(this, appId)

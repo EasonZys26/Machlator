@@ -36,7 +36,7 @@
 // vkCmdDrawIndexedIndirectCount (metal_runtime_icb_batches.hpp, draw_batch). The game's two encoding draws and the barriers
 // after them are left out as long as every batch can be drawn so, and recorded before the first one that cannot
 // (PutOffEncoding). Where draws without indices may stop the GPU (skip_empty_indirect), shaders/icb_check.vert goes through a
-// group's draws first. MACHLATOR_ICB_UNPACK=1: everything through the command buffer, as before.
+// group's draws first.
 //
 // Not done: commands encoded by the CPU (indirectRenderCommandAtIndex: answers nil), compute ICBs, per-command
 // pipeline / buffer state (inherit flags off: the encoder's state is used, logged), primitive types per command (the
@@ -234,16 +234,6 @@ constexpr uint32_t kMostBatchDraws = 65535;  // the engine's second command buff
 std::atomic<uint64_t> g_batches{0}, g_batches_empty{0}, g_batches_unpacked{0}, g_put_off{0}, g_put_off_done{0};
 std::atomic<bool> g_may_put_off{true};
 
-bool from_tables() {
-    static const bool on = [] {
-        const char* v = std::getenv("MACHLATOR_ICB_UNPACK");
-        const bool off = v && std::strcmp(v, "1") == 0;
-        if (off) MLR_LOGW(kTag, "Batches of indexed draws: through the indirect command buffer (MACHLATOR_ICB_UNPACK=1)");
-        return !off;
-    }();
-    return on;
-}
-
 // The game's encoding draws of a group of batches, not recorded yet.
 struct PutOffEncoding {
     PostponedDraw ranges;                   // encodeEncodeICBs
@@ -307,7 +297,6 @@ bool put_off_ranges(MlrMTLRenderCommandEncoder* enc, uint64_t prim, MlrMTLBuffer
     drop_put_off(enc);  // the last group's: no batch needed it
     enc->icb_tables = {};
     enc->icb_checked = false;
-    if (!from_tables()) return false;
     enc->icb_tables.ranges = enc->vs_args.buffers[kRangesAt];
     enc->icb_tables.heads = table_at(enc->vs_args.buffers[kHeadsAt]);
     enc->icb_tables.heads_at = enc->vs_args.buffers[kHeadsAt];
@@ -337,7 +326,7 @@ void record_put_off(MlrMTLRenderCommandEncoder* enc) {
 // The group's second encoding draw: the first command buffer runs. True: put off, too.
 bool put_off_commands(MlrMTLRenderCommandEncoder* enc, Icb* icb, MlrMTLBuffer* range_buf, uint64_t range_off) {
     if (enc->draw_pc || !vertex_function_is(enc, "encodeICB")) return false;
-    enc->icb_tables.args = from_tables() ? table_at(enc->vs_args.buffers[kArgsAt]) : BatchTable{};
+    enc->icb_tables.args = table_at(enc->vs_args.buffers[kArgsAt]);
     PutOffEncoding* work = enc->icb_work;
     if (!work) return false;
     if (work->commands || !range_buf || !enc->icb_tables.args.host) {

@@ -162,7 +162,7 @@ class GameSetup(private val ctx: Context, val game: GameEntry) {
             p.edit().putBoolean(LogStorage.KEY_VARS_MOVED, true).putString(LogStorage.KEY_ENV_VARS, moved.text)
                 .apply { textureChoice?.let { putInt(LogStorage.KEY_TEXTURE_MAX, it) } }.apply()
         }
-        envVars = p.getString(LogStorage.KEY_ENV_VARS, "") ?: ""
+        envVars = RuntimeVars.withoutGone(p.getString(LogStorage.KEY_ENV_VARS, "") ?: "")
         launchOptions = p.getString(LogStorage.KEY_LAUNCH_OPTIONS, "") ?: ""
         javaOptions = p.getString(LogStorage.KEY_JAVA_OPTIONS, "") ?: ""
     }

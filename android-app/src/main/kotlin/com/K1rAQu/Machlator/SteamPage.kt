@@ -26,6 +26,12 @@ class SteamPage(private val activity: Activity, private val ui: UiKit, /** Opens
         col.addView(steam, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         follow(steam)
 
+        // One switch for both ways and every game (owner, 2026-12-25; two debug switches of each game before).
+        col.addView(ui.section(str(R.string.saves)))
+        col.addView(ui.rows(ui.toggle(str(R.string.steam_cloud_sync), str(R.string.steam_cloud_sync_note), SteamStore.syncsSaves(activity)) {
+            SteamStore.setSyncsSaves(activity, it)
+        }.first), ui.panelLp())
+
         col.addView(ui.section(str(R.string.account_and_downloads)))
         // What friends see while Steam for games (the host) is signed in; a change applies at once when it is.
         val personas = SteamHost.PERSONAS

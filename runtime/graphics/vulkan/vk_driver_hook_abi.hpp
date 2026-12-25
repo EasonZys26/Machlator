@@ -14,7 +14,7 @@
 
 namespace machlator::gfx::vk {
 
-constexpr uint32_t kVkHookAbiVersion = 3;
+constexpr uint32_t kVkHookAbiVersion = 4;
 constexpr uint64_t kNamespaceTypeShared = 2;  // ANDROID_NAMESPACE_TYPE_SHARED (bionic linker)
 
 using LoaderCreateNamespaceFn = android_namespace_t* (*)(const char* name, const char* ld_library_path,
@@ -37,7 +37,6 @@ struct VkHookParams {
     LoaderLinkNamespacesFn link_namespaces;  // may be null
     const void* caller_addr;        // address inside libdl (namespace-privileged caller)
     uint32_t driver_heap;           // 1 = the driver allocates from a heap of its own (driver_heap.hpp)
-    uint32_t pixel_waves;           // turnip_patch::Waves; 0 = the driver as it is
 };
 
 // What the driver's own heap holds (mlr_vkhook_heap_stats).

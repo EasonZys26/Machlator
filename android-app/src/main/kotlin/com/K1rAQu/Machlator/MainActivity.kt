@@ -663,10 +663,11 @@ class MainActivity : Activity(), TurnedScreen {
         // pipelines are compiled, not on this page), then the game starts with Valve's client or, if the player chooses,
         // offline. Only a Steam install shows the switch, so only one starts with Steam (a stored "on" of another game is kept).
         val steamApp = if (setup.steamMode && !psoWarmupOnly && setup.canUseSteamMode()) setup.steamAppId() else 0
-        // Steam Cloud saves, both ways, with every start with Steam (owner, 2026-12-18 and 22: on by default on Android; the
-        // debug switch MACHLATOR_CLOUD_SAVES=off turns it off): the runtime needs the game's save rules, which the
-        // launcher's own Steam session reads meanwhile.
-        val cloudSaves = steamApp > 0 && !(dbg && "MACHLATOR_CLOUD_SAVES=off" in LogStorage.parseEnvVars(setup.envVars))
+        // Steam Cloud saves, both ways, with every start with Steam (owner, 2026-12-18 and 22: on by default on Android), unless
+        // switched off in the Steam settings: the runtime needs the game's save rules, which the launcher's own Steam session
+        // reads meanwhile. MACHLATOR_CLOUD_SAVES=off among a game's variables still counts for that game: up to 0.6.14 it was
+        // a debug switch, and saves the player kept to themself must not go up after an update.
+        val cloudSaves = steamApp > 0 && SteamStore.syncsSaves(this) && !(dbg && "MACHLATOR_CLOUD_SAVES=off" in LogStorage.parseEnvVars(setup.envVars))
         if (cloudSaves) SteamStore.writeCloudRules(this, steamApp, dataDir)
         startGameNow(psoWarmupOnly, gameRoot, exe, driver, mesa, dbg, logFile, dataDir, steamApp, cloudSaves)
     }

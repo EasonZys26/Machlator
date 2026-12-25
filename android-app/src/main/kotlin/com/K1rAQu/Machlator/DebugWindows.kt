@@ -28,26 +28,18 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         if (itself) RuntimeSwitch(name, "0", str(why) + " " + hint, onByDefault = true) else RuntimeSwitch(name, value, hint)
 
     private fun runtimeSwitches(): List<Pair<String, List<RuntimeSwitch>>> = listOf(
-        str(R.string.saves) to listOf(
-            RuntimeSwitch("MACHLATOR_CLOUD_SAVES", "off", str(R.string.on_by_default_the_game_s), onByDefault = true),
-            RuntimeSwitch("MACHLATOR_CLOUD_UPLOAD", "0", str(R.string.on_by_default_the_upload), onByDefault = true)),
         str(R.string.shaders) to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", str(R.string.the_shader_translator_s_warnings_in)),
-            RuntimeSwitch("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", str(R.string.logs_the_shaders_static_initializers_the)),
             RuntimeSwitch("MACHLATOR_ONLY_DRAWN", "1", str(R.string.switch_only_drawn)),
             RuntimeSwitch("MACHLATOR_BUILD_ALL_PIPELINES", "1", str(R.string.builds_every_pipeline_the_game_makes)),
             RuntimeSwitch("MACHLATOR_DRAW_TRAIL", "1", str(R.string.a_test_for_games_that_end)),
             GameProfiles.hangsWithLrz(setup.game.bundleId).let { itself ->
                 RuntimeSwitch(RuntimeVars.TURNIP_NOLRZ, if (itself) "0" else "1", if (itself) str(R.string.on_by_default_for_this_game) else str(R.string.turns_off_turnip_s_lrz_an), onByDefault = itself)
             },
-            RuntimeSwitch("MACHLATOR_TURNIP_NO_OVERLAP", "1", str(R.string.a_test_for_games_that_lose)),
-            RuntimeSwitch("MACHLATOR_TURNIP_ONE_WAVE", "1", str(R.string.the_stricter_form_of_the_test)),
             if (cronosWithTurnip) RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "1", str(R.string.switch_helper_tex_off))
             else RuntimeSwitch("MACHLATOR_TURNIP_HELPER_TEX", "0", str(R.string.on_by_default_turnip_adreno_8xx), onByDefault = true),
-            RuntimeSwitch("MACHLATOR_TURNIP_NO_SCALAR_ALU", "1", str(R.string.a_test_for_games_that_lose_2)),
             RuntimeSwitch("MACHLATOR_TURNIP_LOOP_UBO", "1", str(R.string.a_speed_test_for_turnip_len)),
             RuntimeSwitch("MACHLATOR_OCCLUSION_QUERIES", "0", str(R.string.on_by_default_the_graphics_chip), onByDefault = true),
-            RuntimeSwitch("MACHLATOR_KEEP_PIPELINES", "1", str(R.string.a_test_for_games_that_end_2)),
             RuntimeSwitch("MACHLATOR_TEXBUF_CHECK", "1", str(R.string.turnip_shaders_check_the_range_of)),
             RuntimeSwitch("MACHLATOR_SERIAL_COMPUTE", "1", str(R.string.the_game_s_compute_work_runs)),
             RuntimeSwitch("MACHLATOR_ROW_LOADS", "1", str(R.string.switch_row_loads)),
@@ -82,7 +74,6 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_FIELD_CHECKS", "0", str(R.string.switch_field_checks), onByDefault = true),
             RuntimeSwitch("MACHLATOR_EMPTY_FRAGMENT", "1", str(R.string.switch_empty_fragment)),
             RuntimeSwitch("MACHLATOR_EVEN_PRESENTS", "1", str(R.string.switch_even_presents)),
-            RuntimeSwitch("MACHLATOR_ICB_UNPACK", "1", str(R.string.switch_icb_unpack)),
             RuntimeSwitch("MACHLATOR_VRS", "1", str(R.string.test_the_game_s_3d_scene)),
             RuntimeSwitch("MACHLATOR_VRS_4X4", "1", str(R.string.the_same_test_at_4x4_pixels)),
             RuntimeSwitch("MACHLATOR_SPLIT_PASS", "0", str(R.string.on_by_default_no_man_s), onByDefault = true),
@@ -109,7 +100,6 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ARGS_RING_LEAN", "1", str(R.string.switch_args_ring_lean)),
             RuntimeSwitch("MACHLATOR_MEMORY_TWICE", "0", str(R.string.switch_memory_twice), onByDefault = true),
             RuntimeSwitch("MACHLATOR_MEM_RESERVE_MIB", "1024", str(R.string.switch_mem_reserve)),
-            RuntimeSwitch("MACHLATOR_SPARSE_PLAIN", "1", str(R.string.switch_sparse_plain)),
             RuntimeSwitch("MACHLATOR_HEAP_SCAN", "1", str(R.string.every_30_s_logs_how_much)),
             forCronos("MACHLATOR_KEEP_MEMORY", "1", str(R.string.switch_keep_memory)),
             // The profile asks for as much memory as here (cronos_profile.cpp).
@@ -134,9 +124,6 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
         str(R.string.crashes) to listOf(
             RuntimeSwitch("MACHLATOR_ADDRESS_REPORT", "1", str(R.string.when_the_graphics_driver_fails_the)),
             RuntimeSwitch("MACHLATOR_GPU_FAULT_GO_ON", "0", str(R.string.switch_gpu_fault_go_on), onByDefault = true),
-            RuntimeSwitch("MACHLATOR_INDIRECT_PLAIN", "1", str(R.string.turnip_draws_whose_size_the_graphics)),
-            RuntimeSwitch("MACHLATOR_INDIRECT_COUNT", "1", str(R.string.turnip_the_graphics_chip_leaves_out)),
-            RuntimeSwitch("MACHLATOR_SCHEDULED_LATE", "1", str(R.string.a_game_that_shows_its_frame)),
             RuntimeSwitch("MACHLATOR_RECORD_SURFACE", "1", str(R.string.video_recording_the_old_way)),
             RuntimeSwitch("MACHLATOR_TRACE_SIGNALS", "1", str(R.string.logs_every_fault_the_game_s)),
             RuntimeSwitch("MACHLATOR_HEAP_GUARD", "1", str(R.string.watches_the_small_memory_blocks_of))),

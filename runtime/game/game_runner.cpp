@@ -1938,6 +1938,10 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             MLR_LOGI(kTag, "The player's variable: %s=%s", k.c_str(), v.c_str());
         }
         if (const char* v = std::getenv("MACHLATOR_HEAP_GUARD"); v && std::strcmp(v, "1") == 0) start_heap_check();
+        // The shader audit also names the static initializers the translator could not work out (air_decode.cpp).
+        if (const char* v = std::getenv("MACHLATOR_SHADER_AUDIT"); v && *v && std::strcmp(v, "0") != 0) {
+            setenv("MACHLATOR_AIR_STATIC_INIT_TRACE", "1", 0);
+        }
     }
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
@@ -2026,45 +2030,12 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              on_off(RunnerConfig::kExpParallelInline), cpu_text);
 }
 
-// The launcher's switch "MACHLATOR_TURNIP_NO_SCALAR_ALU" (configure_driver).
-bool no_scalar_alu_wanted() {
-    const char* v = std::getenv("MACHLATOR_TURNIP_NO_SCALAR_ALU");
-    return v && std::strcmp(v, "1") == 0;
-}
-
-// Whether the file holds `text` (read in 1 MiB pieces that overlap by the text's length; false if it cannot be read).
-bool file_contains(const std::string& path, const std::string& text) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f || text.empty()) {
-        if (f) std::fclose(f);
-        return false;
-    }
-    std::vector<char> buf((1u << 20) + text.size());
-    size_t keep = 0;
-    bool found = false;
-    for (;;) {
-        const size_t got = std::fread(buf.data() + keep, 1, buf.size() - keep, f);
-        if (got == 0) break;
-        const size_t have = keep + got;
-        if (std::search(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(have), text.begin(), text.end()) !=
-            buf.begin() + static_cast<std::ptrdiff_t>(have)) {
-            found = true;
-            break;
-        }
-        keep = std::min(have, text.size() - 1);
-        std::memmove(buf.data(), buf.data() + have - keep, keep);
-    }
-    std::fclose(f);
-    return found;
-}
-
 // What changes the code Turnip's compiler makes beside the SPIR-V and is not surely in its cache keys: IR3_SHADER_DEBUG
-// (as turnip_options resolved it: the launcher field, else the environment) and the switch without the scalar ALU.
-// Empty when neither is set; otherwise part of the cache file / folder names.
-std::string compiler_cache_tag(const RunnerConfig& cfg, const std::string& ir3) {
+// (as turnip_options resolved it: the launcher field, else the environment). Empty when it is not set; otherwise part of the
+// cache file / folder names.
+std::string compiler_cache_tag(const std::string& ir3) {
     std::string tag;
     for (char c : ir3) tag.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
-    if (is_turnip_driver(cfg) && no_scalar_alu_wanted()) tag += tag.empty() ? "noscalaralu" : "-noscalaralu";
     return tag;
 }
 
@@ -2197,10 +2168,9 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     const std::string cache_dir = gfx::metal::init_shader_disk_cache(
         cfg.data_dir + "/shader_cache", cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib);
     if (!cache_dir.empty()) {
-        // IR3_SHADER_DEBUG and the switch without the scalar ALU change the code ir3 generates, but nothing guarantees
-        // they are part of Turnip's pipeline cache key: a cache filled without them would hand back the old binaries
-        // and hide their effect.
-        const std::string suffix = compiler_cache_tag(cfg, tu.ir3);
+        // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees that it is part of Turnip's pipeline
+        // cache key: a cache filled without it would hand back the old binaries and hide its effect.
+        const std::string suffix = compiler_cache_tag(tu.ir3);
         mdo.pipeline_cache_path = cache_dir + (suffix.empty() ? "/vk_pipeline_cache.bin"
                                                               : "/vk_pipeline_cache_ir3-" + suffix + ".bin");
     }
@@ -2212,7 +2182,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
 }
 
 // The Vulkan driver and what it reads when it loads: GPU turbo, Mesa's log capture, TU_DEBUG (sysmem on Turnip),
-// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, FD_DEV_FEATURES, Mesa's shader cache. Before the driver library is loaded.
+// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, Mesa's shader cache. Before the driver library is loaded.
 gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m, bool turnip,
                                            const TurnipOptions& tu) {
     // KEEP AWAKE of a killed earlier run is still in force unless this run wants it again.
@@ -2266,27 +2236,6 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         ::setenv("MESA_VK_ENABLE_SUBMIT_THREAD", "1", 1);
         MLR_LOGW(kTag, "Turnip: submissions go through the driver's own thread from the start (MACHLATOR_SUBMIT_THREAD=1)");
     }
-    // Without the scalar ALU (Adreno 7xx / 8xx): ir3 then keeps values that are the same for a whole wave in ordinary
-    // per-pixel registers instead of the wave's shared registers (r48-r55). A test: Resident Evil Village on an Adreno 825
-    // loses the GPU on page faults whose address has a sane low word and a garbage high word, and in its two pixel shaders
-    // the high word of every address comes from a shared register or a constant; only 4 of 33 of its pixel shaders use all
-    // 32 shared register components, both of those among them (2026-12-20). The shaders need more ordinary registers, so
-    // they may run slower. Mesa ends the process on a feature name it does not know, so the name is looked up in the
-    // driver file first.
-    if (turnip && no_scalar_alu_wanted()) {
-        const std::string lib = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-        if (!file_contains(lib, "FD_DEV_FEATURES") || !file_contains(lib, "has_scalar_alu")) {
-            MLR_LOGW(kTag, "Turnip: MACHLATOR_TURNIP_NO_SCALAR_ALU=1 ignored: this driver does not know FD_DEV_FEATURES "
-                     "has_scalar_alu (%s)", cfg.vk_driver_lib.c_str());
-        } else {
-            std::string features;
-            if (const char* old = std::getenv("FD_DEV_FEATURES"); old && *old) features = std::string(old) + ":";
-            features += "has_scalar_alu=0";
-            ::setenv("FD_DEV_FEATURES", features.c_str(), 1);
-            MLR_LOGI(kTag, "Turnip: no scalar ALU (FD_DEV_FEATURES=%s, MACHLATOR_TURNIP_NO_SCALAR_ALU=1): values the same for "
-                     "a whole wave stay in ordinary registers, not the shared ones; own shader caches", features.c_str());
-        }
-    }
     // The draw trail names the draw a GPU hangs in only if the GPU finishes one draw before the next begins.
     if (const char* trail = std::getenv("MACHLATOR_DRAW_TRAIL");
         turnip && trail && std::strcmp(trail, "1") == 0 && tu_debug.find("syncdraw") == std::string::npos) {
@@ -2303,7 +2252,7 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // Mesa's key, so it has a folder of its own too.
     if (turnip) {
         std::string dir = cfg.data_dir + "/shader_cache/driver_cache";
-        const std::string tag = compiler_cache_tag(cfg, tu.ir3), package = driver_package(cfg);
+        const std::string tag = compiler_cache_tag(tu.ir3), package = driver_package(cfg);
         std::error_code ec;
         if (const std::string shared = tag.empty() ? dir : dir + "_ir3-" + tag; package.empty()) {
             dir = shared;
@@ -2567,6 +2516,9 @@ void disable_heap_pointer_tags() {
     if ((reinterpret_cast<uintptr_t>(after) >> 56) != 0) {
         MLR_LOGW(kTag, "Heap pointers still carry a tag after mallopt: NaN-boxing code in the game (JavaScriptCore) "
                  "will misread them");
+    }
+    if (const int a = core::heap_guard::system_alignment(); a < 16) {
+        MLR_LOGI(kTag, "malloc: the system puts its smallest blocks at multiples of %d bytes, the game gets them at multiples of 16 as on a Mac", a);
     }
     std::free(before);
     std::free(after);

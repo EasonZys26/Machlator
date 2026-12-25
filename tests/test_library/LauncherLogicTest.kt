@@ -58,6 +58,10 @@ fun runtimeVarsTests() {
     eq("vars: a line added", RuntimeVars.with("A=1", "B", "2"), "A=1\nB=2")
     eq("vars: a line replaced", RuntimeVars.with("export B = 5\n\nA=1\nBB=3", "B", "2"), "A=1\nBB=3\nB=2")
     eq("vars: a line removed", RuntimeVars.with("A=1\nB=2\n# B=3\nword", "B", null), "A=1\n# B=3\nword")
+    eq("vars: switches that are gone leave, the others and an own line stay",
+        RuntimeVars.withoutGone("A=1\nexport MACHLATOR_KEEP_PIPELINES=1\nMACHLATOR_CLOUD_SAVES=off\nMACHLATOR_ICB_UNPACK=1"),
+        "A=1\nMACHLATOR_CLOUD_SAVES=off")
+    eq("vars: nothing gone, the text as it was", RuntimeVars.withoutGone("A=1\n\nMACHLATOR_ROW_LOADS=1\n"), "A=1\n\nMACHLATOR_ROW_LOADS=1\n")
     eq("switch: off by default, not set / set", listOf(null, "1").map { RuntimeVars.ticked(it, "1", false) }, listOf(false, true))
     eq("switch: on by default, not set / turned off / set to on by hand",
         listOf(null, "0", "1").map { RuntimeVars.ticked(it, "0", true) }, listOf(true, false, true))

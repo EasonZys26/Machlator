@@ -958,18 +958,6 @@ uint64_t g_ran = 0;      // items whose handlers returned (under g_mtx)
 bool g_blocked = false;  // the handler running now waits for the GPU (under g_mtx)
 thread_local bool t_handler_thread = false;
 
-// MACHLATOR_SCHEDULED_LATE=1: as up to 0.5.16, on the completion thread (to compare).
-bool late() {
-    static const bool on = [] {
-        const char* v = std::getenv("MACHLATOR_SCHEDULED_LATE");
-        const bool l = v && *v && *v != '0';
-        MLR_LOGI(kTag, "Scheduled handlers: run %s", l ? "behind the earlier GPU work, as before (MACHLATOR_SCHEDULED_LATE=1)"
-                                                       : "right after the submit, on their own thread");
-        return l;
-    }();
-    return on;
-}
-
 // Around a wait for the GPU that a scheduled handler may make: the completion thread, which would end that wait, must not
 // wait for the handler meanwhile.
 struct HandlerWaits {
@@ -1104,12 +1092,8 @@ void completion_thread_main() {
         g_cq_now_seq = pc.seq;
         g_cq_now_fence = pc.fence;
         // Metal runs the handlers inside an autorelease pool of its own: what they autorelease dies with this
-        // iteration. Scheduled handlers are here only with MACHLATOR_SCHEDULED_LATE.
+        // iteration.
         objc::AutoreleasePoolScope handler_pool;
-        if (!pc.sync.scheduled_handlers.empty()) {
-            g_stat_sched_handlers.fetch_add(pc.sync.scheduled_handlers.size(), std::memory_order_relaxed);
-            invoke_cb_handlers(pc.sync.scheduled_handlers, pc.cb);
-        }
 
         uint32_t status = pc.failed ? 5 : 4;  // MTLCommandBufferStatusError / Completed
         if (pc.failed && g_stat_gpu_errors.fetch_add(1, std::memory_order_relaxed) < 10) {
@@ -1272,7 +1256,7 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR
     // Submitted to Vulkan already (waitUntilScheduled also assumes this), so the buffer is Scheduled now; completion
     // moves it to Completed / Error once the fence signals.
     cb->status.store(3, std::memory_order_release);  // MTLCommandBufferStatusScheduled
-    if (!pc.sync.scheduled_handlers.empty() && !scheduled_dispatch::late()) {
+    if (!pc.sync.scheduled_handlers.empty()) {
         pc.scheduled = scheduled_dispatch::enqueue(cb, std::exchange(pc.sync.scheduled_handlers, {}));
     }
     {
