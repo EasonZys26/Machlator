@@ -627,7 +627,7 @@ class StoreTab(
             }
         }
         if (names.isEmpty()) return ""
-        return str(R.string.uses_online_play_may_not_work, names.joinToString(", "))
+        return str(R.string.uses_online_play_may_not_work, names.joinToString(listComma()))
     }
 
     /** A game's lines beside its state: the mark, and for a game that may run what its online services mean here. */

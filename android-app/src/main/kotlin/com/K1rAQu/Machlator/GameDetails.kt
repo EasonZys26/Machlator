@@ -43,7 +43,7 @@ class GameDetails(private val activity: Activity) {
                 "\n" + e.netRoot + (if (e.netBase.isEmpty()) "" else "/" + e.netBase))) else emptyList())
             .plus(if (partNames.isEmpty()) emptyList() else listOf(
                 str(R.string.other_programs_of_this_game) to
-                    (partNames.joinToString(", ") + "\n" + if (partsShown) str(R.string.each_has_a_tile_of_its)
+                    (partNames.joinToString(listComma()) + "\n" + if (partsShown) str(R.string.each_has_a_tile_of_its)
                     else str(R.string.the_game_starts_them_from_its))))
             .plus(str(R.string.machlator_s_data_for_this_game) to cache)
             .joinToString("\n\n") { (k, v) -> "$k\n$v" }
