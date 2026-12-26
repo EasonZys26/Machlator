@@ -18,7 +18,7 @@ object L10n {
     private const val KEY_LANGUAGE = "ui_language"
 
     val LANGUAGES: List<Pair<String, String>> = listOf(
-        AUTO to "System / Sistema",
+        AUTO to "System",
         EN to "English",
         ZH_CN to "简体中文",
         PT_BR to "Português (Brasil)",
@@ -26,6 +26,10 @@ object L10n {
         UK to "Українська",
         RU to "Русский"
     )
+
+    /** How the picker names a language: its own name, or for [AUTO] "follow the system" in the interface language. */
+    fun label(code: String): String =
+        if (code == AUTO) str(R.string.follow_system) else LANGUAGES.firstOrNull { it.first == code }?.second ?: code
 
     @Volatile
     var selection: String = AUTO

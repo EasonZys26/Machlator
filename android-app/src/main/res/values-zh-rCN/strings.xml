@@ -26,10 +26,10 @@
     <string name="a_tap_puts_the_game_s">点一下会在屏幕上显示游戏的下一个布局（步行／驾驶、手柄／键盘）。</string>
     <string name="a_tap_switches_what_a_finger">在游戏显示光标时，点一下可切换键鼠布局中手指的作用：光标位于手指下方（触控），或由手指像笔记本触控板那样操控指针（鼠标）。</string>
     <string name="a_test_for_games_that_end">针对因图形芯片卡死而结束的游戏的测试：日志会指出它停在了哪个对象上。请保持“GPU 调试标记”关闭。帧率会降低。</string>
-    <string name="a_test_for_games_whose_frame">针对帧率受几何体限制的游戏（Unity）的测试：GPU 会绕过 CPU 缓存读取网格。请在同一个场景分别开启和关闭此项，对比帧率，并把两份日志都发来。会把缓冲区回读到 CPU 的游戏可能会变慢。</string>
+    <string name="a_test_for_games_whose_frame">针对帧率受几何体限制的游戏（Unity）的测试：GPU 会绕过 CPU 缓存读取网格。请在同一个场景分别开启和关闭此项，对比帧率，并把两份日志都发来。会在 CPU 上回读缓冲区的游戏可能会变慢。</string>
     <string name="a_user_ini_from_an_old">发现了旧版本留下的 user.ini：它会在每次启动时生效，可能与预设冲突。</string>
     <string name="a_windows_game_in_a_wrapper">使用 %1$s 封装层（eON、Cider 或 Wine）的 Windows 游戏：Machlator 不会运行它。</string>
-    <string name="a_windows_game_in_an_eon">使用自带 arm64 转译器的 eON 封装层的 Windows 游戏。它可能可以运行，但对这类游戏的支持仍属实验性。</string>
+    <string name="a_windows_game_in_an_eon">运行在自带 arm64 转译器的 eON 封装层中的 Windows 游戏。它可能可以运行，但对这类游戏的支持仍属实验性。</string>
     <string name="a_windows_game_in_an_wrapper">使用 %1$s 封装层（或 Cider、Wine）的 Windows 游戏：Machlator 不会运行它。发现：%2$s</string>
     <string name="about">关于</string>
     <string name="about_left">" · 约剩 %1$s"</string>
@@ -73,7 +73,7 @@
     <string name="adreno_only_kgsl_max_clock_while">仅限 Adreno（KGSL）。最高频率：游戏显示画面期间，在发热和电池仍允许的范围内，GPU 会保持在最高频率；显存频率持续自适应，游戏停止后该请求会自动结束。保持唤醒：GPU 从不休眠，其频率控制会被关闭（即早期版本的 GPU Turbo）。两者都会增加发热，因此手机发烫时会更早降频；可与“关闭”对比。也可在游戏内切换。</string>
     <string name="adrenotools_packages_zip_with_meta_json">adrenotools 包（带 meta.json 的 .zip）：Snapdragon 用的是 Mesa Turnip 和 Qualcomm，Mali 用的是 PanVK。游戏使用哪个驱动，在对应游戏页面的“驱动与着色器”中选择。如果驱动加载失败，游戏会用系统驱动启动，日志会说明原因。</string>
     <string name="affects_people_and_cars_that_spawn" formatted="false">影响新生成的人物和车辆。100%：按游戏原本的设定。</string>
-    <string name="after_a_restart">重启后生效</string>
+    <string name="after_a_restart">重启游戏后生效</string>
     <string name="aim">瞄准</string>
     <string name="aim_with_the_same_finger">用同一根手指瞄准</string>
     <string name="air_dump_of_all_stubs_and">AIR 转储所有桩函数，并做一次紫色屏幕输出测试</string>
@@ -106,7 +106,7 @@
     <string name="another_folder">其他文件夹…</string>
     <string name="another_installation_is_not_finished_yet">还有一项安装尚未完成</string>
     <string name="any_colour_rrggbb">任意颜色，#RRGGBB</string>
-    <string name="app_bundles_levels_deep">%1$s\n.app 应用包，向下查找 %2$s 层…</string>
+    <string name="app_bundles_levels_deep">%1$s\n正在查找 .app 应用包（向下最多 %2$s 层）…</string>
     <string name="app_store_receipt_found">已找到 App Store 收据。</string>
     <string name="appearance">外观</string>
     <string name="apple_silicon_games_on_android">在 Android 上玩 Apple Silicon 游戏</string>
@@ -125,12 +125,12 @@
     <string name="asking_steam_cloud">正在检查 Steam 云…</string>
     <string name="aspect_ratio">宽高比</string>
     <string name="at_half_the_frame_s_size">以半帧尺寸计算：GPU 工作量更少，阴影和粒子会稍显粗糙。</string>
-    <string name="at_its_start_and_while_it">在启动时以及加载关卡时，虚幻引擎 5 会提前构建其保存列表中的每一条图形管线，以及其对象可能需要的每一条管线：成千上万条，其中很多从未被绘制。它们会占用 GPU 驱动的内存，让启动和加载关卡变得漫长而沉重（内存、发热）。开启：管线在第一次被绘制时才构建，内存占用更少、加载时间大幅缩短，但屏幕上新出现的东西可能会晚一点显示。在游戏下次启动时生效。</string>
+    <string name="at_its_start_and_while_it">在启动时以及加载关卡时，虚幻引擎 5 会提前构建其保存列表中的每一条图形管线，以及其对象可能需要的每一条管线：成千上万条，其中很多从未被绘制。它们会占用 GPU 驱动的内存，让启动和关卡加载变得又慢又耗资源（内存、发热）。开启：管线在第一次被绘制时才构建，内存占用更少、加载时间大幅缩短，但屏幕上新出现的东西可能会晚一点显示。在游戏下次启动时生效。</string>
     <string name="at_least_one_core_must_stay">至少要保留一个核心开启</string>
-    <string name="at_start_the_game_process_takes">启动时，游戏进程会把超出 8 GB 手机容量的那部分 RAM 当作 GPU 内存并一直占用；游戏获得的仍是 8 GB 手机的额度。用于内存更大的手机上的内存测试。</string>
+    <string name="at_start_the_game_process_takes">启动时，游戏进程会把超出一台 8 GB 手机内存的那部分 RAM 当作 GPU 内存并一直占用；游戏获得的仍是 8 GB 手机的内存额度。用于内存更大的手机上的内存测试。</string>
     <string name="attack">攻击</string>
     <string name="auto">自动</string>
-    <string name="auto_hudless">Auto-HUDLess</string>
+    <string name="auto_hudless">自动无 HUD 捕获</string>
     <string name="automatic">自动</string>
     <string name="automatic_half_of_the_free_space">"自动：可用空间的一半，4 到 32 GB。 "</string>
     <string name="available_to_the_game_applies_at">游戏可用：%1$s。立即生效；游戏会在下次启动时按此调整线程池大小。</string>
@@ -139,7 +139,7 @@
     <string name="back_to_the_name_and_password">返回账号密码登录</string>
     <string name="back_to_the_standard_one">恢复为标准文件夹</string>
     <string name="back_to_usual">恢复默认值</string>
-    <string name="background">后台</string>
+    <string name="background">后台编译</string>
     <string name="balanced">均衡</string>
     <string name="battery">电池</string>
     <string name="before_an_image_is_used_up">在镜像被消耗之前，会先对它进行完整检查：先核对镜像自身的校验和，再对照发行商签名的哈希值检查每个文件。只要有任何不一致，就不会做任何改动。</string>
@@ -168,7 +168,7 @@
     <string name="switch_join_passes">速度测试：当游戏在新的步骤中继续向同一张画面绘制时，图形芯片会留在同一个渲染通道中，而不是把画面写入内存再读回来。《流放之路 2》每帧大约会这样做十次。请在同一个场景分别开启和关闭此项，比较 FPS，并留意烟雾、雾气和水的边缘。</string>
     <string name="switch_pass_overlap">Arm Mali 的速度测试：图形芯片在仍填充前一个渲染通道的像素时，就同时处理某个渲染通道的形状，前提是这些形状所需的任何内容都不可能来自前一个通道。请在同一个场景分别开启和关闭此项，比较 FPS，并留意是否有形状闪烁或缺失。对其他图形芯片没有影响。</string>
     <string name="switch_compress_mips">Adreno 的速度测试：游戏的计算着色器以多种尺寸写入的画面（辉光、反射、用于隐藏视野外内容的深度），可能会由图形驱动以压缩形式保存在内存中，就像 0.4.35 及之前版本那样。请在同一个场景分别开启和关闭此项，比较 FPS，并留意色块、灯光周围异常的光晕，以及闪烁或缺失的物体。对 Mali 没有影响。</string>
-    <string name="switch_row_loads">速度测试。着色器一次读取一整行的骨骼矩阵和实例数据，而不是逐个数字读取。请在同一个场景分别开启和关闭此项，比较 FPS。首次开启时，着色器会重新构建。</string>
+    <string name="switch_row_loads">速度测试。着色器一次读取一整行的骨骼矩阵和实例数据，而不是逐个数字读取。请在同一个场景分别开启和关闭此项，比较 FPS。开启后第一次启动时，会重新构建着色器。</string>
     <string name="switch_joined_reads">针对用 Direct3D 制作的游戏（《刺客信条：影》）的速度测试。顶点着色器逐个读取一个顶点的相邻数值，每个数值都各自经过一次检查；开启后只检查一次，并把它们一起读入。请在同一位置对比开启和不开启时的 FPS；如果模型看起来破碎或有缺口，请取消勾选。开启后首次启动会重新构建着色器。</string>
     <string name="switch_submit_thread">针对 Turnip 的速度测试。图形驱动从一开始就在自己的线程上把游戏的工作提交给图形芯片，而不是在游戏线程上提交。请在同一位置对比开启和不开启时的 FPS 与处理器负载。</string>
     <string name="switch_checked_access">默认开启：用 Direct3D 制作的游戏（《刺客信条：影》）中，着色器会在开始时一次性读取整个绘制共用的数值——尽管这些数值原本各自都要经过一次缓冲区长度检查；同时，它们带检查的写入开销也更低。这能减轻图形芯片的负担。取消勾选后，着色器会按原来的方式重新构建。如果物体、光照或特效显示异常，请尝试关闭此项。</string>
@@ -200,6 +200,7 @@
     <string name="build_mode">编译：%1$s</string>
     <string name="builds_every_pipeline_the_game_makes">像以前一样，一次性构建游戏生成的所有管线。关闭此项时，游戏在之前的运行中从未用来绘制的管线会等到实际用到时再构建。用于对比加载时间以及较晚出现的新内容。</string>
     <string name="built_into_the_phone">手机内置</string>
+    <string name="bundle_id">应用包 ID（bundle ID）</string>
     <string name="button">按键</string>
     <string name="buttons_and_sticks_standing_on_the">位于该区域上的按键和摇杆仍可正常工作：它只接收没有落在其他控件上的触控。</string>
     <string name="by_address">按地址</string>
@@ -277,7 +278,7 @@
     <string name="colour">颜色</string>
     <string name="command_copied">命令已复制</string>
     <string name="compile_now">立即编译</string>
-    <string name="compiled_cache_the_pso_library_stays">已编译缓存（%1$s）：PSO 库会保留，预热时会重新构建已编译缓存</string>
+    <string name="compiled_cache_the_pso_library_stays">已编译缓存（%1$s）：PSO 库会保留，预热时会重新构建缓存</string>
     <string name="compiling_pipelines">正在编译管线</string>
     <string name="compiling_speed_and_heat">编译速度与发热</string>
     <string name="configure">配置</string>
@@ -349,13 +350,13 @@
     <string name="crowds_and_traffic">人群与车流</string>
     <string name="cursor_in_menus_and_on_the">菜单和地图上的光标</string>
     <string name="cut_edges">裁切边缘</string>
-    <string name="cut_edges_right_proportions_but_the">裁切边缘：比例正确，但画面顶部和底部以及游戏在那里显示的内容会丢失。拉伸：所有内容都能看到，但会比本应更宽。</string>
-    <string name="d_all_d" formatted="false">%d%%（共 %d%%）</string>
-    <string name="d_cached_d_new_d_translated" formatted="false">%d 个来自缓存 + %d 个新增，%d 个已翻译</string>
+    <string name="cut_edges_right_proportions_but_the">裁切边缘：比例正确，但画面顶部和底部会被裁掉，游戏原本显示在那里的内容也会丢失。拉伸：所有内容都能看到，但画面会比应有的更宽。</string>
+    <string name="d_all_d" formatted="false">%d%%（累计 %d%%）</string>
+    <string name="d_cached_d_new_d_translated" formatted="false">缓存 %d 个 + 新增 %d 个，已翻译 %d 个</string>
     <string name="d_d_ms" formatted="false">%d（%d ms）</string>
-    <string name="queue_d_later">" + %d 个稍后处理"</string>
+    <string name="queue_d_later">" + 另有 %d 个稍后处理"</string>
     <string name="d_first_d_background" formatted="false">优先 %d 个 + 后台 %d 个</string>
-    <string name="d_gfx_d_compute" formatted="false">%d 个图形 + %d 个计算</string>
+    <string name="d_gfx_d_compute" formatted="false">图形 %d 条 + 计算 %d 条</string>
     <string name="d_pad">方向键</string>
     <string name="d_pad_arrows">方向键：箭头</string>
     <string name="d_pad_of_the_gamepad_2">手柄的方向键</string>
@@ -387,7 +388,7 @@
     <string name="deleting">"正在删除 · "</string>
     <string name="deleting_the_downloaded_files">正在删除已下载的文件</string>
     <string name="deleting_the_driver">正在删除 %1$s…</string>
-    <string name="depth_test_off_for_the_screen">对屏幕的绘制关闭深度测试：用于判断黑屏是否由深度测试导致。</string>
+    <string name="depth_test_off_for_the_screen">关闭屏幕绘制的深度测试：用于判断黑屏是否由深度测试导致。</string>
     <string name="details">详情</string>
     <string name="details_2">详情</string>
     <string name="device">设备</string>
@@ -426,7 +427,7 @@
     <string name="downloads">下载</string>
     <string name="downloads_clear">清除</string>
     <string name="downloads_finished">已完成</string>
-    <string name="downloads_foot">来自商店的游戏会依次下载。解包 .dmg 和删除操作会同时进行。</string>
+    <string name="downloads_foot">来自商店的游戏会依次下载。解包 .dmg 和删除操作会与下载同时进行。</string>
     <string name="downloads_now">正在进行</string>
     <string name="downloads_pause_while_the_game_runs">游戏运行时下载会暂停，回到启动器后继续。</string>
     <string name="downloads_queue">队列中：%1$d</string>
@@ -469,7 +470,7 @@
     <string name="every_frame_as_it_was_shown">按显示时的原样记录每一帧，包括生成的帧。不包含屏幕控件和此面板。</string>
     <string name="every_game_keeps_its_own_settings">每个游戏都保留自己的设置和着色器缓存</string>
     <string name="every_new_color_texture_is_cleared">每个新的颜色纹理在创建时都会清零。如果画面杂色变成黑色，说明游戏在写入任何内容之前就读取了纹理。</string>
-    <string name="every_press_is_held_while_the">按住按钮期间，每次按键都会保持按下，就像 Ctrl+C 一样。关闭：一个接一个依次执行。</string>
+    <string name="every_press_is_held_while_the">按住按钮期间，每个按键动作都会保持按下，就像 Ctrl+C 一样。关闭：依次执行。</string>
     <string name="everything_including_the_pso_library_shaders">全部清除，包括 PSO 库（%1$s）：着色器会在游戏里重新记录</string>
     <string name="everything_the_game_has_shown_before">游戏此前展示过的全部内容都会在启动前编译好。这是更新或更换驱动后最漫长的一次启动；游戏运行时无需再编译任何内容。可在启动画面跳过。</string>
     <string name="executable">可执行文件</string>
@@ -491,7 +492,7 @@
     <string name="file_2">（文件：%1$s）</string>
     <string name="file_too_small">%1$s：文件太小</string>
     <string name="files_are_being_deleted_wait">正在删除某个游戏的文件。请在删除完成后安装更新。</string>
-    <string name="filter_files">自有文件</string>
+    <string name="filter_files">自备文件</string>
     <string name="filter_supported">支持</string>
     <string name="find_setting">查找设置</string>
     <string name="finishing">正在完成…</string>
@@ -502,7 +503,7 @@
     <string name="fire_and_aim_lmb">开火与瞄准：鼠标左键</string>
     <string name="fire_and_aim_rt">开火与瞄准：RT</string>
     <string name="first_game_note">从商店下载，解包 .dmg 镜像，选择包含游戏的文件夹，或从电脑上运行游戏。</string>
-    <string name="first_what_the_game_would_stand">先编译会让游戏卡住等待的部分。只做一次。</string>
+    <string name="first_what_the_game_would_stand">先编译那些会让游戏停下来等待的部分。只做一次。</string>
     <string name="floating">浮动</string>
     <string name="floating_stick">浮动摇杆</string>
     <string name="floating_stick_with_run">带奔跑的浮动摇杆</string>
@@ -510,6 +511,7 @@
     <string name="folder">"文件夹： "</string>
     <string name="folder_for_installed_games">已安装游戏的文件夹</string>
     <string name="folder_not_found">找不到文件夹</string>
+    <string name="follow_system">跟随系统</string>
     <string name="for_device_lost_on_adreno_830">用于解决 Adreno 830（骁龙 8 Elite）上的 DEVICE_LOST：索引数超过 6144 的索引绘制会分批发送到 GPU，批与批之间会等待。自动：仅对 Adreno 830 上的 Turnip 开启；开启：对任何驱动开启，包括高通的驱动。速度会略慢。</string>
     <string name="for_games_without_a_separate_picture">适用于没有独立场景画面的游戏：在帧中找出 HUD，使其不会随视角移动而滑动。</string>
     <string name="for_gpu_crashes_device_lost_marks">用于 GPU 崩溃（DEVICE_LOST）：在 GPU 上标记每个渲染通道、调度和绘制调用，让日志能指出崩溃的那一次及其缓冲区。会更慢。只有这个开关能开启标记：崩溃后重新启动不会自动开启。</string>
@@ -530,13 +532,13 @@
     <string name="frames_between_the_game_s_own">在游戏自身帧之间插入的帧：动作更流畅，延迟增加一个游戏帧。</string>
     <string name="frames_go_to_the_screen_without">帧会直接送到屏幕，不等待屏幕刷新（无垂直同步，无撕裂）。</string>
     <string name="frames_inserted_between_the_game_s">在游戏帧之间插入的帧，由两种引擎之一生成。LSFG（Lossless Scaling 3.1）：其着色器来自你自己的 Lossless.dll（位于通过 Steam 安装的 Lossless Scaling 程序文件夹中），该文件不包含在本应用内。FSR 3.1（AMD）：内置，不需要文件，但只有在游戏使用 MetalFX 超分时才能工作（它的运动矢量正是来自那里）。</string>
-    <string name="free">"可用空间： "</string>
+    <string name="free">可用空间：</string>
     <string name="free_2">" · 可用： "</string>
     <string name="free_and_open_source_machlator_contains">免费且开源。Machlator 不包含任何游戏文件：你游玩的是自己拥有的游戏副本。</string>
     <string name="free_needed_choose_another_folder_with">可用空间：%1$s，需要：%2$s。请通过“其他文件夹…”选择其他文件夹，或腾出一些空间。</string>
     <string name="free_room">可用 %1$s</string>
     <string name="freed">，已释放 %1$s</string>
-    <string name="friends_see_it_while_steam_for">当“Steam 游戏功能”正在运行（即通过 Steam 启动的游戏）时，好友会看到你的在线状态。</string>
+    <string name="friends_see_it_while_steam_for">当“Steam 游戏功能”正在运行（即游戏通过 Steam 启动）时，好友会看到你的在线状态。</string>
     <string name="from_a_file">" · 来自文件"</string>
     <string name="from_cache">来自缓存</string>
     <string name="fsr_3_1_and_sgsr_2">FSR 3.1 和 SGSR 2 会在游戏运行 MetalFX 后出现在这里：如果游戏的图形设置里有 MetalFX，请开启它。</string>
@@ -546,7 +548,7 @@
     <string name="fsr_3_1_mode">FSR 3.1 模式</string>
     <string name="fsr_3_1_mode_about">质量：每个像素使用更多采样，细小细节的闪烁更少，GPU 的工作量略多一些。渲染分辨率保持不变。</string>
     <string name="fsr_3_1_sharpness">FSR 3.1 锐度</string>
-    <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite 是供使用 MetalFX 的游戏使用的超分器。安装这些文件后，它的神经网络会在手机的 NPU 上运行，而不是 GPU；请在游戏页面的“画面”下或游戏内开启该选项。这些文件由高通提供，不包含在应用内。可以安装多个版本，但同时只有一个在使用。从文件安装：包含 QNN 库的压缩包（.tzst、.tar、.zip、.aar），需对应你芯片的 NPU 版本；请仅从你信任的来源获取，其代码会在应用内运行。</string>
+    <string name="fsr_4_lite_is_an_upscaler">FSR 4 Lite 是供使用 MetalFX 的游戏使用的超分器。安装这些文件并在游戏页面的“画面”下或游戏内开启该选项后，它的神经网络会在手机的 NPU 上运行，而不是 GPU。这些文件由高通提供，不包含在应用内。可以安装多个版本，但同时只有一个在使用。从文件安装：包含 QNN 库的压缩包（.tzst、.tar、.zip、.aar），需对应你芯片的 NPU 版本；请仅从你信任的来源获取，其代码会在应用内运行。</string>
     <string name="fsr_4_lite_on_the_npu">在 NPU 上运行 FSR 4 Lite：高通库的所有消息都会写入日志，而不仅仅是警告。适用于 FSR 4 Lite 无法在 NPU 上启动的情况。</string>
     <string name="fsr_4_lite_on_the_npu_2">在 NPU 上运行 FSR 4 Lite</string>
     <string name="fsr_4_lite_runs_on_the">FSR 4 Lite 正在 GPU 上运行：本机芯片没有可供它使用的 NPU。</string>
@@ -605,7 +607,7 @@
     <string name="gfx_hint_a_little_closer_than_full">比完整距离略近</string>
     <string name="gfx_hint_a_quarter_of_the_leaves">每丛灌木和每棵树的叶子只绘制四分之一：明显光秃，GPU 负担最小</string>
     <string name="gfx_hint_as_the_game_set_it">按游戏自身的设置</string>
-    <string name="gfx_hint_as_the_game_set_it_after">按游戏自身的设置（选过更低的档位后：从下次启动起生效）</string>
+    <string name="gfx_hint_as_the_game_set_it_after">按游戏自身的设置（选过更低的档位后，从下次启动起生效）</string>
     <string name="gfx_hint_as_the_game_set_it_up">按游戏自身的设置：最远 12 km</string>
     <string name="gfx_hint_everything_but_contact_shadows">除接触阴影外全部保留</string>
     <string name="gfx_hint_far_rocks_towers_and_islands_load">远处的岩石、塔和岛屿在 1 km 以内加载（游戏：最远 12 km）</string>
@@ -615,7 +617,7 @@
     <string name="gfx_hint_grass_bushes_and_trees_cast">草、灌木和树不投射阴影</string>
     <string name="gfx_hint_half_a_mip_level_coarser_a">mip 级别粗半级：画面略柔和</string>
     <string name="gfx_hint_half_of_the_leaves">每丛灌木和每棵树的叶子只绘制一半</string>
-    <string name="gfx_hint_mips_that_fit_the_screen_without">与屏幕匹配的 mip：不计入游戏开启超分器时额外增加的锐化（最多调细 2-3 级）；未启用超分器时没有变化</string>
+    <string name="gfx_hint_mips_that_fit_the_screen_without">与屏幕匹配的 mip：不采用游戏开启超分器时额外增加的锐化（最多把纹理调细 2-3 级）；未启用超分器时没有变化</string>
     <string name="gfx_hint_no_ambient_occlusion_and_no_bounced">无环境光遮蔽，也无反弹光，画面扁平：约 −4.7 ms</string>
     <string name="gfx_hint_no_ambient_occlusion_ssao_about_2">无环境光遮蔽（SSAO）：约 −2.7 ms</string>
     <string name="gfx_hint_no_ambient_occlusion_ssao_and_no">无环境光遮蔽（SSAO），也无远处的反弹光：约 −3.2 ms</string>
@@ -630,7 +632,7 @@
     <string name="gfx_hint_nothing_casts_a_shadow">没有任何物体投射阴影，全部受光</string>
     <string name="gfx_hint_objects_disappear_at_30_of_their">物体在自身距离的 30% 处消失</string>
     <string name="gfx_hint_objects_disappear_at_half_their_distance">物体在自身距离的一半处消失</string>
-    <string name="gfx_hint_only_heroes_and_monsters">只有英雄和怪物投射阴影；墙壁、岩石和植物不投射</string>
+    <string name="gfx_hint_only_heroes_and_monsters">只有主角和怪物投射阴影；墙壁、岩石和植物不投射</string>
     <string name="gfx_hint_only_the_simple_distant_fog_it">只保留简单的远景雾（不带来额外开销）：约 −6.5 ms</string>
     <string name="gfx_hint_plants_cast_a_thinner_shadow">植物的阴影只用其一半的叶子生成</string>
     <string name="gfx_hint_simple_models_four_times_closer_characters">简化模型的启用距离缩短为原来的 1/4，角色模型简化一级</string>
@@ -642,7 +644,7 @@
     <string name="gfx_hint_t_80_of_the_distance">80% 距离</string>
     <string name="gfx_hint_taa_without_the_game_s_sharpening">TAA 但不启用游戏自带的锐化通道：720p 下每帧约 −0.3 ms GPU 时间；锐化交给超分器</string>
     <string name="gfx_hint_textures_one_mip_level_coarser_than">纹理比屏幕所需粗一级 mip：内存传输量最小，近看明显更柔和</string>
-    <string name="gfx_hint_the_game_s_temporal_anti_aliasing">游戏自带的时域抗锯齿及其锐化（游戏的变量没有其他模式可选）</string>
+    <string name="gfx_hint_the_game_s_temporal_anti_aliasing">游戏自带的 TAA（时域抗锯齿）及其锐化（游戏内没有其他抗锯齿模式可选）</string>
     <string name="gfx_hint_the_models_own_distances">模型自身的距离</string>
     <string name="gfx_hint_three_quarters_of_the_leaves">每丛灌木和每棵树的叶子绘制四分之三</string>
     <string name="gfx_hint_weather_as_the_game_set_it">按游戏自身的设置；从下次启动游戏起生效</string>
@@ -656,7 +658,7 @@
     <string name="gfx_level_low">低</string>
     <string name="gfx_level_lowest">最低</string>
     <string name="gfx_level_medium">中</string>
-    <string name="gfx_level_moving">仅英雄与怪物</string>
+    <string name="gfx_level_moving">仅主角与怪物</string>
     <string name="gfx_level_no_plants">不含植物</string>
     <string name="gfx_level_off">关</string>
     <string name="gfx_level_plus_0_5">+0.5</string>
@@ -682,7 +684,7 @@
     <string name="given_to_this_game_when_it" formatted="false">启动时传给此游戏的参数，与 Steam 的启动选项相同。含空格的值请加引号。%command% 之前的 NAME=value 用于设置环境变量。可用的选项取决于游戏本身。</string>
     <string name="gives_no_mac_files_of_this">%1$s 未提供此游戏的 Mac 文件</string>
     <string name="gog_did_not_renew_the_sign">"GOG 未能续期登录： "</string>
-    <string name="gog_has_no_mac_build_of">GOG 没有可逐文件安装的该游戏 Mac 版本（只有安装包，或者根本没有）。</string>
+    <string name="gog_has_no_mac_build_of">GOG 没有这款游戏可供逐文件安装的 Mac 版本（只有安装包，或者根本没有）。</string>
     <string name="good">良好</string>
     <string name="gpu_advice_noconform">为该游戏开启 Turnip 标志“noconform”。</string>
     <string name="gpu_advice_other_build">试试该驱动的其他构建版本。</string>
@@ -742,11 +744,12 @@
     <string name="hud_background">HUD 下方的背景</string>
     <string name="hud_background_note">关闭后只保留数字，并带深色描边，在明亮的画面上也能看清。</string>
     <string name="hud_batteries">手机里的电池</string>
-    <string name="hud_batteries_note">用于计算瓦数。“自动”会自行判断；如果数值只有应有值的一半，请选择“两块”。接上充电器时，“+”表示充入电池的功率，“−”表示电池反过来向充电器补充的功率，“bypass”表示手机绕过电池运行。</string>
+    <string name="hud_batteries_note">用于计算瓦数。“自动”会自行判断；如果数值只有应有值的一半，请选择“两块”。接上充电器时，“+”表示充入电池的功率，“−”表示电池反过来向充电器补充的功率，“旁路供电”表示手机绕过电池运行。</string>
     <string name="hud_batteries_one">一块</string>
     <string name="hud_batteries_two">两块</string>
     <string name="hud_battery">电池电量</string>
     <string name="hud_battery_temp">电池温度</string>
+    <string name="hud_bypass">旁路供电</string>
     <string name="hud_clock">时钟</string>
     <string name="hud_column">一列显示</string>
     <string name="hud_cpu_load">CPU 负载</string>
@@ -801,7 +804,7 @@
     <string name="in_menus">菜单内</string>
     <string name="in_one_pass_made_for_phone">%1$s×%2$s → %3$s×%4$s，单通道完成，专为手机 GPU 打造。</string>
     <string name="in_the_background">后台</string>
-    <string name="in_the_game_graphics_resolution_scaling">游戏内：图形 → 分辨率缩放 = AMD FSR 3，然后帧生成 = FSR 3。若使用 MetalFX 或 FSR 2 超分，帧生成器拿不到帧尺寸，它生成的额外帧只会是复制帧。这两帧的节奏由游戏自行控制。只要有帧生成在运行，系统允许时就会请求屏幕使用其最高刷新率。</string>
+    <string name="in_the_game_graphics_resolution_scaling">游戏内：图形 → 分辨率缩放 = AMD FSR 3，然后帧生成 = FSR 3。若使用 MetalFX 或 FSR 2 超分，帧生成器拿不到帧尺寸，它生成的额外帧只会是重复帧。游戏会自行控制这两帧的节奏。只要有帧生成在运行，系统允许时就会请求屏幕使用其最高刷新率。</string>
     <string name="in_the_game_s_own_files">在游戏自己的文件中</string>
     <string name="in_this_image_is_built_for">此镜像中的 %1$s 仅为 %2$s 构建（搭载 Intel 处理器的 Mac）。Machlator 运行的是为 Apple Silicon（arm64）构建的游戏。此镜像未被改动。</string>
     <string name="in_use">使用中</string>
@@ -890,8 +893,8 @@
     <string name="kind_of_run">运行类型</string>
     <string name="language">语言</string>
     <string name="language_pack">语言包</string>
-    <string name="last">上次</string>
-    <string name="last_5_s_waits">最近 5 秒：等待</string>
+    <string name="last">上次编译</string>
+    <string name="last_5_s_waits">最近 5 秒：等待次数</string>
     <string name="last_lines">最后几行</string>
     <string name="launch_options">启动选项</string>
     <string name="launcher_closes_for_a_minute">启动器会关闭一分钟。下载会暂停，然后再继续。</string>
@@ -937,7 +940,7 @@
     <string name="logs_and_diagnostics">日志与诊断</string>
     <string name="logs_every_fault_the_game_s">记录游戏自身处理程序捕获的每个故障（适用于崩溃处理程序会卡死的游戏）。</string>
     <string name="logs_section_note">启动器日志、清理</string>
-    <string name="look">视角</string>
+    <string name="look">外观</string>
     <string name="look_before_a_game_starts">启动游戏前检查</string>
     <string name="look_before_a_game_starts_note">当 Steam 上有更新的版本时，启动器会询问是更新还是开始游玩。未经你同意不会下载任何内容。</string>
     <string name="look_sensitivity">视角灵敏度</string>
@@ -945,7 +948,7 @@
     <string name="looking_for_games">正在查找游戏</string>
     <string name="looking_for_games_that_run_here">正在查找可在此运行的游戏：%1$s / %2$s…</string>
     <string name="lossless_dll_handed_over">Lossless.dll 已交给游戏</string>
-    <string name="lossless_dll_is_installed_in_components">Lossless.dll 已安装在“组件”中</string>
+    <string name="lossless_dll_is_installed_in_components">Lossless.dll 已安装在“设置 → 驱动与组件”中</string>
     <string name="lossless_dll_not_chosen_frame_generation">未选择 Lossless.dll：帧生成（LSFG）不可用</string>
     <string name="low_latency">低延迟</string>
     <string name="low_latency_2">低延迟</string>
@@ -953,7 +956,7 @@
     <string name="lsfg_lossless_scaling_3_1_inserts">LSFG（Lossless Scaling 3.1）会在游戏的帧之间插入帧。它的着色器来自你自己的 Lossless.dll，即通过 Steam 安装的 Lossless Scaling 程序文件夹中的文件；该文件并不属于本应用。</string>
     <string name="lsfg_mode">LSFG 模式</string>
     <string name="lsfg_multiplier">LSFG 倍率</string>
-    <string name="lsfg_needs_a_lossless_dll_chosen">LSFG 需要先在启动器（组件）中选择 Lossless.dll，然后才能启动游戏</string>
+    <string name="lsfg_needs_a_lossless_dll_chosen">LSFG 需要先在启动器的“设置 → 驱动与组件”中选择 Lossless.dll，然后才能启动游戏</string>
     <string name="lsfg_needs_a_lossless_dll_chosen_2">LSFG 需要先在启动器中选择 Lossless.dll，然后才能启动游戏</string>
     <string name="mac_games_built_for_apple_silicon">为 Apple Silicon 构建的 Mac 游戏，无需 CPU 模拟即可在你的手机上运行。</string>
     <string name="mac_s_network_address">Mac 的网络地址</string>
@@ -962,17 +965,17 @@
     <string name="machlator_s_data_for_this_game">Machlator 为此游戏保存的数据</string>
     <string name="machlator_s_logs_and_shader_dumps">未找到 Machlator 的日志和着色器转储。</string>
     <string name="machlator_s_logs_and_shader_dumps_2">Machlator 的日志和着色器转储（%1$s）。游戏的文件、存档、设置和着色器缓存都会保留。</string>
-    <string name="machlator_s_run_logs_and_shader">各游戏日志文件夹中 Machlator 的运行日志和着色器转储，以及应用自身的日志。游戏、存档、设置和着色器缓存均不会受影响。</string>
+    <string name="machlator_s_run_logs_and_shader">将清理各游戏日志文件夹中 Machlator 的运行日志和着色器转储，以及应用自身的日志。游戏、存档、设置和着色器缓存均不会受影响。</string>
     <string name="macro">宏</string>
     <string name="macro_one_after_another">宏：依次执行</string>
     <string name="main">（主程序）</string>
     <string name="mali_drivers_note">本机配备 Mali GPU：目前游戏在它上面只能部分运行。如果游戏在场景出现时就退出，可以试试 PanVK 驱动。这些驱动由各自的作者提供，属于实验性内容；请获取 adrenotools 格式的包，并在此处安装。</string>
     <string name="map">地图</string>
     <string name="marked_buttons">带标记的按键</string>
-    <string name="marked_buttons_only_while_a_button">“带标记的按键”：仅在按住标记为“按住或锁定按钮时使用陀螺仪”的按键时生效，例如瞄准键。连接手柄时：按住其左扳机键期间生效。如果手柄自带陀螺仪，就使用它自己的陀螺仪；如果视角自行漂移，请把手柄放下两秒钟，它会重新找到静止位置。</string>
+    <string name="marked_buttons_only_while_a_button">“带标记的按键”：仅在按住开启了“按住或锁定按钮时使用陀螺仪”的按键时生效，例如瞄准键。连接手柄时：按住其左扳机键期间生效。如果手柄自带陀螺仪，就使用它自己的陀螺仪；如果视角自行漂移，请把手柄放下两秒钟，它会重新找到静止位置。</string>
     <string name="max_clock">最高频率</string>
-    <string name="max_clock_the_highest_clock_heat">最高频率：发热所允许的最高频率。保持唤醒：GPU 永不休眠。两者都会更热。</string>
-    <string name="may_need_a_restart">可能需要重启</string>
+    <string name="max_clock_the_highest_clock_heat">最高频率：发热所允许的最高频率。保持唤醒：GPU 永不休眠。这两种模式都会更热。</string>
+    <string name="may_need_a_restart">可能需要重启游戏</string>
     <string name="mb_2">" MB"</string>
     <string name="mb_3">%1$s MB</string>
     <string name="mb_s">" MB/s"</string>
@@ -1069,7 +1072,7 @@
     <string name="none">无</string>
     <string name="normally_what_the_game_draws_for">通常，游戏首次绘制的内容会在后台编译，稍后才会出现。开启：在编译完成之前，画面会定格不动。可用于对比，或在某些内容一直缺失时使用。在游戏内也可以切换。</string>
     <string name="not_a_64_bit_library">%1$s：不是 64 位库</string>
-    <string name="not_an_address_six_pairs_of">不是有效的地址：应为六组由 0-9 / a-f 组成的字符对，例如 a4:83:e7:12:34:56。</string>
+    <string name="not_an_address_six_pairs_of">地址无效：应为六组 0-9 / a-f 字符对，例如 a4:83:e7:12:34:56。</string>
     <string name="not_an_elf_library">%1$s：不是 ELF 库</string>
     <string name="not_checked">未检查</string>
     <string name="not_checked_yet_installing_checks_it">尚未检查：安装时会检查</string>
@@ -1126,11 +1129,11 @@
     <string name="on_by_default_for_this_game">此游戏默认开启：Turnip 的 LRZ（一种早期深度测试）处于关闭状态，因为开启它会让图形芯片卡死、游戏退出。取消勾选可与其他版本的 Turnip 对比。对高通驱动无效。</string>
     <string name="on_by_default_no_man_s">默认开启。《无人深空》：反射和环境光所依据的贴图分两半绘制，每帧画一半，速度更快。取消勾选后，游戏会按原本的要求每帧完整绘制这张贴图，可对比反射效果和速度。</string>
     <string name="on_by_default_no_man_s_2">默认开启。《无人深空》：游戏在复制每张纹理后不会停下来等待 GPU，因此世界加载时的卡顿更少。如果纹理显示异常，可取消勾选，让它像之前一样等待，再进行对比。</string>
-    <string name="on_by_default_no_man_s_3">默认开启。《无人深空》在设置了纹理大小上限时：游戏在 GPU 上绘制并压缩纹理，超过上限的纹理会被跳过，因此世界加载时的卡顿更短。如果飞船、生物或建筑的纹理异常，请取消勾选并对比。</string>
-    <string name="on_by_default_opengl_errors_go">默认开启：OpenGL 错误会写入日志。取消勾选可查看收集这些错误是否影响速度。</string>
+    <string name="on_by_default_no_man_s_3">默认开启。《无人深空》在设置了纹理大小上限时：游戏在 GPU 上绘制并压缩纹理，超过上限的纹理会被跳过，因此世界加载时的卡顿时间更短。如果飞船、生物或建筑的纹理异常，请取消勾选并对比。</string>
+    <string name="on_by_default_opengl_errors_go">默认开启：OpenGL 错误会写入日志。取消勾选可对比收集这些错误是否影响速度。</string>
     <string name="on_by_default_our_fast_allocator">默认开启：我们为 Turnip 的小块内存提供的快速分配器，能更快地构建着色器和管线。如果游戏崩溃，可取消勾选进行对比。对高通驱动无效：它始终使用 Android 自带的分配器。</string>
     <string name="on_by_default_the_graphics_chip">默认开启：图形芯片会告诉游戏哪些物体被其他物体遮挡，从而不必绘制它们。如果图形芯片卡死，可取消勾选进行对比；此时游戏会绘制更多内容，速度可能变慢。</string>
-    <string name="on_by_default_turnip_adreno_8xx">默认开启（Turnip、Adreno 8xx）：像素着色器会保留辅助像素，直到最后一次纹理读取完成之后。原版 Turnip 会更早结束这些辅助像素，之后的读取会让图形芯片失去响应（《生化危机：村庄》开始新游戏时）。取消勾选可进行对比。切换后着色器会重新编译一次。对高通驱动无效。</string>
+    <string name="on_by_default_turnip_adreno_8xx">默认开启（Turnip、Adreno 8xx）：像素着色器会保留辅助像素，直到最后一次纹理读取完成之后。原版 Turnip 会更早停止这些辅助像素，之后的读取会让图形芯片失去响应（《生化危机：村庄》开始新游戏时）。取消勾选可进行对比。切换后着色器会重新编译一次。对高通驱动无效。</string>
     <string name="on_by_default_unreal_engine_4">默认开启。虚幻引擎 4 和 5：引擎自身的图形对象会像在 Mac 上一样被释放，因此它清楚纹理占用了多少内存，并让纹理保持清晰。用 nxnative 打包的游戏也会以同样方式释放旧纹理。如果游戏开始崩溃，可取消勾选并对比。</string>
     <string name="on_screen_controls">屏幕控件</string>
     <string name="on_screen_controls_a_usb_bluetooth">屏幕控件。USB / 蓝牙手柄会被自动识别，并隐藏屏幕控件。</string>
@@ -1146,12 +1149,12 @@
     <string name="only_from_library">仅从游戏库移除</string>
     <string name="only_the_app_is_deleted">只会删除 .app：%1$s</string>
     <string name="only_what_changed_is_downloaded">只下载发生变化的部分。游戏更新期间无法启动。</string>
-    <string name="only_with_machlator_sparse_heaps_every">仅在启用 MACHLATOR_SPARSE_HEAPS 时：游戏内存每次变化都会等待图形芯片完成工作。速度较慢；用于测试最终以图形芯片卡死结束的游戏。</string>
+    <string name="only_with_machlator_sparse_heaps_every">仅在启用 MACHLATOR_SPARSE_HEAPS 时：游戏内存每次变化都会等待图形芯片完成工作。速度较慢；用于测试最终会让图形芯片卡死的游戏。</string>
     <string name="only_with_machlator_sparse_heaps_memory">仅在启用 MACHLATOR_SPARSE_HEAPS 时：堆曾经获得的内存会保留到该堆消失，与之前相同。占用更多内存；画面异常时可用来对比。</string>
     <string name="opacity">不透明度</string>
-    <string name="opengl_games_the_driver_builds_a">OpenGL 游戏：驱动会在首次用新管线绘制之前将其完整构建好，而不是在游戏运行过程中由单独的着色器拼出来。新内容出现时可能有短暂停顿。供图形芯片在世界加载时卡死的游戏（《巫师》）对比使用。</string>
-    <string name="opens_the_android_keyboard_for_the">为游戏的文本输入框（如名称、聊天）打开 Android 键盘。它可以移动、调整大小和更换样式，但每个布局都会保留它。</string>
-    <string name="opens_the_settings_in_the_game">在游戏内打开设置。它可以移动、调整大小和更换样式，但每个布局都会保留它。</string>
+    <string name="opengl_games_the_driver_builds_a">OpenGL 游戏：驱动会在首次用新管线绘制之前将其完整构建好，而不是在游戏运行过程中由单独的着色器拼出来。新内容出现时可能有短暂停顿。对于世界加载时图形芯片会卡死的游戏（《巫师》），可用于对比。</string>
+    <string name="opens_the_android_keyboard_for_the">为游戏的文本输入框（如名称、聊天）打开 Android 键盘。这个按钮可以移动、调整大小和更换样式，但每个布局都会保留它。</string>
+    <string name="opens_the_settings_in_the_game">在游戏内打开设置。这个按钮可以移动、调整大小和更换样式，但每个布局都会保留它。</string>
     <string name="other_programs_of_this_game">此游戏的其他程序</string>
     <string name="out_of_range_vertex_and_buffer">越界的顶点读取和缓冲区读取会返回零，而不会让 GPU 崩溃。速度略慢。</string>
     <string name="over_the_local_network">通过局域网</string>
@@ -1266,7 +1269,7 @@
     <string name="remember_the_choice_it_can_be">记住所选（可在此界面中更改）</string>
     <string name="remove_2">移除</string>
     <string name="remove_and_delete">移除并删除</string>
-    <string name="remove_and_delete_deletes_the_files">%1$s\n\n“移除并删除”会删除此次下载带进来的文件：\n%2$s\n（如果这个文件夹是此次下载创建的，则会删除整个文件夹；其中的其他文件不受影响）\n\n“移除但保留文件”只会把此次下载从列表中删去。</string>
+    <string name="remove_and_delete_deletes_the_files">%1$s\n\n“移除并删除”会删除此次下载带进来的文件：\n%2$s\n（如果这个文件夹是此次下载创建的，则整个文件夹都会被删除；否则只删除此次下载带进来的文件，文件夹中原本就有的其他文件不受影响）\n\n“移除但保留文件”只会把此次下载从列表中删去。</string>
     <string name="remove_from_library">从游戏库移除</string>
     <string name="remove_from_the_list">从列表中移除？</string>
     <string name="remove_keep_the_files">移除但保留文件</string>
@@ -1282,7 +1285,7 @@
     <string name="report_a_ray_tracing_gpu_apple">将 GPU 报告为支持光线追踪的型号（Apple M3）</string>
     <string name="reset">重置</string>
     <string name="reset_all">全部重置</string>
-    <string name="reset_all_ask">恢复为常规数值？</string>
+    <string name="reset_all_ask">恢复默认值？</string>
     <string name="reset_all_note">存档、控件布局和启动选项保持不变。</string>
     <string name="reset_layout_note">布局会恢复为创建它时所用的模板；你对它的所有更改都会丢失。</string>
     <string name="reset_layout_question">重置“%1$s”？</string>
@@ -1390,7 +1393,7 @@
     <string name="sign_out">退出登录</string>
     <string name="sign_out_account">退出账号</string>
     <string name="sign_out_of">要退出 %1$s 吗？</string>
-    <string name="signed_in_asking_steam_for_the">已登录；正在向 Steam 请求该游戏的票据…</string>
+    <string name="signed_in_asking_steam_for_the">已登录；正在向 Steam 请求该游戏的游玩凭证…</string>
     <string name="signed_in_ready_for_games">已登录，可以开始游戏了</string>
     <string name="signed_out">未登录</string>
     <string name="signing_in_to_steam">正在登录 Steam…</string>
@@ -1405,11 +1408,11 @@
     <string name="skip_compiling">跳过编译</string>
     <string name="skipped">已跳过。</string>
     <string name="skipping">正在跳过…</string>
-    <string name="skips">跳过</string>
-    <string name="small_file">小文件</string>
+    <string name="skips">跳过绘制</string>
+    <string name="small_file">文件更小</string>
     <string name="smooth">平滑</string>
     <string name="smooth_and_precise_make_small_moves">“平滑”和“精确”会让中心附近的小幅移动更细腻。</string>
-    <string name="smoother_picture_but_the_response_comes">画面更流畅，但响应会晚一个游戏帧，而且帧生成会占用 GPU 时间。第一次用新的 DLL 启动 LSFG 时会翻译着色器（在后台进行，需要几秒钟）。模式：LSFG 的性能 / 质量网络。FSR 3.1 每个游戏帧生成一帧（×3 按 ×2 工作），没有光流缩放或模式选项，当游戏帧率高于屏幕刷新率的一半时不会生成帧，而且游戏界面在移动的背景上可能会闪烁（它看到的是带界面的那一帧）。以上这些也都可以在游戏内切换。</string>
+    <string name="smoother_picture_but_the_response_comes">画面更流畅，但响应会晚一个游戏帧，而且帧生成会占用 GPU 时间。第一次用新的 DLL 启动 LSFG 时会翻译着色器（在后台进行，需要几秒钟）。模式：LSFG 的性能 / 质量神经网络。FSR 3.1 每个游戏帧生成一帧（×3 按 ×2 工作），没有光流缩放或模式选项，当游戏帧率高于屏幕刷新率的一半时不会生成帧，而且游戏界面在移动的背景上可能会闪烁（它看到的是带界面的那一帧）。以上这些也都可以在游戏内切换。</string>
     <string name="some_cache_files_could_not_be">部分缓存文件无法删除</string>
     <string name="some_files_of_the_game_differ">游戏的某些文件与发行商签名的版本不一致（镜像在签名后被改动过，或者已经损坏）。如果你信任这个镜像，请打开“设置 &gt; 安装与下载”中的“即使文件与签名不符也安装”，然后重新安装：这些文件会按镜像中的原样安装，游戏可能没有声音或闪退。</string>
     <string name="something_else_answered_at_this_address">这个地址上响应的是别的东西，不是 Machlator Host。</string>
@@ -1442,11 +1445,11 @@
     <string name="steam_client_not_downloaded">未下载 Steam 客户端</string>
     <string name="steam_client_offer">版本 %1$s 已发布，大小 %2$s。你当前用的是 %3$s。通过 Steam 启动的游戏都经由这个客户端运行。</string>
     <string name="steam_cloud_sync">同步存档</string>
-    <string name="steam_cloud_sync_note">通过 Steam 启动前，较新的存档会从 Steam 云取回；游戏结束时，游戏中的改动会写回 Steam 云。如果两边都有改动，Machlator 会询问要保留哪一份。被替换的副本会留在手机上。关闭：不改动存档。</string>
+    <string name="steam_cloud_sync_note">通过 Steam 启动前，较新的存档会从 Steam 云取回；游戏结束时，改动会写回 Steam 云。如果两边都有改动，Machlator 会询问要保留哪一份。被替换的副本会留在手机上。关闭：不改动存档。</string>
     <string name="steam_cloud_which_saves_to_keep">Steam 云：要保留哪份存档？</string>
     <string name="steam_did_not_answer_in_time">Steam 没有及时响应。请一分钟后再试。</string>
     <string name="steam_did_not_let_in">"Steam 未允许登录： "</string>
-    <string name="steam_drm_free">Steam 免 DRM</string>
+    <string name="steam_drm_free">免 Steam DRM</string>
     <string name="steam_for_games">Steam 游戏功能</string>
     <string name="steam_guard_code">Steam Guard 验证码</string>
     <string name="steam_host">"Steam 主机服务： "</string>
@@ -1504,17 +1507,17 @@
     <string name="switch_host_prologue">默认开启：计算工作会等待处理器写入的数据。不勾选时会省去这一等待，在 Adreno 上可能节省一点时间。如果画面出错，请重新勾选。</string>
     <string name="switch_msaa">默认开启：请求多重采样（MSAA）的游戏会启用 MSAA，画面边缘更平滑。这会消耗内存和图形处理时间。不勾选时，这类画面每个像素只采样一次，与 0.5.95 及更早版本一样。如果画面出错或游戏变慢，可以尝试关闭。你也可以在游戏自带的设置中关闭 MSAA。</string>
     <string name="switch_field_checks">默认开启：源自 Direct3D 的游戏，其着色器只检查一次整条记录是否位于其缓冲区之内，而不是每读取一个数值就检查一次。这能让着色器更短。不勾选时，每个数值都要单独检查，与 0.6.3 及更早版本一样；着色器随后会重新构建。如果物体或光照看起来不对，可以尝试关闭。</string>
-    <string name="switch_empty_fragment">速度测试，仅限 Turnip：对于阴影和深度，图形驱动会省略其中没人读取的颜色、法线和纹理坐标。仅在 0.6.7 中默认自动开启：开启后，《刺客信条：影》的图形芯片故障更多（白色闪屏、崩溃）。</string>
+    <string name="switch_empty_fragment">速度测试，仅限 Turnip：对于阴影和深度，图形驱动会省略其中没人读取的颜色、法线和纹理坐标。仅在 0.6.7 中会自动开启：开启后，《刺客信条：影》的图形芯片故障更多（白色闪屏、崩溃）。</string>
     <string name="switch_a8_format">默认开启：只保存透明度的图片（A8）会得到着色器写入的透明度。不勾选时，它们取到的则是红色通道的值，与 0.5.95 及更早版本一样。如果阴影、文字或烟雾看起来不对，可以尝试关闭。</string>
     <string name="switch_over">切换</string>
     <string name="switch_probe_skip">《赛博朋克 2077》速度测试：超梦（braindance）中额外的隐藏视图不再绘制。请留意是否出现反射或光照缺失。</string>
     <string name="switch_sg_fence_drop">Turnip 速度测试：着色器会跳过同一组线程内部的内存等待，因为驱动本来就会保证这组线程的顺序。提升不大。着色器会重新构建。</string>
     <string name="switch_to_branch">切换到“%1$s”？</string>
-    <string name="switch_to_branch_note">只会下载有差异的文件，并放入同一个文件夹。在一个版本里制作的存档可能无法在另一个版本中打开：请先复制一份（存档）。</string>
+    <string name="switch_to_branch_note">只会下载有差异的文件，并放入同一个文件夹。在一个版本里制作的存档可能无法在另一个版本中打开：请先在“存档”中复制一份。</string>
     <string name="system">系统</string>
     <string name="system_2">系统</string>
     <string name="system_3">系统</string>
-    <string name="system_adreno_driver_only_shaders_read">系统 Adreno 驱动和 Mali：着色器按地址读取常量缓冲区，而不是 uniform 缓冲区。在这些驱动上画面异常时，可用此项做 A/B 对比。</string>
+    <string name="system_adreno_driver_only_shaders_read">系统 Adreno 驱动和 Mali 驱动：着色器按地址读取常量缓冲区，而不是 uniform 缓冲区。在这些驱动上画面异常时，可用此项做 A/B 对比。</string>
     <string name="system_driver">系统驱动</string>
     <string name="t_10_s">10 秒</string>
     <string name="t_15_30_sec_the_game_quits">15 / 30 秒：游戏会在计时结束时自动退出，并向日志写入一份报告。</string>
@@ -1536,7 +1539,7 @@
     <string name="test_the_game_s_3d_scene">测试：游戏的 3D 场景每 2×2 像素只计算一种颜色（可变速率着色），因此像素着色器的工作量只有四分之一。边缘和深度保持清晰，表面会变得柔和；菜单、屏幕渲染通道和后处理仍保持完整细节。对比帧率、GPU 负载和画面。着色器会重新编译一次。Adreno 7xx / 8xx。</string>
     <string name="texture_quality">纹理质量</string>
     <string name="textures_in_the_game_s_heap">游戏堆内存中的纹理</string>
-    <string name="textures_the_game_samples_but_never">游戏采样了但从未提供数据的纹理会显示成品红色，而不是黑色。</string>
+    <string name="textures_the_game_samples_but_never">游戏会采样、但从未拿到数据的纹理会显示成品红色，而不是黑色。</string>
     <string name="that_code_did_not_fit_once">这个验证码还是不对，请再试一次。</string>
     <string name="that_did_not_work">没有成功</string>
     <string name="the_account_has_no_add_ons">该账号没有这个游戏的追加内容，游戏也没有语言包。</string>
@@ -1565,19 +1568,19 @@
     <string name="the_download_stops_and_the_files">%1$s\n\n下载已停止，已下载的文件会被删除：\n%2$s</string>
     <string name="the_downloads_list_holds_a_download">下载列表中有一项要下载到此文件夹的任务（%1$s）。请先在下载列表中移除它。</string>
     <string name="the_drive_answered_with_an_input">驱动器返回了输入/输出错误：它无法读取或写入该文件。请检查数据线和端口；如果再次出现，请在电脑上检查驱动器是否有错误。</string>
-    <string name="the_drive_gives_back_other_data">驱动器读回的数据与写入的数据不一致，因此重新下载也没有用。它的文件系统已损坏，或者驱动器或其数据线有故障。请在电脑上检查该驱动器（在 Windows 中：chkdsk 加 /f 参数）或将其格式化，然后继续；也可以把游戏下载到手机的内存中。</string>
+    <string name="the_drive_gives_back_other_data">驱动器读回的数据与写入的数据不一致，因此重新下载也没有用。它的文件系统已损坏，或者驱动器或其数据线有故障。请在电脑上检查该驱动器（在 Windows 中：运行 chkdsk /f）或将其格式化，然后继续；也可以把游戏下载到手机存储中。</string>
     <string name="the_drive_is_connected_for_reading">驱动器是以只读方式连接的。使用 NTFS 时，如果 Windows 没有释放它就会出现这种情况：请在 Windows 中使用“安全删除硬件”，或检查驱动器是否有错误，然后重新连接</string>
     <string name="the_drive_is_not_connected">驱动器未连接</string>
     <string name="the_drive_is_open_for_reading">驱动器当前为只读打开：当文件系统需要检查时，手机会以这种方式打开它。请在电脑上检查该驱动器，然后继续：已下载的内容会保留。</string>
     <string name="the_drive_refused_to_open_the">" 驱动器拒绝打开 %1$s：损坏的条目已被移到游戏文件夹中的 %2$s 文件夹，文件也已重新下载。方便时请在电脑上检查该驱动器。"</string>
-    <string name="the_drive_reported_an_input_output">驱动器报告了输入/输出错误%1$s。它的文件系统可能已损坏（未弹出就拔下驱动器，或写入被中断）。请在电脑上检查该驱动器（在 Windows 中：chkdsk 加 /f 参数），然后继续：已下载的内容会保留。</string>
+    <string name="the_drive_reported_an_input_output">驱动器报告了输入/输出错误%1$s。它的文件系统可能已损坏（未弹出就拔下驱动器，或写入被中断）。请在电脑上检查该驱动器（在 Windows 中：运行 chkdsk /f），然后继续：已下载的内容会保留。</string>
     <string name="the_drive_s_file_system_cannot">驱动器的文件系统无法容纳这么大的文件（FAT32 最大支持 4 GB）。请将驱动器格式化为 exFAT 或 NTFS，或者安装到其他文件夹。</string>
     <string name="the_drive_this_game_is_downloaded">下载这款游戏所用的驱动器未连接。请连接后继续：已下载的内容会保留。</string>
     <string name="the_drive_with_this_game_is">装有这款游戏的驱动器未连接：把它插上，游戏就会恢复</string>
     <string name="the_driver_needs_api_this_device">该驱动需要 API %1$s+，此设备为 %2$s</string>
     <string name="the_driver_s_files_will_be">%1$s\n\n该驱动的文件将从应用存储空间中删除。使用它的游戏会改回系统驱动。</string>
     <string name="the_driver_this_game_runs_on">这款游戏运行时使用的驱动。如果加载失败，游戏会改用系统驱动启动，日志中会说明原因。</string>
-    <string name="the_edge_starts_at_of_the" formatted="false">边缘从范围的 % 处开始</string>
+    <string name="the_edge_starts_at_of_the" formatted="false">边缘判定从范围的 % 处开始</string>
     <string name="the_figure_walks_where_the_left">角色朝左摇杆所指的方向行走：适用于用鼠标游玩的游戏。右摇杆：光标。</string>
     <string name="the_file_and_the_shaders_translated">该文件以及由它翻译得到的着色器将从应用存储空间中删除。在重新选择该文件之前，LSFG 帧生成将不可用。</string>
     <string name="the_file_cannot_be_opened">无法打开该文件</string>
@@ -1614,7 +1617,7 @@
     <string name="the_game_s_compute_work_runs">游戏的计算工作仍像以前一样严格地依次执行，即使在游戏允许并行的地方也是如此。如果画面闪烁或有噪点，可以打开此项进行对比。</string>
     <string name="the_game_s_contents_info_plist">无法从电脑读取游戏的 Contents/Info.plist。</string>
     <string name="the_game_s_files_are_not">在 %1$s 处找不到游戏的文件</string>
-    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分器，但目前还没见到游戏使用它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1 与 SGSR 2 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
+    <string name="the_game_s_files_have_a">游戏的文件带有 MetalFX 超分器，但目前尚未发现游戏使用过它。一旦游戏运行 MetalFX，这里就会出现 FSR 3.1 与 SGSR 2 之间的选择：如果游戏有该选项，请在游戏的图形设置中开启它。</string>
     <string name="the_game_s_files_stay_on">游戏的文件会保留在手机上；之后可以重新添加游戏。</string>
     <string name="the_game_s_folder_could_not">无法写入游戏的文件夹%1$s。</string>
     <string name="the_game_s_folder_is_not">游戏的文件夹不存在</string>
@@ -1625,15 +1628,15 @@
     <string name="the_game_starts_as_soon_as">当前的着色器和管线一完成，游戏就会启动。</string>
     <string name="the_game_starts_signed_in_to">游戏会以已登录该账号的状态启动：这需要网络，并且需要在“商店”标签页中有有效的登录。未登录时，需要网络的游戏不会让你进入。</string>
     <string name="the_game_starts_them_from_its">游戏会从自己的菜单启动它们，所以它们在游戏库中没有磁贴。</string>
-    <string name="the_game_stays_on_the_pc">游戏会保留在电脑上。它在手机上的缓存以及写入手机的文件会被删除。</string>
-    <string name="the_game_waits_for">游戏等待中</string>
+    <string name="the_game_stays_on_the_pc">游戏会保留在电脑上。它在手机上的缓存以及它在手机上写入的文件会被删除。</string>
+    <string name="the_game_waits_for">游戏正在等待</string>
     <string name="the_gamepad_moves_the_cursor_and">手柄会移动光标和视角，并按下按键。</string>
     <string name="the_gamepad_works_as_a_mouse">手柄会作为鼠标和键盘使用。</string>
     <string name="the_gamepad_works_as_a_mouse_2">手柄会作为鼠标和键盘使用，%1$s 是鼠标左键。</string>
     <string name="the_height_stays_the_chosen_render">高度保持所选渲染高度，宽度则跟随宽高比。屏幕：采用此手机或平板自身的比例，画面会铺满屏幕、没有黑边：如果游戏跟随屏幕比例，就能看到真正更宽的视野；如果游戏保持自己的形状，则会放大并裁掉边缘（或拉伸，可在游戏面板中选择）。更宽意味着更多像素和更高的 GPU 负载。使用其他宽高比时，不支持该比例的游戏会显示黑边。全屏也可以在游戏内切换。</string>
     <string name="the_image_and_the_game_s">镜像和游戏文件夹位于不同的存储位置：游戏在安装位置需要完整的空间；消耗镜像只会释放镜像所在位置的空间。</string>
-    <string name="the_image_is_checked_first_then">会先检查镜像。然后删除已安装的版本，并在原位置解包新版本。在此之前游戏无法启动。存档和设置会保留。</string>
-    <string name="the_image_is_compressed_the_game">镜像经过压缩：游戏（%1$s）比镜像（%2$s）更大。消耗镜像只能腾出镜像本身大小的空间，因此多出的差额必须原本就是空闲的。</string>
+    <string name="the_image_is_checked_first_then">会先检查镜像。然后删除已安装的版本，并在原位置解包新版本。在这些步骤完成之前，游戏无法启动。存档和设置会保留。</string>
+    <string name="the_image_is_compressed_the_game">镜像经过压缩：游戏（%1$s）比镜像（%2$s）更大。消耗镜像只能腾出镜像本身大小的空间，因此超出镜像的那部分空间必须原本就是空闲的。</string>
     <string name="the_image_is_encrypted_a_mac">该镜像已加密（Mac 会要求输入密码）：不支持此类镜像。</string>
     <string name="the_image_is_whole_but_this">镜像本身完好，但此版本无法安装它。</string>
     <string name="the_image_must_be_an_ordinary">镜像必须是手机存储或存储卡中的普通文件（解包时会被截断）。请在文件选择器中打开手机存储本身，而不是“下载”或“最近”，并在其中选择文件。\n\n%1$s</string>
@@ -1657,12 +1660,12 @@
     <string name="the_pc_does_not_recognise_this">电脑已不再识别此手机。请重新配对。</string>
     <string name="the_pc_is_not_paired">电脑未配对</string>
     <string name="the_pc_no_longer_shares_the">电脑已不再共享此游戏所在的文件夹。</string>
-    <string name="the_pc_of_this_game_is">此游戏的电脑已不再配对。</string>
+    <string name="the_pc_of_this_game_is">这款游戏所在的电脑已不再配对。</string>
     <string name="the_pc_reported_an_error">电脑报告了一个错误。</string>
     <string name="the_pc_shares_no_folder">电脑没有共享任何文件夹。</string>
     <string name="the_phone_does_not_let_the">手机不允许此应用在该位置读写。该驱动器可能仅以只读方式连接。</string>
-    <string name="the_phone_does_not_let_the_2">手机不允许此应用将此位置作为普通文件打开。请选择手机存储、存储卡或 U 盘中的文件夹。</string>
-    <string name="the_phone_is_hot_compiling_slower">手机发热：正在降低编译速度以便降温（设置：游戏 → 着色器）。</string>
+    <string name="the_phone_does_not_let_the_2">手机不允许此应用以普通文件方式打开这个位置。请选择手机存储、存储卡或 U 盘中的文件夹。</string>
+    <string name="the_phone_is_hot_compiling_slower">手机发热：正在降低编译速度以便降温（可在游戏页面 → “驱动与着色器” → “着色器”中设置）。</string>
     <string name="the_phone_is_hot_held_to_30">手机发热：在降温之前将帧率限制为 30 fps（菜单 → 速度 → 温控保护）</string>
     <string name="the_phone_is_not_on_wi">手机未连接 Wi-Fi：无法找到家庭网络中的电脑。</string>
     <string name="the_phone_is_on_a_mobile">手机当前处于移动数据或按流量计费的网络（热点也算），且已关闭通过此类网络下载。一款游戏可能会用掉你数 GB 的套餐流量。</string>
@@ -1670,14 +1673,14 @@
     <string name="the_program_the_game_starts_with">未找到游戏启动所用的程序，或者商店没有提供该程序，因此无法检查它的处理器类型。</string>
     <string name="the_publisher_says_apple_silicon_the">发行商称支持 Apple silicon，但商店中的文件仅支持 Intel</string>
     <string name="the_recording_did_not_start_the">录制未开始：游戏还没有显示画面。</string>
-    <string name="the_recording_stopped_by_itself_what">录制已自行停止（%1$s）。已录制的内容已保存：%2$s</string>
+    <string name="the_recording_stopped_by_itself_what">录制已自行停止（%1$s）。已录制的部分已保存：%2$s</string>
     <string name="the_release_is_not_newer_than">该发行版并不比当前这份副本新</string>
     <string name="the_release_is_signed_with_another">该发行版的签名密钥与当前这份副本不同：Android 会拒绝安装</string>
     <string name="the_render_size_already_fills_the">渲染尺寸（%1$s×%2$s）已经铺满屏幕：没有可放大的空间。</string>
     <string name="the_room_ran_out_where_the">安装游戏的位置空间不足。</string>
     <string name="the_running_game_s_log_kept">" · 正在运行的游戏日志已保留"</string>
     <string name="the_same_and_fire_smoke_and">同上，再加上虚幻引擎、RE 引擎游戏以及《流放之路 2》的火焰、烟雾和火花：它们首次出现时不会让游戏停下来。其余内容会在游戏需要时再编译。</string>
-    <string name="the_same_test_at_4x4_pixels">同样的测试，但以 4x4 像素进行（像素着色器工作量只有原来的十六分之一）：画面柔和得多，能展现出最多可获得多少提升。优先于 2x2 的测试。</string>
+    <string name="the_same_test_at_4x4_pixels">同样的测试，但按 4×4 像素一组进行（像素着色器工作量只有原来的十六分之一）：画面柔和得多，能看出最多能获得多少提升。优先于 2×2 的测试。</string>
     <string name="the_saves_and_the_game_s">存档和游戏的设置，不包含缓存、日志或登录数据。导入前会先备份当前存档（保留最近 3 份）。同一个文件夹也位于系统“文件”应用的“Machlator”下；其中的文件只能在游戏关闭时修改。</string>
     <string name="the_screen_s_pass_is_cleared">屏幕的渲染通道会被清成品红色：游戏从未在其上绘制过的地方会保持品红色。</string>
     <string name="the_shader_translator_s_warnings_in">在日志中记录着色器翻译器的警告，并将每个此类着色器的 AIR 和 SPIR-V 保存到转储文件夹中。</string>
@@ -1709,7 +1712,7 @@
     <string name="there_is_no_mac_app_app">游戏文件中没有 Mac 应用（.app）</string>
     <string name="thermal_guard">温控保护</string>
     <string name="these_saves_are_from_another_game">"这些存档来自另一款游戏：%1$s（%2$s）。\n\n"</string>
-    <string name="this_copy_is_built_under_another">此副本使用另一个应用名称构建，发行版无法更新它。</string>
+    <string name="this_copy_is_built_under_another">此副本以另一个应用名称构建，正式版本无法更新它。</string>
     <string name="this_file_cannot_be_used">无法使用此文件</string>
     <string name="this_folder_cannot_be_used">无法使用此文件夹</string>
     <string name="this_folder_holds_caches_or_sign">此文件夹存放着缓存或登录数据，不会被重命名</string>
@@ -1731,10 +1734,10 @@
     <string name="this_name_is_reserved_for_caches">此名称保留给缓存、日志或登录数据：%1$s</string>
     <string name="this_phone">" · 本机"</string>
     <string name="this_run">本次运行</string>
-    <string name="this_version_of_the_game_is">此版本的游戏内部实现不同：无法启用游戏自带的游戏手柄操控。手柄会作为鼠标和按键使用。</string>
+    <string name="this_version_of_the_game_is">此版本的游戏内部实现不同：无法启用游戏自带的手柄操控。手柄会作为鼠标和按键使用。</string>
     <string name="thread">线程</string>
     <string name="tilting_the_phone_aims_while_this">按住或锁定此按键时，倾斜手机即可瞄准（设置 → 陀螺仪：“带标记的按键”）。</string>
-    <string name="time_ms" formatted="false">%.1f 毫秒</string>
+    <string name="time_ms" formatted="false">%.1f ms</string>
     <string name="to_change_it_settings_controls">要更改此设置：设置 → 操控</string>
     <string name="today_at">今天，%1$s</string>
     <string name="toggle">切换</string>
@@ -1747,7 +1750,7 @@
     <string name="touch_camera">触控视角</string>
     <string name="touch_camera_mouse">触控视角：鼠标</string>
     <string name="touch_camera_right_stick">触控视角：右摇杆</string>
-    <string name="touch_controls">触控操作</string>
+    <string name="touch_controls">屏幕控件</string>
     <string name="touch_mouse">触控 / 鼠标</string>
     <string name="touch_the_cursor_is_under_the">触控：光标位于手指下方</string>
     <string name="try_again">重试</string>
@@ -1757,7 +1760,7 @@
     <string name="tu_autotune_prefer_gmem">始终使用 GMEM，除非 sysmem 明显更快</string>
     <string name="tu_autotune_prefer_sysmem">始终使用 sysmem，除非 GMEM 明显更快</string>
     <string name="tu_autotune_profiled">在 GPU 上分别测量两种模式下每个渲染通道的耗时，并选择更快的一种</string>
-    <string name="tu_autotune_profiled_imm">与逐通道测量相同，但测量完立即决定</string>
+    <string name="tu_autotune_profiled_imm">与 profiled 相同，但测量完立即决定</string>
     <string name="tu_bos">缓冲区对象日志</string>
     <string name="tu_check_cmd_buffer_status">检查命令缓冲区状态</string>
     <string name="tu_comm">comm 调试</string>
@@ -1861,7 +1864,7 @@
     <string name="waiting_for_wi_fi_downloading_over">正在等待 Wi‑Fi：设置中已关闭通过移动数据或按流量计费的网络下载。</string>
     <string name="waiting_its_turn">排队等待中</string>
     <string name="waits_for_shaders">等待着色器</string>
-    <string name="walks_to_it">随摇杆行走</string>
+    <string name="walks_to_it">走到摇杆所指处</string>
     <string name="watches_the_small_memory_blocks_of">监视运行时和游戏的小块内存：当有东西写入不属于它的内存块时，日志会指出该内存块及其创建者。速度更慢，占用内存更多；适用于每次都在不同位置发生的崩溃。</string>
     <string name="weapon">武器</string>
     <string name="what_is_not_uploaded_yet_goes">尚未上传的内容会在下次启动游戏时上传到云端。</string>
@@ -1898,7 +1901,7 @@
     <string name="with_a_qr_code_from_another">使用另一台设备的二维码</string>
     <string name="with_a_value_set_a_separate">设置数值后，会使用单独的管线缓存文件：首次启动时会重新编译着色器。</string>
     <string name="with_all_games_shown_those_that">显示全部游戏时，无法运行的游戏会标明原因（Intel、Rosetta、Wine、缺少文件）。安装其中任何一款前，都会先重新读取其文件。无法检查的游戏始终会显示。</string>
-    <string name="with_the_shift_layer_on_it">开启 Shift 层后发送</string>
+    <string name="with_the_shift_layer_on_it">开启 Shift 层后改为发送</string>
     <string name="with_the_steam_client_downloaded_a">已下载 Steam 客户端时，通过 Steam 启动的游戏会发现 Steam 已就绪。关闭：这类游戏启动时，Steam 才会登录。</string>
     <string name="without_files_for_this_phone_s">如果没有适用于本机 NPU 的文件，FSR 4 Lite 会改在 GPU 上运行。</string>
     <string name="without_frame_generation_the_next_frame">关闭帧生成后，下一帧只有在 GPU 准备好接收时才会开始：响应更快，但在受限于 GPU 时会少约 6 fps。也可在游戏内切换。</string>
@@ -1909,12 +1912,12 @@
     <string name="works_under_suspicion">可用，但有疑点</string>
     <string name="works_when_graphics_frame_generation_metalfx">当游戏中选择图形 → 帧生成 → MetalFX 时生效。生成的帧不含界面，位于两个真实帧之间，并在新帧之前显示（与 MetalFX 的做法一致）；界面由游戏自己绘制在其上。MetalFX：按游戏的设计意图生成——有 MetalFX 超分器时，使用游戏的运动矢量和深度信息；没有时，依据视角运动。视角：仅依据视角运动（移动的物体会静止不动）。LSFG：在不含界面的帧上生成（需要 Lossless.dll）；上方的倍率可以保持关闭。FSR 3.1：AMD 的帧生成，作用于不含界面的帧，结合游戏的运动矢量和深度信息以及光流生成（使用 MetalFX 超分器时；否则与 MetalFX 相同）。也可在游戏内切换。</string>
     <string name="works_when_metalfx_is_the_upscaler">当游戏图形菜单中选择 MetalFX 作为超分器时生效；当前未使用。</string>
-    <string name="writes_to_the_log_every_10">每 10 秒向日志写入游戏、驱动和 Machlator 的哪些函数占用了 CPU 时间，按线程逐一记录。请在同一处游玩约一分钟，然后发送日志。会消耗几个百分点的 CPU。</string>
+    <string name="writes_to_the_log_every_10">每 10 秒向日志记录游戏、驱动和 Machlator 中哪些函数占用了 CPU 时间，按线程逐一列出。请留在同一场景游玩约一分钟，然后发送日志。会多占用几个百分点的 CPU。</string>
     <string name="writes_what_every_pass_of_the">把下一帧每个渲染通道绘制和读取的内容写入日志（PROBE / PROBETEX 行），用于排查黑屏或画面异常。面板会关闭；画面会卡顿几秒。</string>
-    <string name="yes">是</string>
+    <string name="yes">确定</string>
     <string name="yesterday_at">昨天，%1$s</string>
     <string name="you_have_version">当前已安装 %1$s</string>
-    <string name="your_games_will_be_here">你的游戏中有 Mac 版本的会显示在这里。</string>
+    <string name="your_games_will_be_here">你拥有 Mac 版本的游戏会显示在这里。</string>
     <string name="your_voice_over_the_game_s">在游戏声音之上叠加你的语音。戴耳机时，录音中不会听到手机扬声器的声音。</string>
     <string name="zero_new_textures">将新纹理清零</string>
     <string name="zoom">放大 +</string>

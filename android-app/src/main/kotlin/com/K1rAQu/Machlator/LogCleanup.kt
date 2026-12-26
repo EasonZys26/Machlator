@@ -122,7 +122,7 @@ object LogCleanup {
                     android.app.AlertDialog.Builder(activity)
                         .setTitle(str(R.string.no_logs_to_delete))
                         .setMessage(str(R.string.machlator_s_logs_and_shader_dumps) + busyNote)
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                     return@runOnUiThread
                 }
