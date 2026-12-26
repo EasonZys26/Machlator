@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="follow_system">Система</string>
     <string name="a_disk_image_is_here">Здесь лежит образ диска</string>
     <string name="a_dot_will_remind">Напомнит точка на «%1$s»</string>
     <string name="a_download_into_this_folder_is">В эту папку идёт загрузка (%1$s). Сначала остановите её.</string>
