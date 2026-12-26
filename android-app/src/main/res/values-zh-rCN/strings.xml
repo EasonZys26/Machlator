@@ -1115,7 +1115,7 @@
     <string name="of">%2$s 个中的 %1$s 个</string>
     <string name="of_2">游戏：%1$s</string>
     <string name="of_all_games">所有游戏</string>
-    <string name="of_parts">"（%1$s / %2$s）"</string>
+    <string name="of_parts">（%1$s / %2$s）</string>
     <string name="of_them_are_empty_in_the">%1$s 个在镜像中为空，已被跳过，因此游戏会将它们视为未安装（空的数据文件可能会让游戏在启动时卡住）。</string>
     <string name="off">关闭</string>
     <string name="off_2">关闭</string>

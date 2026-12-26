@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="follow_system">Система</string>
     <string name="a_disk_image_is_here">Тут лежить образ диска</string>
     <string name="a_dot_will_remind">Нагадає крапка на «%1$s»</string>
     <string name="a_download_into_this_folder_is">У цю папку триває завантаження (%1$s). Спочатку зупиніть його.</string>
@@ -527,6 +526,7 @@
     <string name="folder">"Папка: "</string>
     <string name="folder_for_installed_games">Папка для встановлюваних ігор</string>
     <string name="folder_not_found">Папку не знайдено</string>
+    <string name="follow_system">Система</string>
     <string name="for_device_lost_on_adreno_830">Для DEVICE_LOST на Adreno 830 (Snapdragon 8 Elite): indexed draw понад 6144 індекси йде на GPU частинами з очікуванням між ними. «Авто» вмикає це лише для Turnip на Adreno 830; «Увімк» — на будь-якому драйвері, зокрема Qualcomm. Трохи повільніше.</string>
     <string name="for_games_without_a_separate_picture">Для ігор, де немає окремої картинки без HUD: знаходить його в кадрах, щоб він не їздив за камерою.</string>
     <string name="for_gpu_crashes_device_lost_marks">Для падінь GPU (DEVICE_LOST): мітка після кожного проходу, dispatch і draw, і лог називає той, на якому GPU впав, і його буфери. Повільніше. Вмикає їх лише цей перемикач: повторний запуск після падіння їх не вмикає.</string>

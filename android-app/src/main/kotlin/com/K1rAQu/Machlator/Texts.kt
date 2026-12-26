@@ -55,11 +55,14 @@ fun localizedProblem(problem: String, ru: String = "", uk: String = ""): String 
             str(R.string.problem_executable_missing, between("the executable ", " is missing"))
         problem.endsWith(" is not a Mach-O executable") ->
             str(R.string.problem_not_mach_o, problem.removeSuffix(" is not a Mach-O executable"))
-        problem.startsWith("the executable") && problem.endsWith("an Apple Silicon (arm64) build is needed") -> {
-            val tail = problem.removePrefix("the executable")
-            val desc = tail.substringBefore(" is ")
-            val arch = tail.substringAfter(" is ").substringBefore(" only:")
-            str(R.string.problem_not_arm64, desc, arch)
+        problem.startsWith("the executable") && problem.endsWith(" only: an Apple Silicon (arm64) build is needed") -> {
+            // An executable name may itself contain " is ": cut off the fixed end of the sentence, then split at the
+            // last " is " before the architecture name.
+            val body = problem.removePrefix("the executable")
+                .removeSuffix(" only: an Apple Silicon (arm64) build is needed")
+            val sep = body.lastIndexOf(" is ")
+            if (sep < 0) problem
+            else str(R.string.problem_not_arm64, body.substring(0, sep), body.substring(sep + 4))
         }
         else -> problem
     }

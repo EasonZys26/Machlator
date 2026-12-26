@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="follow_system">Sistema</string>
     <string name="a_disk_image_is_here">Uma imagem de disco está aqui</string>
     <string name="a_dot_will_remind">O ponto em “%1$s” vai lembrar você</string>
     <string name="a_download_into_this_folder_is">Um download nesta pasta está em execução (%1$s). Pare primeiro.</string>
@@ -517,6 +516,7 @@
     <string name="folder">"Pasta: "</string>
     <string name="folder_for_installed_games">Pasta para jogos instalados</string>
     <string name="folder_not_found">Pasta não encontrada</string>
+    <string name="follow_system">Sistema</string>
     <string name="for_device_lost_on_adreno_830">Para DEVICE_LOST na Adreno 830 (Snapdragon 8 Elite): uma chamada de desenho indexada com mais de 6144 índices vai para a GPU em partes, com uma espera entre elas. Automático ativa isso apenas para o Turnip na Adreno 830; Ligado ativa com qualquer driver, inclusive o da Qualcomm. Um pouco mais lento.</string>
     <string name="for_games_without_a_separate_picture">Para jogos sem imagem separada da cena: encontra o HUD nos quadros para que ele não deslize com a câmera.</string>
     <string name="for_gpu_crashes_device_lost_marks">Para falhas da GPU (DEVICE_LOST): marca cada passagem, despacho e chamada de desenho na GPU, para que o log indique qual deles falhou e seus buffers. Mais lento. Só este botão ativa as marcas: iniciar de novo após uma falha não as ativa.</string>

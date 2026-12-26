@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="follow_system">Sistema</string>
     <string name="a_disk_image_is_here">Una imagen de disco está aquí</string>
     <string name="a_dot_will_remind">El punto en «%1$s» te lo recordará</string>
     <string name="a_download_into_this_folder_is">Se está ejecutando una descarga en esta carpeta (%1$s). Detenlo primero.</string>
@@ -518,6 +517,7 @@
     <string name="folder">"Carpeta: "</string>
     <string name="folder_for_installed_games">Carpeta para juegos instalados</string>
     <string name="folder_not_found">Carpeta no encontrada</string>
+    <string name="follow_system">Sistema</string>
     <string name="for_device_lost_on_adreno_830">Para DEVICE_LOST en Adreno 830 (Snapdragon 8 Elite): una llamada de dibujo indexada con más de 6144 índices va a la GPU por partes, con una espera entre ellas. Automático lo activa solo para Turnip en Adreno 830; Encendido lo activa con cualquier controlador, incluido el de Qualcomm. Un poco más lento.</string>
     <string name="for_games_without_a_separate_picture">Para juegos sin una imagen separada de la escena: encuentra el HUD en los fotogramas para que no se deslice con la cámara.</string>
     <string name="for_gpu_crashes_device_lost_marks">Para fallos de la GPU (DEVICE_LOST): marca cada pasada, envío de cómputo y llamada de dibujo en la GPU, para que el registro indique cuál falló y sus búferes. Más lento. Solo este interruptor activa las marcas: volver a iniciar tras un fallo no las activa.</string>
