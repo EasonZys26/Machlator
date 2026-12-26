@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="follow_system">Sistema</string>
     <string name="a_disk_image_is_here">Una imagen de disco está aquí</string>
     <string name="a_dot_will_remind">El punto en «%1$s» te lo recordará</string>
     <string name="a_download_into_this_folder_is">Se está ejecutando una descarga en esta carpeta (%1$s). Detenlo primero.</string>

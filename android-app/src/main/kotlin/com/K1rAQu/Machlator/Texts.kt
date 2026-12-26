@@ -56,8 +56,9 @@ fun localizedProblem(problem: String, ru: String = "", uk: String = ""): String 
         problem.endsWith(" is not a Mach-O executable") ->
             str(R.string.problem_not_mach_o, problem.removeSuffix(" is not a Mach-O executable"))
         problem.startsWith("the executable") && problem.endsWith("an Apple Silicon (arm64) build is needed") -> {
-            val desc = problem.removePrefix("the executable").substringBeforeLast(" is ")
-            val arch = problem.substringAfterLast(" is ").substringBefore(" only:")
+            val tail = problem.removePrefix("the executable")
+            val desc = tail.substringBefore(" is ")
+            val arch = tail.substringAfter(" is ").substringBefore(" only:")
             str(R.string.problem_not_arm64, desc, arch)
         }
         else -> problem

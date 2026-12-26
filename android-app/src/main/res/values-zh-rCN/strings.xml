@@ -6,7 +6,7 @@
     <string name="a_download_into_this_folder_is">此文件夹中有一项下载正在进行（%1$s）。请先停止它。</string>
     <string name="a_faster_response_without_frame_generation">无需帧生成，响应更快；瓶颈在 GPU 时约损失 6 fps。</string>
     <string name="a_few_seconds_after_the_start">启动几秒后，通过 Zink 创建一次 OpenGL 上下文，并把它的具体情况记入日志（适用于任何游戏，包括不使用 OpenGL 的游戏）。</string>
-    <string name="a_full_gpu_barrier_at_every">在每次 blit／复制以及每个渲染通道开始时都插入完整的 GPU 屏障。如果某个伪影因此消失，说明原因是缺少同步。</string>
+    <string name="a_full_gpu_barrier_at_every">在每次 blit／复制以及每个渲染通道开始时都插入完整的 GPU 屏障。如果某个画面瑕疵因此消失，说明原因是缺少同步。</string>
     <string name="a_full_gpu_barrier_at_every_2">在每个渲染通道的开始和结束、每次计算调度以及每次复制时都插入完整的 GPU 屏障。速度会慢得多。</string>
     <string name="a_game_from_a_pc_is">来自电脑的游戏适合通过 Wi-Fi 或以太网游玩。使用移动数据时通常连接不到电脑，而且游戏文件还会消耗你的流量套餐。</string>
     <string name="a_game_installed_from_a_disk">从磁盘镜像（.dmg）安装的游戏会在这里拥有自己的文件夹：&lt;folder&gt;/&lt;Name&gt;/&lt;Name&gt;.app。标准文件夹是 %1$s。每次安装时，也可以在其对话框中选择其他文件夹。已在游戏库中的游戏仍留在原处。</string>
@@ -151,7 +151,7 @@
     <string name="best">最佳</string>
     <string name="beta">测试版</string>
     <string name="blending_off_a_draw_whose_alpha">关闭混合：alpha 为 0 的绘制仍会显示。</string>
-    <string name="switch_movie_network">由 nxnative 打包的游戏：影片会经过逐帧修饰画面的神经网络处理，与主机上一致。在手机上很慢（每帧 30 ms 或更久）；不使用它时，解码后的影片会按原样显示。</string>
+    <string name="switch_movie_network">由 nxnative 打包的游戏：过场视频会经过逐帧修饰画面的神经网络处理，与主机上一致。在手机上很慢（每帧 30 ms 或更久）；不使用它时，解码后的视频会按原样显示。</string>
     <string name="switch_only_drawn">测试项：着色器和管线只在游戏用它们绘制时才编译，不会提前编译。处理器负担更小，发热也更少；但有些内容可能会晚一点出现，遇到新特效时会有短暂停顿。</string>
     <string name="switch_pad_xinput_order">适用于为 Windows 制作并转换为 Mac 版本的 Unity 游戏：手柄的按键和摇杆按 Windows 上 Xbox 手柄的顺序排列，并且从一开始就处于连接状态。运行时会自行识别这类游戏；只有当游戏对按键的响应不对时才勾选此项。在为 Mac 制作的游戏中，这会导致按键错乱，或每次按下都被计为两次。</string>
     <string name="switch_pad_xinput_order_own">默认开启：本游戏是从 Windows 转换而来的，因此手柄的按键和摇杆按 Windows 上 Xbox 手柄的顺序排列，并且从一开始就处于连接状态。如果游戏对按键的响应不对，或每次按下都被计为两次，请取消勾选。</string>
@@ -750,7 +750,7 @@
     <string name="hud_battery">电池电量</string>
     <string name="hud_battery_temp">电池温度</string>
     <string name="hud_bypass">旁路供电</string>
-    <string name="hud_clock">时钟</string>
+    <string name="hud_clock">时间</string>
     <string name="hud_column">一列显示</string>
     <string name="hud_cpu_load">CPU 负载</string>
     <string name="hud_cpu_temp">CPU 温度</string>
@@ -1001,7 +1001,7 @@
     <string name="minimal_wasd_mouse_four_keys">精简：WASD、鼠标、四个按键</string>
     <string name="minimum">最低</string>
     <string name="mirror">镜像</string>
-    <string name="mirroring_the_game_folder_and_fetching">正在镜像游戏文件夹并获取可执行文件…</string>
+    <string name="mirroring_the_game_folder_and_fetching">正在建立游戏文件夹镜像并获取可执行文件…</string>
     <string name="mlr_logd_many_more_lines_in">MLR_LOGD：日志中输出更多行</string>
     <string name="mmb">MMB</string>
     <string name="more">更多</string>
@@ -1112,10 +1112,10 @@
     <string name="now_up_to_free_on_the">当前：最多 %1$s（手机剩余空间 %2$s）。缓存是应用存储空间中的普通文件：只保存实际读取过的内容，最多到此大小，并且无论如何都会留出 %3$s 的可用空间。缓存满时，最久未被读取的部分会让出空间；缓存越大，从电脑读取的次数就越少。</string>
     <string name="npu_files">NPU 文件</string>
     <string name="npu_for_fsr_4_lite">用于 FSR 4 Lite 的 NPU</string>
-    <string name="of">%1$s / %2$s 个</string>
+    <string name="of">%2$s 个中的 %1$s 个</string>
     <string name="of_2">游戏：%1$s</string>
     <string name="of_all_games">所有游戏</string>
-    <string name="of_parts">" 第 %1$s / %2$s 部分"</string>
+    <string name="of_parts">"（%1$s / %2$s）"</string>
     <string name="of_them_are_empty_in_the">%1$s 个在镜像中为空，已被跳过，因此游戏会将它们视为未安装（空的数据文件可能会让游戏在启动时卡住）。</string>
     <string name="off">关闭</string>
     <string name="off_2">关闭</string>
@@ -1332,7 +1332,7 @@
     <string name="saving_the_shader_cache_and_the">正在保存着色器缓存和日志…</string>
     <string name="saving_what_was_compiled">正在保存已编译的内容…</string>
     <string name="scan_the_code_with_the_steam">用另一台设备上的 Steam 应用扫描该码（Steam Guard → 扫描二维码）。该码大约每半分钟更换一次，页面会同步更新。</string>
-    <string name="scanner">扫描仪</string>
+    <string name="scanner">扫描器</string>
     <string name="scene">场景</string>
     <string name="screen">屏幕</string>
     <string name="screen_2">屏幕</string>
@@ -1380,7 +1380,7 @@
     <string name="show_for_editing_note">只显示游戏画面上或菜单中出现的控件。</string>
     <string name="show_more_lines">显示更多</string>
     <string name="show_only_games_that_run_here">只显示可在此运行的游戏（ARM64）</string>
-    <string name="show_the_code">显示代码</string>
+    <string name="show_the_code">显示二维码</string>
     <string name="show_their_tiles">显示它们的磁贴</string>
     <string name="sign_in">%1$s 登录</string>
     <string name="sign_in_2">登录</string>
@@ -1532,14 +1532,14 @@
     <string name="tap_back_to_the_library">点按：返回游戏库</string>
     <string name="tap_check_again">点按：重新检查</string>
     <string name="tap_grant_access">点按：授予访问权限</string>
-    <string name="tap_more_controls">点按可添加更多控件</string>
+    <string name="tap_more_controls">点按其他控件可继续选择</string>
     <string name="tap_to_choose_the_runtime_s">点按可选择运行时的开关；每个开关对应下方文本框中的一行。其他变量也在这里输入。</string>
     <string name="tap_to_downloads">点按打开“下载”</string>
     <string name="tap_to_update">点按以更新。</string>
     <string name="test_the_game_s_3d_scene">测试：游戏的 3D 场景每 2×2 像素只计算一种颜色（可变速率着色），因此像素着色器的工作量只有四分之一。边缘和深度保持清晰，表面会变得柔和；菜单、屏幕渲染通道和后处理仍保持完整细节。对比帧率、GPU 负载和画面。着色器会重新编译一次。Adreno 7xx / 8xx。</string>
     <string name="texture_quality">纹理质量</string>
     <string name="textures_in_the_game_s_heap">游戏堆内存中的纹理</string>
-    <string name="textures_the_game_samples_but_never">游戏会采样、但从未拿到数据的纹理会显示成品红色，而不是黑色。</string>
+    <string name="textures_the_game_samples_but_never">游戏会采样、但从未拿到数据的纹理会显示为品红色，而不是黑色。</string>
     <string name="that_code_did_not_fit_once">这个验证码还是不对，请再试一次。</string>
     <string name="that_did_not_work">没有成功</string>
     <string name="the_account_has_no_add_ons">该账号没有这个游戏的追加内容，游戏也没有语言包。</string>
@@ -1552,7 +1552,7 @@
     <string name="the_archive_has_no">压缩包中没有 %1$s。</string>
     <string name="the_archive_is_damaged">压缩包已损坏。%1$s</string>
     <string name="the_archive_is_empty_or_not">压缩包为空，或者不是 .zip 文件</string>
-    <string name="the_bundle_could_not_be_read">镜像后无法读取应用包。</string>
+    <string name="the_bundle_could_not_be_read">镜像完成后无法读取应用包。</string>
     <string name="the_bundle_id_changed_while_it">读取时应用包 ID（bundle ID）发生了变化；请重试。</string>
     <string name="the_camera_and_the_cursor_ctrl">视角与光标。键盘上的 Ctrl + Alt + M 可以打开和关闭这些设置。</string>
     <string name="the_camera_swipe_the_camera_area">视角滑动、视角区域、可瞄准的开火键、鼠标摇杆。</string>
@@ -1580,7 +1580,7 @@
     <string name="the_driver_needs_api_this_device">该驱动需要 API %1$s+，此设备为 %2$s</string>
     <string name="the_driver_s_files_will_be">%1$s\n\n该驱动的文件将从应用存储空间中删除。使用它的游戏会改回系统驱动。</string>
     <string name="the_driver_this_game_runs_on">这款游戏运行时使用的驱动。如果加载失败，游戏会改用系统驱动启动，日志中会说明原因。</string>
-    <string name="the_edge_starts_at_of_the" formatted="false">边缘判定从范围的 % 处开始</string>
+    <string name="the_edge_starts_at_of_the" formatted="false">边缘判定起点，占范围的百分比</string>
     <string name="the_figure_walks_where_the_left">角色朝左摇杆所指的方向行走：适用于用鼠标游玩的游戏。右摇杆：光标。</string>
     <string name="the_file_and_the_shaders_translated">该文件以及由它翻译得到的着色器将从应用存储空间中删除。在重新选择该文件之前，LSFG 帧生成将不可用。</string>
     <string name="the_file_cannot_be_opened">无法打开该文件</string>
@@ -1682,7 +1682,7 @@
     <string name="the_same_and_fire_smoke_and">同上，再加上虚幻引擎、RE 引擎游戏以及《流放之路 2》的火焰、烟雾和火花：它们首次出现时不会让游戏停下来。其余内容会在游戏需要时再编译。</string>
     <string name="the_same_test_at_4x4_pixels">同样的测试，但按 4×4 像素一组进行（像素着色器工作量只有原来的十六分之一）：画面柔和得多，能看出最多能获得多少提升。优先于 2×2 的测试。</string>
     <string name="the_saves_and_the_game_s">存档和游戏的设置，不包含缓存、日志或登录数据。导入前会先备份当前存档（保留最近 3 份）。同一个文件夹也位于系统“文件”应用的“Machlator”下；其中的文件只能在游戏关闭时修改。</string>
-    <string name="the_screen_s_pass_is_cleared">屏幕的渲染通道会被清成品红色：游戏从未在其上绘制过的地方会保持品红色。</string>
+    <string name="the_screen_s_pass_is_cleared">屏幕的渲染通道会被清为品红色：游戏从未在其上绘制过的地方会保持品红色。</string>
     <string name="the_shader_translator_s_warnings_in">在日志中记录着色器翻译器的警告，并将每个此类着色器的 AIR 和 SPIR-V 保存到转储文件夹中。</string>
     <string name="the_sign_in_was_not_confirmed">登录未得到确认</string>
     <string name="the_start_waits_only_for_a">" 启动只会等待其中的一部分，其余部分会在你游玩时构建。"</string>
@@ -1818,7 +1818,7 @@
     <string name="unlock_the_refresh_rate_cap">解除刷新率上限</string>
     <string name="unpacking">正在解包 %1$s…</string>
     <string name="unreal_engine_5_draws_most_of">虚幻引擎 5 使用 Nanite 绘制场景的大部分内容：由计算着色器绘制细节非常丰富的模型，对手机来说负担很重。开启：游戏会通过常规路径，绘制同一批模型的简化版本，这些版本是其文件中为没有 Nanite 的电脑保留的。速度更快，但边缘和远处物体会显得更粗糙。画面一直黑屏时，这也是一种解决办法。在下次启动游戏时生效。</string>
-    <string name="unreal_games_also_get_a_limit">" 虚幻引擎游戏还会对纹理池（r.Streaming.PoolSize）设置上限：8 GB 对应 700 MiB，6 GB 对应 500 MiB，4 GB 对应 350 MiB；纹理会更早地以较低细节载入。"</string>
+    <string name="unreal_games_also_get_a_limit">" 虚幻引擎游戏还会对纹理池（r.Streaming.PoolSize）设置上限：8 GB 对应 700 MiB，6 GB 对应 500 MiB，4 GB 对应 350 MiB；纹理会更早地以较低细节加载。"</string>
     <string name="update_2">更新 %1$s（%2$s）？</string>
     <string name="update_all">全部更新</string>
     <string name="update_available">有可用更新</string>
@@ -1827,7 +1827,7 @@
     <string name="update_now">更新</string>
     <string name="update_the_steam_client">更新 Steam 客户端</string>
     <string name="updated">" · 已更新"</string>
-    <string name="updating_2">正在更新</string>
+    <string name="updating_2">"正在更新 "</string>
     <string name="uploading_your_saves_to_steam">正在将存档上传到 Steam 云：%1$s / %2$s</string>
     <string name="upscaler">超分器</string>
     <string name="upscaler_2">超分器</string>
@@ -1917,7 +1917,7 @@
     <string name="yes">确定</string>
     <string name="yesterday_at">昨天，%1$s</string>
     <string name="you_have_version">当前已安装 %1$s</string>
-    <string name="your_games_will_be_here">你拥有 Mac 版本的游戏会显示在这里。</string>
+    <string name="your_games_will_be_here">你拥有的、带有 Mac 版本的游戏会显示在这里。</string>
     <string name="your_voice_over_the_game_s">在游戏声音之上叠加你的语音。戴耳机时，录音中不会听到手机扬声器的声音。</string>
     <string name="zero_new_textures">将新纹理清零</string>
     <string name="zoom">放大 +</string>
