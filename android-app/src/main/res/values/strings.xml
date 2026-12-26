@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Launcher texts in English: the fallback for every language. One file per language in
-     values-ru, values-uk, values-pt-rBR, values-es (same names). Kotlin: str(R.string.name). -->
+     values-ru, values-uk, values-pt-rBR, values-es, values-zh-rCN (same names). Kotlin: str(R.string.name). -->
 <resources>
     <string name="a_disk_image_is_here">A disk image is here</string>
     <string name="a_dot_will_remind">The dot on “%1$s” will remind you</string>

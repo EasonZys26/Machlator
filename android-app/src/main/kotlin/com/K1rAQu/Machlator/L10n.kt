@@ -14,11 +14,13 @@ object L10n {
     const val UK = "uk"
     const val PT_BR = "pt-BR"
     const val ES = "es"
+    const val ZH_CN = "zh-CN"
     private const val KEY_LANGUAGE = "ui_language"
 
     val LANGUAGES: List<Pair<String, String>> = listOf(
         AUTO to "System / Sistema",
         EN to "English",
+        ZH_CN to "简体中文",
         PT_BR to "Português (Brasil)",
         ES to "Español",
         UK to "Українська",
@@ -40,7 +42,15 @@ object L10n {
     private fun ofSystem(ctx: Context): String {
         val locales = ctx.resources.configuration.locales
         for (i in 0 until locales.size()) {
-            when (locales[i].language.lowercase()) {
+            val locale = locales[i]
+            if (locale.language.equals("zh", ignoreCase = true)) {
+                // Simplified Chinese only: Traditional scripts and regions fall through to the next locale.
+                val traditional = locale.script.equals("Hant", ignoreCase = true) ||
+                    locale.country == "TW" || locale.country == "HK" || locale.country == "MO"
+                if (!traditional) return ZH_CN
+                continue
+            }
+            when (locale.language.lowercase()) {
                 "pt" -> return PT_BR
                 "es" -> return ES
                 "uk" -> return UK
@@ -102,7 +112,7 @@ object L10n {
 
 /**
  * A launcher text (R.string.name) in the interface language. The texts are in res/values/strings.xml (English, used
- * wherever a language has no text) and res/values-ru, values-uk, values-pt-rBR, values-es (the same names).
+ * wherever a language has no text) and res/values-ru, values-uk, values-pt-rBR, values-es, values-zh-rCN (the same names).
  */
 fun str(id: Int): String = L10n.resources().getString(id)
 
